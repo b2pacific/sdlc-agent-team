@@ -1,0 +1,897 @@
+from __future__ import annotations
+import concurrent.futures
+import glob as globmod
+import json
+import logging
+import os
+import shutil
+
+from config import (
+    OUTPUTS_DIR, WORKSPACE_DIR, RETRY_ALERT_THRESHOLD, TASK_COST_CEILING_USD,
+    STAGE_WALLCLOCK_BUDGET_SEC, STAGE_WALLCLOCK_BUDGET_OVERRIDES,
+)
+from utils import task_inbox
+from utils.llm_client import reset_task_cost, get_task_cost
+from utils.result_types import (
+    PipelineDefinition,
+    BuildResult, ReviewResult,
+)
+from orchestrator.agent_registry import registry
+from orchestrator.failure_classifier import (
+    FailureKind, classify_stage_failure, StageTimeoutError,
+)
+from orchestrator.pipeline_context import PipelineContext
+from orchestrator.skip_predicates import SKIP_PREDICATES
+from orchestrator.failure_predicates import FAILURE_PREDICATES
+from orchestrator.stage_invoker import StageInvoker, stage_start_label, stage_done_label
+from orchestrator.result_recorder import ResultRecorder
+
+logger = logging.getLogger(__name__)
+
+
+class PipelineExecutor:
+    def __init__(self, pipeline, agents, db,
+                 run_with_research, validate_output, wipe_workspace,
+                 memory_agent=None, reflection_agent=None,
+                 on_status_change=None):
+        self._pipeline: PipelineDefinition = pipeline
+        self._agents = agents
+        self._db = db
+        self._run_with_research = run_with_research
+        self._validate_output = validate_output
+        self._wipe_workspace = wipe_workspace
+        self._memory_agent = memory_agent
+        self._reflection_agent = reflection_agent
+        self._on_status_change = on_status_change
+
+        self._invoker = StageInvoker(
+            agents=agents,
+            db=db,
+            run_with_research=run_with_research,
+            memory_agent=memory_agent,
+            on_progress=lambda tid, msg: self._notify(tid, "qa_progress", extra={"message": msg}),
+        )
+        self._recorder = ResultRecorder(db)
+
+    def execute(self, task_id: str, resume_from: str | None = None):
+        stages = self._pipeline.stages
+        ctx = PipelineContext()
+        reflection_triggered = False
+        reset_task_cost()
+
+        # Track steering messages applied across the run for the output JSON.
+        # Each entry: {stage: <agent_name>, kind: <note|context>, content: <str>}
+        steering_applied: list[dict] = []
+
+        stage_idx = 0
+
+        # ----- Resume-from-stage (WS4 escalation resume) -------------------
+        # A task parked in needs_input and later answered comes back with a
+        # resume_from marker. Start the loop at that stage and rehydrate the
+        # upstream outputs the resume target consumes from DB (not a re-run of
+        # the upstream LLM stages). Clear the marker so a fresh failure here
+        # doesn't wrongly re-trigger resume.
+        if resume_from:
+            try:
+                idx = self._find_stage_index(resume_from)
+                stage_idx = idx
+                ctx.stage_outputs.update(
+                    self._rehydrate_stage_outputs(task_id, stages, idx)
+                )
+                logger.info(
+                    f"[{task_id}] resuming pipeline at stage '{resume_from}' "
+                    f"(idx {idx}) with {len(ctx.stage_outputs)} rehydrated output(s)"
+                )
+            except ValueError:
+                logger.warning(
+                    f"[{task_id}] resume_from '{resume_from}' not in pipeline — "
+                    f"running from the start"
+                )
+            self._db.update_task_fields(task_id, resume_from=None)
+        while stage_idx < len(stages):
+            stage = stages[stage_idx]
+            agent_name = stage.agent
+
+            if stage.trigger_on_failure_only and stage_idx not in ctx.jumped_to:
+                stage_idx += 1
+                continue
+
+            task = self._db.get_task(task_id)
+
+            # ----- Task steering inbox: cancel + drain ---------------------
+            # Checked between every stage. Cancel exits gracefully (workspace
+            # preserved). Note/context messages get merged into the task dict
+            # so each agent's prompt builder can surface them.
+            if task_inbox.is_cancel_pending(task_id, self._db):
+                drained = task_inbox.drain(task_id, stage_idx, agent_name, self._db)
+                reasons = [m.content for m in drained if m.kind == "cancel"]
+                reason = reasons[0] if reasons else "user requested"
+                logger.info(f"[{task_id}] cancel requested — exiting cleanly: {reason}")
+                self._db.update_task_status(task_id, "cancelled")
+                self._db.update_task_fields(
+                    task_id, last_error=f"cancelled: {reason}",
+                )
+                self._notify(task_id, "cancelled", extra={
+                    "message": f"⏹ Task cancelled by user: {reason}",
+                    "reason": reason,
+                })
+                self._write_cancellation_output(
+                    task_id, reason, ctx.stage_outputs, steering_applied,
+                )
+                self._cleanup_snapshots(task_id)
+                return
+
+            drained = task_inbox.drain(task_id, stage_idx, agent_name, self._db)
+            if drained:
+                notes = [m.content for m in drained if m.kind in ("note", "context")]
+                if notes:
+                    task = dict(task)  # shallow copy — don't mutate cached row
+                    existing = task.get("steering_notes") or []
+                    task["steering_notes"] = list(existing) + notes
+                    for m in drained:
+                        if m.kind in ("note", "context"):
+                            steering_applied.append({
+                                "stage": agent_name,
+                                "kind": m.kind,
+                                "content": m.content,
+                            })
+                    self._notify(task_id, "steering_delivered", extra={
+                        "message": f"✉ Steering delivered to {agent_name}: "
+                                   f"{len(notes)} note(s)",
+                        "agent": agent_name,
+                        "messages": notes,
+                    })
+
+            if stage.skip_if and stage_idx not in ctx.jumped_to:
+                predicate = SKIP_PREDICATES.get(stage.skip_if)
+                if predicate is None:
+                    logger.warning(
+                        f"Unknown skip_if predicate '{stage.skip_if}' on stage "
+                        f"'{agent_name}' — running stage."
+                    )
+                else:
+                    planner_out = (ctx.stage_outputs.get("coding")
+                                  or ctx.stage_outputs.get("planner"))
+                    if planner_out is not None and hasattr(planner_out, "completed_steps"):
+                        plan_steps = planner_out.completed_steps
+                    elif planner_out is not None and hasattr(planner_out, "steps"):
+                        plan_steps = planner_out.steps
+                    else:
+                        plan_steps = []
+                    build_out = (ctx.stage_outputs.get("coding")
+                                 or ctx.stage_outputs.get("builder"))
+                    if predicate(plan_steps, build_out, task):
+                        logger.info(
+                            f"Skipping stage '{agent_name}' for {task_id}: "
+                            f"predicate '{stage.skip_if}' returned True"
+                        )
+                        self._db.log_capability_use(
+                            task_id, agent_name, "skipped", stage.skip_if,
+                            violation=False,
+                        )
+                        stage_idx += 1
+                        continue
+
+            # ----- Autonomy governor (A2): per-task cost ceiling -----------
+            # Stop before spending more if this task has already hit its USD
+            # ceiling. Escalate (park in needs_input) rather than overspend
+            # silently. Only bites on backends that report cost (SDK path);
+            # on the raw OpenAI path cost stays 0 and the A1 turn cap bounds it.
+            if TASK_COST_CEILING_USD > 0:
+                spent = get_task_cost().get("cost_usd", 0.0) or 0.0
+                if spent >= TASK_COST_CEILING_USD:
+                    logger.warning(
+                        f"[{task_id}] cost ceiling ${TASK_COST_CEILING_USD:.2f} "
+                        f"reached (spent ${spent:.2f}) before stage '{agent_name}'"
+                    )
+                    self._notify(task_id, "cost_ceiling", extra={
+                        "message": (
+                            f"⏸ Task hit its ${TASK_COST_CEILING_USD:.2f} cost "
+                            f"ceiling (spent ${spent:.2f}) — pausing for approval"
+                        ),
+                        "agent": agent_name,
+                        "spent_usd": round(spent, 4),
+                        "ceiling_usd": TASK_COST_CEILING_USD,
+                    })
+                    self._escalate_or_fail(
+                        task_id, agent_name,
+                        f"Task reached its cost ceiling: spent ${spent:.2f} of the "
+                        f"${TASK_COST_CEILING_USD:.2f} limit before the '{agent_name}' "
+                        f"stage. Approve continuing, raise the limit, or narrow scope.",
+                    )
+                    return
+
+            reg = registry.get(agent_name)
+            status_label = reg.status_label if reg else agent_name
+            inputs = reg.resolve_inputs(task, ctx.stage_outputs, self._db) if reg else {"task": task}
+
+            self._notify(task_id, f"{agent_name}_started",
+                         extra={"message": stage_start_label(agent_name)})
+
+            self._preflight_citation_check(agent_name, task_id)
+
+            try:
+                result = self._call_with_budget(agent_name, inputs, task_id, reg)
+            except Exception as exc:
+                # Any unhandled agent exception (LlmIdleTimeoutError,
+                # LlmTimeoutError, etc.) used to bypass the entire retry
+                # path and crash to the orchestrator's catch-all. Now we
+                # classify by exception kind so circuit-open aborts
+                # immediately, rate-limit backs off, and truncation/empty
+                # retries at most once per stage instead of burning the
+                # full retry budget on infrastructure issues.
+                err_msg = f"{type(exc).__name__}: {exc}"
+                kind, backoff = classify_stage_failure(exc)
+                logger.error(
+                    f"Stage '{agent_name}' raised {type(exc).__name__} for "
+                    f"{task_id} (kind={kind.value}): {exc}",
+                    exc_info=True,
+                )
+                self._db.update_task_fields(task_id, last_error=err_msg)
+
+                if kind == FailureKind.ABORT:
+                    logger.warning(
+                        f"Stage '{agent_name}' aborted for {task_id}: "
+                        f"non-retryable ({type(exc).__name__})"
+                    )
+                    fail_status = "qa_exhausted" if agent_name in ("qa", "debugger") else "failed"
+                    self._db.update_task_status(task_id, fail_status)
+                    self._notify(task_id, fail_status)
+                    self._write_crash_output(task_id, agent_name, exc)
+                    return
+
+                # RETRY_ONCE_THEN_ABORT: if we've already retried this exact
+                # kind at this stage, refuse to repeat — the second hit
+                # signals the salvage path can't recover. Tracked separately
+                # from the generic retry_counts budget so the stage's normal
+                # max_retries still works for ordinary agent failures.
+                if kind == FailureKind.RETRY_ONCE_THEN_ABORT:
+                    kind_key = (stage_idx, kind.value)
+                    if ctx.kind_retry_counts[kind_key] >= 1:
+                        logger.warning(
+                            f"Stage '{agent_name}' for {task_id}: "
+                            f"{type(exc).__name__} repeated after one retry — aborting"
+                        )
+                        fail_status = "qa_exhausted" if agent_name in ("qa", "debugger") else "failed"
+                        self._db.update_task_status(task_id, fail_status)
+                        self._notify(task_id, fail_status)
+                        self._write_crash_output(task_id, agent_name, exc)
+                        return
+                    ctx.kind_retry_counts[kind_key] += 1
+
+                if kind == FailureKind.RETRY_WITH_BACKOFF and backoff > 0:
+                    import time as _time
+                    logger.info(
+                        f"Stage '{agent_name}' for {task_id}: rate-limit "
+                        f"backoff {backoff}s before retry"
+                    )
+                    _time.sleep(backoff)
+
+                if stage.on_failure is not None and ctx.retry_counts[stage_idx] < stage.max_retries:
+                    ctx.retry_counts[stage_idx] += 1
+                    attempt = ctx.retry_counts[stage_idx]
+                    from orchestrator.stage_invoker import _AGENT_DISPLAY
+                    self._notify(task_id, "retrying", extra={
+                        "message": (
+                            f"⚠ {_AGENT_DISPLAY.get(agent_name, agent_name)} crashed — "
+                            f"retrying (attempt {attempt}/{stage.max_retries}): {err_msg}"
+                        ),
+                        "agent": agent_name,
+                        "attempt": attempt,
+                        "max_retries": stage.max_retries,
+                        "failure_kind": kind.value,
+                    })
+                    self._db.increment_retry(task_id)
+                    target_idx = self._find_stage_index(stage.on_failure)
+                    ctx.jumped_to.add(target_idx)
+                    ctx.reset_for_jump(target_idx, stage_idx, stages, preserve=stage.preserve_outputs)
+                    stage_idx = target_idx
+                    continue
+                logger.warning(
+                    f"Stage '{agent_name}' crashed for {task_id} "
+                    f"(retries exhausted or no fallback)"
+                )
+                if self._escalate_or_fail(task_id, agent_name, err_msg):
+                    return
+                self._write_crash_output(task_id, agent_name, exc)
+                return
+
+            expected_type = reg.output_type if reg else None
+            if expected_type:
+                self._validate_output(agent_name, result, expected_type, task_id)
+
+            if agent_name in ("test_designer", "qa",
+                              "review_synthesizer", "debugger"):
+                self._run_citation_validation(agent_name, result, task_id, ctx.stage_outputs, task)
+
+            ctx.stage_outputs[agent_name] = result
+
+            with self._db.transact():
+                self._db.update_task_status(task_id, status_label)
+                self._recorder.record(agent_name, result, task_id, ctx)
+
+            self._notify(task_id, status_label,
+                         extra={"message": stage_done_label(agent_name, result)})
+
+            agent_fail = reg.is_failure(result) if reg else False
+            policy_fail = False
+            if stage.failure_predicate:
+                stage_predicate = FAILURE_PREDICATES.get(stage.failure_predicate)
+                if stage_predicate is None:
+                    logger.warning(
+                        f"Unknown failure_predicate '{stage.failure_predicate}' "
+                        f"on stage '{agent_name}' — ignoring policy layer"
+                    )
+                else:
+                    policy_fail = stage_predicate(result)
+            is_fail = agent_fail or policy_fail
+            if is_fail:
+                if stage.on_failure is not None and ctx.retry_counts[stage_idx] < stage.max_retries:
+                    ctx.retry_counts[stage_idx] += 1
+                    total_retries = sum(ctx.retry_counts.values())
+                    if (total_retries >= RETRY_ALERT_THRESHOLD
+                            and self._reflection_agent
+                            and not reflection_triggered):
+                        reflection_triggered = True
+                        logger.warning(
+                            f"Retry spike for {task_id}: {total_retries} total "
+                            f"retries, triggering immediate reflection"
+                        )
+                        try:
+                            self._reflection_agent.run(task_ids=[task_id])
+                        except Exception as e:
+                            logger.warning(f"Spike-triggered reflection failed: {e}")
+                    attempt = ctx.retry_counts[stage_idx]
+                    from orchestrator.stage_invoker import _AGENT_DISPLAY
+                    self._notify(task_id, "retrying", extra={
+                        "message": (
+                            f"⚠ {_AGENT_DISPLAY.get(agent_name, agent_name)} failed — "
+                            f"replanning (attempt {attempt}/{stage.max_retries})"
+                        ),
+                        "agent": agent_name,
+                        "attempt": attempt,
+                        "max_retries": stage.max_retries,
+                    })
+                    self._handle_failure(agent_name, result, task_id, task)
+                    target_idx = self._find_stage_index(stage.on_failure)
+                    ctx.jumped_to.add(target_idx)
+                    ctx.reset_for_jump(target_idx, stage_idx, stages, preserve=stage.preserve_outputs)
+                    stage_idx = target_idx
+                    continue
+                elif stage.advisory:
+                    # Advisory stage (e.g. reviewer) exhausted its repair loop.
+                    # It must never terminally block: proceed to the downstream
+                    # objective gates (QA + verifier), which decide the terminal
+                    # status. The unresolved review is logged for visibility.
+                    logger.warning(
+                        f"Advisory stage '{agent_name}' did not converge for "
+                        f"{task_id} after {stage.max_retries} attempts — "
+                        f"proceeding to objective gates. "
+                        f"Last summary: {getattr(result, 'summary', '')[:200]}"
+                    )
+                    self._notify(task_id, "reviewing", extra={
+                        "message": (
+                            f"Reviewer did not fully converge; deferring to QA + "
+                            f"verifier (objective gates)."
+                        ),
+                        "agent": agent_name,
+                    })
+                    stage_idx += 1
+                    continue
+                else:
+                    logger.warning(
+                        f"Stage '{agent_name}' failed for {task_id} "
+                        f"(retries exhausted or no fallback)"
+                    )
+                    error_context = (
+                        getattr(result, "error", "")
+                        or getattr(result, "summary", "")
+                        or (task.get("review_feedback") if isinstance(task, dict) else "")
+                        or f"{agent_name} failed after exhausting {stage.max_retries} retries"
+                    )
+                    self._escalate_or_fail(task_id, agent_name, error_context)
+                    return
+
+            if not is_fail and stage.on_success_loop:
+                applied = self._apply_debug_patch(task_id, task, result, ctx.build_id, ctx.stage_outputs)
+                if not applied:
+                    self._escalate_or_fail(
+                        task_id, agent_name,
+                        "Debugger could not produce an applicable patch after "
+                        "repeated attempts; tests are still failing.",
+                    )
+                    return
+                self._db.increment_debug(task_id)
+                target_idx = self._find_stage_index(stage.on_success_loop)
+                ctx.jumped_to.discard(stage_idx)
+                ctx.stage_outputs.pop(stage.on_success_loop, None)
+                stage_idx = target_idx
+                continue
+
+            stage_idx += 1
+
+        self._cleanup_snapshots(task_id)
+        self._db.update_task_status(task_id, self._pipeline.terminal_status)
+        output = self._write_output(task_id, ctx.stage_outputs, steering_applied)
+        if self._pipeline.pipeline_type in ("research_quick", "research_deep"):
+            self._write_research_md(task_id, ctx.stage_outputs)
+        self._notify(task_id, self._pipeline.terminal_status,
+                     result=output.get("result"), extra=get_task_cost())
+        logger.info(
+            f"Pipeline '{self._pipeline.pipeline_type}' completed for {task_id} "
+            f"-> {self._pipeline.terminal_status}"
+        )
+
+    # ------------------------------------------------------------------
+    # Pre-flight manifest check
+    # ------------------------------------------------------------------
+
+    _CITATION_AWARE_STAGES = frozenset(
+        ("reviewer", "debugger", "test_designer", "qa",
+         "review_synthesizer", "evidence_collector")
+    )
+
+    def _preflight_citation_check(self, agent_name: str, task_id: str) -> None:
+        if agent_name not in self._CITATION_AWARE_STAGES:
+            return
+
+        ws_path = os.path.join(WORKSPACE_DIR, task_id)
+        if not os.path.isdir(ws_path):
+            return
+
+        try:
+            from utils.dependency_resolver import _get_adapter
+            from pathlib import Path
+            _get_adapter(Path(ws_path))
+            logger.debug(
+                f"[{task_id}] preflight: dependency resolver ready for {agent_name}"
+            )
+        except ValueError:
+            logger.debug(
+                f"[{task_id}] preflight: no manifest found for {agent_name} "
+                f"— citation checks will be skipped"
+            )
+        except Exception as exc:
+            logger.warning(
+                f"[{task_id}] preflight: dependency resolver degraded for "
+                f"{agent_name}: {exc} — citations may fail validation"
+            )
+            self._notify(task_id, "citation_warning", extra={
+                "message": f"⚠ Dependency resolver degraded for {agent_name}: {exc}",
+                "agent": agent_name,
+            })
+
+    # ------------------------------------------------------------------
+    # Citation validation
+    # ------------------------------------------------------------------
+
+    def _run_citation_validation(
+        self, agent_name: str, result, task_id: str, stage_outputs: dict,
+        task: dict | None = None,
+    ) -> None:
+        from orchestrator.citation_validator import (
+            validate_stage_output, should_reject_stage, ENFORCE_CITATIONS,
+        )
+        from config import WORKSPACE_DIR
+        import pathlib
+
+        workspace = None
+        if task and task.get("workspace_path"):
+            wp = task["workspace_path"]
+            if os.path.isdir(wp):
+                workspace = pathlib.Path(wp)
+        if workspace is None:
+            builder_out = stage_outputs.get("coding") or stage_outputs.get("builder")
+            if builder_out is not None:
+                ws_path = os.path.join(WORKSPACE_DIR, task_id)
+                if os.path.isdir(ws_path):
+                    workspace = pathlib.Path(ws_path)
+
+        vr = validate_stage_output(agent_name, result, workspace)
+
+        for w in vr.warnings:
+            self._notify(task_id, "citation_warning",
+                         extra={"message": f"⚠ Citation: {w}", "agent": agent_name})
+
+        if should_reject_stage(vr):
+            err_msg = "; ".join(vr.errors)
+            logger.error(
+                f"Citation validation rejected '{agent_name}' for {task_id}: {err_msg}"
+            )
+            self._notify(task_id, "citation_rejected", extra={
+                "message": f"✗ Citation validation failed for {agent_name}: {err_msg}",
+                "agent": agent_name,
+            })
+            if hasattr(result, "verdict"):
+                object.__setattr__(result, "verdict", "blocked")
+                object.__setattr__(result, "summary",
+                                   f"[citation-rejected] {result.summary}\n\nErrors: {err_msg}")
+            elif hasattr(result, "success"):
+                object.__setattr__(result, "success", False)
+                object.__setattr__(result, "error", f"[citation-rejected] {err_msg}")
+            elif hasattr(result, "overall_status"):
+                object.__setattr__(result, "overall_status", "failed")
+                object.__setattr__(result, "summary",
+                                   f"[citation-rejected] {result.summary}\n\nErrors: {err_msg}")
+
+    # ------------------------------------------------------------------
+    # Failure handling
+    # ------------------------------------------------------------------
+
+    def _handle_failure(self, agent_name, result, task_id, task):
+        from utils.result_types import CodingResult
+        if agent_name == "coding" and isinstance(result, CodingResult):
+            self._db.update_task_fields(
+                task_id,
+                last_error=result.error,
+                last_failed_step=None,
+                review_feedback=None,
+            )
+            self._db.increment_retry(task_id)
+            self._snapshot_workspace(task_id, task.get("retry_count", 0))
+            self._wipe_workspace(task_id)
+
+        elif agent_name == "builder" and isinstance(result, BuildResult):
+            self._db.update_task_fields(
+                task_id,
+                last_error=result.error,
+                last_failed_step=result.failed_step,
+                review_feedback=None,
+            )
+            self._db.increment_retry(task_id)
+            self._snapshot_workspace(task_id, task.get("retry_count", 0))
+            self._wipe_workspace(task_id)
+
+        elif agent_name == "reviewer" and isinstance(result, ReviewResult):
+            from agents.reviewer.agent import ReviewerAgent
+            feedback = ReviewerAgent.format_feedback(result)
+            logger.info(f"Review requested changes for {task_id}: {feedback[:120]}")
+            self._db.update_task_fields(
+                task_id,
+                review_feedback=feedback,
+                last_error=None,
+                last_failed_step=None,
+            )
+            self._db.increment_retry(task_id)
+
+        elif agent_name == "qa":
+            from utils.result_types import QAResult
+            if isinstance(result, QAResult):
+                self._db.update_task_fields(
+                    task_id,
+                    last_error=result.summary,
+                    last_failed_step=None,
+                    review_feedback=None,
+                )
+            self._db.increment_retry(task_id)
+
+        elif agent_name == "debugger":
+            logger.warning(f"Debugger failed for {task_id}")
+
+    # ------------------------------------------------------------------
+    # Debug patch application
+    # ------------------------------------------------------------------
+
+    def _apply_debug_patch(self, task_id, task, debug_result, build_id, stage_outputs):
+        # Legacy path — only reached by the old builder-based pipeline.
+        # Coding-based pipelines don't use a separate debugger stage.
+        builder = self._agents.get("builder")
+        if builder is None:
+            logger.warning(
+                f"_apply_debug_patch called for {task_id} but no 'builder' agent "
+                f"is registered — skipping patch (coding pipeline handles its own retries)"
+            )
+            return False
+        patch_build = builder.run(task, debug_result.patch_plan)
+        self._validate_output("builder", patch_build, BuildResult, task_id)
+        if not patch_build.success:
+            logger.warning(f"Patch build failed for {task_id}: {patch_build.error}")
+            return False
+        logger.info(f"Patch applied for {task_id}, re-running QA")
+        return True
+
+    # ------------------------------------------------------------------
+    # Workspace snapshots
+    # ------------------------------------------------------------------
+
+    def _snapshot_workspace(self, task_id: str, retry_count: int):
+        from config import WORKSPACE_SNAPSHOT_ENABLED
+        from utils.workspace import resolve_task_workspace
+        if not WORKSPACE_SNAPSHOT_ENABLED:
+            return
+        task = self._db.get_task(task_id) or {"task_id": task_id}
+        workspace, is_external = resolve_task_workspace(task)
+        if is_external:
+            return
+        if not os.path.exists(workspace):
+            return
+        snapshot_path = os.path.join(
+            WORKSPACE_DIR, f"{task_id}__snapshot_{retry_count}"
+        )
+        try:
+            shutil.copytree(workspace, snapshot_path)
+            logger.info(f"Workspace snapshot created: {snapshot_path}")
+        except Exception as e:
+            logger.warning(f"Workspace snapshot failed for {task_id}: {e}")
+
+    def _cleanup_snapshots(self, task_id: str):
+        pattern = os.path.join(WORKSPACE_DIR, f"{task_id}__snapshot_*")
+        for snap in globmod.glob(pattern):
+            try:
+                shutil.rmtree(snap)
+            except Exception as e:
+                logger.warning(f"Snapshot cleanup failed for {snap}: {e}")
+
+    # ------------------------------------------------------------------
+    # Helpers
+    # ------------------------------------------------------------------
+
+    def _notify(self, task_id: str, status: str, result=None, extra: dict = None):
+        if self._on_status_change:
+            try:
+                merged = {}
+                if extra:
+                    merged.update(extra)
+                if result is not None:
+                    merged["result"] = result
+                self._on_status_change(task_id, status, merged if merged else None)
+            except Exception as e:
+                logger.debug(f"on_status_change callback failed for {task_id}: {e}")
+
+    def _find_stage_index(self, agent_name):
+        for i, stage in enumerate(self._pipeline.stages):
+            if stage.agent == agent_name:
+                return i
+        raise ValueError(f"Stage '{agent_name}' not found in pipeline")
+
+    def _call_with_budget(self, agent_name, inputs, task_id, reg):
+        """Invoke a stage under a wall-clock budget.
+
+        A stage that exceeds its budget raises StageTimeoutError, which the
+        caller's ``except`` handler classifies as RETRY_ONCE_THEN_ABORT — so a
+        wedged LLM call / tool loop becomes a routed failure instead of hanging
+        the worker forever. On timeout the underlying thread is abandoned
+        (Python can't kill it); it terminates on its own once the inner call's
+        own timeouts fire. Budget 0 disables the cap.
+        """
+        budget = STAGE_WALLCLOCK_BUDGET_OVERRIDES.get(
+            agent_name, STAGE_WALLCLOCK_BUDGET_SEC
+        )
+        if not budget or budget <= 0:
+            return self._invoker.call(agent_name, inputs, task_id, reg)
+        pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix=f"stage-{agent_name}"
+        )
+        fut = pool.submit(self._invoker.call, agent_name, inputs, task_id, reg)
+        try:
+            return fut.result(timeout=budget)
+        except concurrent.futures.TimeoutError:
+            raise StageTimeoutError(
+                f"stage '{agent_name}' exceeded its {budget}s wall-clock budget"
+            )
+        finally:
+            # Do NOT join a timed-out worker (that would re-introduce the hang).
+            pool.shutdown(wait=False)
+
+    def _escalate_or_fail(self, task_id, agent_name, error_context) -> bool:
+        """Terminal exhaustion → crisp, resumable escalation when possible.
+
+        Parks the task in ``needs_input`` with a specific human ask (WS4) instead
+        of dead-ending at ``failed`` / ``qa_exhausted``. Returns True if parked
+        (caller should just return), False if it fell back to a bare terminal
+        failure status (e.g. escalation LLM + record both failed).
+        """
+        from utils import escalation
+        fail_status = "qa_exhausted" if agent_name in ("qa", "debugger") else "failed"
+        clar_id = None
+        try:
+            clar_id = escalation.escalate(
+                task_id, agent_name, error_context or "", self._db,
+                stuck_stage=agent_name,
+                first_stage=self._pipeline.stages[0].agent,
+            )
+        except Exception as e:
+            logger.warning(f"[{task_id}] escalation raised: {e}")
+        if clar_id is not None:
+            # Authoritative output artifact for THIS run — otherwise a prior
+            # run's outputs/{task_id}.json (e.g. a stale 'completed') is left in
+            # place and misreported as the current outcome.
+            self._write_status_output(task_id, "needs_input", agent_name, error_context)
+            self._notify(task_id, "needs_input", extra={
+                "message": f"⏸ {agent_name} is stuck — parked awaiting your input",
+                "agent": agent_name,
+                "clarification_id": clar_id,
+            })
+            return True
+        self._db.update_task_status(task_id, fail_status)
+        self._write_status_output(task_id, fail_status, agent_name, error_context)
+        self._notify(task_id, fail_status)
+        return False
+
+    def _write_status_output(self, task_id, status, agent_name, error_context):
+        """Write an authoritative outputs/{task_id}.json for a paused/failed run.
+
+        Invariant: the output artifact must reflect THIS run's outcome, never a
+        previous run's. Escalation/failure used to return without writing, so a
+        stale artifact could masquerade as the current result.
+        """
+        try:
+            os.makedirs(OUTPUTS_DIR, exist_ok=True)
+            output_path = os.path.join(OUTPUTS_DIR, f"{task_id}.json")
+            with open(output_path, "w") as f:
+                json.dump({
+                    "task_id": task_id,
+                    "pipeline_type": self._pipeline.pipeline_type,
+                    "status": status,
+                    "stuck_stage": agent_name,
+                    "error": (error_context or "")[:2000],
+                }, f, indent=2)
+        except Exception as write_err:
+            logger.warning(f"Failed to write status output for {task_id}: {write_err}")
+
+    def _rehydrate_stage_outputs(self, task_id, stages, resume_idx):
+        """Seed stage_outputs for a resumed run from DB-persisted artifacts.
+
+        Needs-driven + best-effort: reconstructs only the upstream outputs a
+        downstream resolver reads out of stage_outputs (coding, test_designer).
+        The dominant resume targets — coding and verifier — read their inputs
+        from DB directly and need nothing here. Resolvers already tolerate a
+        missing entry (they fall back to empty plan_steps / all-workspace
+        files), so a reconstruction failure degrades to a single-stage re-run
+        rather than crashing.
+        """
+        import json as _json
+        from utils.result_types import CodingResult, TestDesignResult
+
+        outputs: dict = {}
+        upstream = {s.agent for s in stages[:resume_idx]}
+
+        if "coding" in upstream:
+            try:
+                builds = self._db.get_builds_for_task(task_id)
+                src = [b for b in builds if b.get("status") != "failed"] or builds
+                if src:
+                    completed = _json.loads(src[-1].get("completed_steps_json") or "[]")
+                    steps = [
+                        (s.get("summary") or s.get("output") or str(s))
+                        if isinstance(s, dict) else str(s)
+                        for s in completed
+                    ]
+                    outputs["coding"] = CodingResult(success=True, completed_steps=steps)
+            except Exception as e:
+                logger.warning(f"[{task_id}] coding rehydration failed: {e}")
+
+        if "test_designer" in upstream:
+            try:
+                qa = self._db.get_latest_qa_report(task_id)
+                if qa:
+                    outputs["test_designer"] = TestDesignResult(
+                        test_cases=_json.loads(qa.get("test_cases_json") or "[]"),
+                        code_analysis=_json.loads(qa.get("code_analysis_json") or "{}"),
+                    )
+            except Exception as e:
+                logger.warning(f"[{task_id}] test_designer rehydration failed: {e}")
+
+        return outputs
+
+    def _write_crash_output(self, task_id: str, agent_name: str, exc: Exception):
+        """Record a stage-level crash to outputs/{task_id}.json.
+
+        Closes the observability gap that used to require grepping SQLite
+        to figure out what went wrong when an agent threw mid-pipeline.
+        """
+        try:
+            os.makedirs(OUTPUTS_DIR, exist_ok=True)
+            output_path = os.path.join(OUTPUTS_DIR, f"{task_id}.json")
+            payload = {
+                "task_id": task_id,
+                "pipeline_type": self._pipeline.pipeline_type,
+                "status": "failed",
+                "failed_stage": agent_name,
+                "error_type": type(exc).__name__,
+                "error": str(exc),
+            }
+            with open(output_path, "w") as f:
+                json.dump(payload, f, indent=2)
+            logger.info(f"Crash output written to {output_path}")
+        except Exception as write_err:
+            logger.warning(
+                f"Failed to write crash output for {task_id}: {write_err}"
+            )
+
+    def _write_output(self, task_id, stage_outputs, steering_applied=None):
+        os.makedirs(OUTPUTS_DIR, exist_ok=True)
+        output_path = os.path.join(OUTPUTS_DIR, f"{task_id}.json")
+
+        last_stage = self._pipeline.stages[-1]
+        last_result = stage_outputs.get(last_stage.agent)
+
+        pipeline_warnings: list[str] = []
+        for stage in self._pipeline.stages:
+            res = stage_outputs.get(stage.agent)
+            stage_warnings = getattr(res, "warnings", None) if res else None
+            if stage_warnings:
+                for w in stage_warnings:
+                    pipeline_warnings.append(f"[{stage.agent}] {w}")
+
+        output = {
+            "task_id": task_id,
+            "pipeline_type": self._pipeline.pipeline_type,
+            "status": self._pipeline.terminal_status,
+            "result": last_result.model_dump() if last_result else None,
+        }
+        if pipeline_warnings:
+            output["pipeline_warnings"] = pipeline_warnings
+        if steering_applied:
+            output["steering_notes_applied"] = steering_applied
+
+        with open(output_path, "w") as f:
+            json.dump(output, f, indent=2)
+        logger.info(f"Output written to {output_path}")
+        return output
+
+    def _write_cancellation_output(self, task_id, reason, stage_outputs,
+                                    steering_applied=None):
+        """Write outputs/{task_id}.json for a user-cancelled task.
+
+        Preserves whatever stage outputs were produced before the cancel so
+        the audit trail isn't lost (e.g. PM ran, planner ran, then cancel).
+        """
+        os.makedirs(OUTPUTS_DIR, exist_ok=True)
+        output_path = os.path.join(OUTPUTS_DIR, f"{task_id}.json")
+
+        completed_stages = []
+        for stage in self._pipeline.stages:
+            res = stage_outputs.get(stage.agent)
+            if res is None:
+                continue
+            try:
+                completed_stages.append({
+                    "agent": stage.agent,
+                    "result": res.model_dump() if hasattr(res, "model_dump") else str(res),
+                })
+            except Exception:
+                completed_stages.append({"agent": stage.agent, "result": None})
+
+        payload = {
+            "task_id": task_id,
+            "pipeline_type": self._pipeline.pipeline_type,
+            "status": "cancelled",
+            "cancellation_reason": reason,
+            "completed_stages": completed_stages,
+        }
+        if steering_applied:
+            payload["steering_notes_applied"] = steering_applied
+
+        try:
+            with open(output_path, "w") as f:
+                json.dump(payload, f, indent=2)
+            logger.info(f"Cancellation output written to {output_path}")
+        except Exception as e:
+            logger.warning(f"Failed to write cancellation output for {task_id}: {e}")
+
+    def _write_research_md(self, task_id, stage_outputs):
+        from utils.workspace import resolve_task_workspace
+        result = stage_outputs.get("research")
+        if not result:
+            return
+        task = self._db.get_task(task_id) or {"task_id": task_id}
+        workspace, is_external = resolve_task_workspace(task)
+        if is_external:
+            workspace = os.path.join(WORKSPACE_DIR, task_id)
+        os.makedirs(workspace, exist_ok=True)
+        md_path = os.path.join(workspace, "research.md")
+
+        lines = [f"# Research: {task_id}\n"]
+        if result.summary:
+            lines += [f"## Summary\n", f"{result.summary}\n"]
+        if result.insights:
+            lines.append("## Insights\n")
+            lines += [f"- {i}\n" for i in result.insights]
+        if result.sources:
+            lines.append("\n## Sources\n")
+            lines += [f"- {s}\n" for s in result.sources]
+
+        with open(md_path, "w") as f:
+            f.writelines(lines)
+        logger.info(f"Research MD written to {md_path}")
