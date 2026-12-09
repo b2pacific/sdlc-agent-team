@@ -1,0 +1,36 @@
+# Secrets — never commit
+.env
+
+# Python
+__pycache__/
+.venv
+*.pyc
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+
+# Database
+*.db
+*.db-shm
+*.db-wal
+
+# macOS
+.DS_Store
+
+# Runtime directories (generated)
+workspace/
+outputs/
+eval/runs/
+plans/
+code_reviews/
+qa_reports/
+locks/
+tasks/
+
+# Local tool state (editor/assistant settings, code graph cache)
+.claude/
+.code-review-graph/
