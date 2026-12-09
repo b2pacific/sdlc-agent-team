@@ -1,0 +1,291 @@
+"""Workspace-scoped tools for LLM agents.
+
+When an agent (PM, Planner, Debugger) operates on a task whose workspace
+is on the local filesystem (either the default per-task subdir under
+WORKSPACE_DIR or a user-supplied external repo via `workspace_path`), it
+needs a way to read files and run read-only commands inside that
+workspace mid-LLM-call. The global `tool_runner` only exposes HTTP-shaped
+tools (fetch_url, fetch_github_issue, etc.), which forces the model to
+hallucinate or to misuse fetch_url with file:// URLs.
+
+`WorkspaceToolRunner` wraps any base runner and adds two scoped tools:
+  - read_workspace_file(path)
+  - run_workspace_command(command)
+Both are evaluated relative to the wrapped workspace.
+"""
+from __future__ import annotations
+import logging
+import os
+import re
+import subprocess
+
+from config import QA_COMMAND_TIMEOUT
+from utils.tool_runner import tool_runner, _is_module_cache_path
+
+logger = logging.getLogger(__name__)
+
+WORKSPACE_TOOL_DEFINITIONS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "read_workspace_file",
+            "description": (
+                "Read a file from the task's local workspace. Use this to "
+                "inspect actual source files (structs, functions, imports, "
+                "tests) before writing the spec or plan that touches them. "
+                "Paths are relative to the workspace root."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "File path relative to workspace root.",
+                    },
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_workspace_command",
+            "description": (
+                "Run a read-only shell command (grep, find, cat, head, ls, "
+                "wc, git log, etc.) in the workspace to explore repository "
+                "structure before writing plan steps."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "description": "Shell command to run with cwd=workspace.",
+                    },
+                },
+                "required": ["command"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "write_workspace_file",
+            "description": (
+                "Write or overwrite a file in the task's local workspace. "
+                "Creates parent directories as needed. Use this to create new "
+                "files or update existing ones. Paths are relative to the "
+                "workspace root."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "File path relative to workspace root.",
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "Full content to write to the file.",
+                    },
+                },
+                "required": ["path", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_command",
+            "description": (
+                "Run a shell command with side effects in the workspace — "
+                "package installs (pip install, npm install, go get), builds "
+                "(go build, cargo build, make), test runners (pytest, go test, "
+                "npm test), or any other command that mutates state. "
+                "stdout/stderr and returncode are returned."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "description": "Shell command to run with cwd=workspace.",
+                    },
+                },
+                "required": ["command"],
+            },
+        },
+    },
+]
+
+# Definitions exposed only to agents that can mutate the workspace (CodingAgent).
+CODING_TOOL_DEFINITIONS = WORKSPACE_TOOL_DEFINITIONS
+
+_WORKSPACE_FILE_MAX = 12_000   # chars per read_workspace_file call
+_WORKSPACE_CMD_MAX = 6_000     # chars per run_workspace_command stdout
+
+# git add -A or --all NOT followed by a path (end of statement or shell operator)
+_GIT_ADD_ALL_RE = re.compile(
+    r'\bgit add\s+(-A|--all)'
+    r'(?=\s*(?:&&|\|\||;|$|\n))'
+)
+# git commit -am "msg" → git commit -m "msg"
+_GIT_COMMIT_AM_RE = re.compile(r'\bgit commit(\s+(?:[^-\s]\S*\s+)*)-am\b')
+# standalone -a flag in git commit
+_GIT_COMMIT_A_RE = re.compile(r'\bgit commit(\s+[^;|&\n]*?)\s+-a\b')
+# --all flag in git commit
+_GIT_COMMIT_ALL_RE = re.compile(r'\bgit commit(\s+[^;|&\n]*?)\s+--all\b')
+
+
+def _scope_git_staging(command: str) -> str:
+    """Prevent git staging from escaping the workspace directory.
+
+    `git add -A` without a path argument stages the entire repo working tree
+    (Git 2.x), not just cwd.  Appending `.` scopes it to the workspace.
+    `git commit -a`/`--all` auto-stages all tracked changes before committing;
+    removing the flag delegates staging to the preceding `git add .` call.
+    """
+    command = _GIT_ADD_ALL_RE.sub(r'git add \1 .', command)
+    command = _GIT_COMMIT_AM_RE.sub(r'git commit\1-m', command)
+    command = _GIT_COMMIT_A_RE.sub(r'git commit\1', command)
+    command = _GIT_COMMIT_ALL_RE.sub(r'git commit\1', command)
+    return command
+
+
+class WorkspaceToolRunner:
+    """Wraps a base tool runner and adds workspace-scoped file/command tools.
+
+    Tool dispatches are journalled into ``self._call_log`` so the coding
+    agent's outcome resolver can use the tool-call history as evidence of
+    real work — even when the workspace itself is empty (e.g. the model
+    wrote to an absolute path outside the workspace via ``run_command``).
+    Each entry is small (no full args, no full output) and capped to
+    bound memory on long runs.
+    """
+
+    _CALL_LOG_CAP = 500   # bounds memory; coding loops rarely exceed 120 tool calls
+
+    def __init__(self, workspace: str, base_runner=None):
+        self._workspace = workspace
+        self._base = base_runner if base_runner is not None else tool_runner
+        self._call_log: list[dict] = []
+
+    @property
+    def definitions(self) -> list:
+        return self._base.definitions + WORKSPACE_TOOL_DEFINITIONS
+
+    @property
+    def call_log(self) -> list[dict]:
+        """Read-only snapshot of dispatch journal. Used by the coding resolver."""
+        return list(self._call_log)
+
+    def _record(self, name: str, args: dict, result: dict) -> None:
+        if len(self._call_log) >= self._CALL_LOG_CAP:
+            return
+        # Capture a short, safe snippet — never the full content/output.
+        snippet = ""
+        if "command" in args:
+            snippet = str(args["command"])[:200]
+        elif "path" in args:
+            snippet = str(args["path"])[:200]
+        entry = {
+            "name": name,
+            "args_snippet": snippet,
+            "returncode": result.get("returncode"),
+            "error_flag": bool(result.get("error")),
+        }
+        self._call_log.append(entry)
+
+    def execute(self, name: str, args: dict) -> dict:
+        if name == "read_workspace_file":
+            result = self._read_file(args.get("path", ""))
+        elif name == "run_workspace_command":
+            result = self._run_command(args.get("command", ""))
+        elif name == "write_workspace_file":
+            result = self._write_file(args.get("path", ""), args.get("content", ""))
+        elif name == "run_command":
+            result = self._run_command(args.get("command", ""))
+        else:
+            return self._base.execute(name, args)
+        self._record(name, args, result)
+        return result
+
+    def _resolve(self, path: str) -> str | None:
+        """Resolve a path inside the workspace, refusing escapes."""
+        if not path:
+            return None
+        full = os.path.realpath(os.path.join(self._workspace, path))
+        ws = os.path.realpath(self._workspace)
+        if full != ws and not full.startswith(ws + os.sep):
+            return None
+        return full
+
+    def _write_file(self, path: str, content: str) -> dict:
+        full = self._resolve(path)
+        if full is None:
+            return {"error": f"Path escapes workspace boundary: {path!r}"}
+        try:
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            with open(full, "w", encoding="utf-8") as f:
+                f.write(content)
+            return {"written": len(content), "path": path}
+        except Exception as e:
+            return {"error": str(e)}
+
+    def _read_file(self, path: str) -> dict:
+        full = self._resolve(path)
+        if full is None:
+            return {"error": f"Path escapes workspace boundary: {path!r}"}
+        if os.path.isdir(full):
+            return {
+                "error": (
+                    f"{path!r} is a directory, not a file. Use "
+                    f"run_workspace_command with `ls` or `find` to list "
+                    f"directory contents first."
+                ),
+            }
+        try:
+            with open(full, errors="replace") as f:
+                content = f.read(_WORKSPACE_FILE_MAX)
+            return {
+                "content": content,
+                "truncated": len(content) == _WORKSPACE_FILE_MAX,
+            }
+        except FileNotFoundError:
+            return {"error": f"File not found: {path}"}
+        except Exception as e:
+            return {"error": str(e)}
+
+    def _run_command(self, command: str) -> dict:
+        # Block direct access to module-cache paths (Go mod cache, site-packages,
+        # ~/.m2, ~/.gradle). Agents must use resolve_dependency / read_dependency_source
+        # tools instead so all dependency access is version-checked and cited.
+        expanded = os.path.expanduser(command)
+        if _is_module_cache_path(expanded):
+            return {
+                "error": (
+                    "Direct access to module-cache paths is blocked. "
+                    "Use resolve_dependency / read_dependency_source tools instead."
+                )
+            }
+        command = _scope_git_staging(command)
+        # Use the bot/user identity-aware env from the builder executor so
+        # `git` operations (read-only) honor the same identity rules as the
+        # builder later will.
+        from agents.coding.git_manager import _git_env
+        try:
+            result = subprocess.run(
+                command, shell=True, capture_output=True, text=True,
+                cwd=self._workspace, timeout=QA_COMMAND_TIMEOUT,
+                env=_git_env(),
+            )
+            return {
+                "stdout": result.stdout[:_WORKSPACE_CMD_MAX],
+                "stderr": result.stderr[:1_000],
+                "returncode": result.returncode,
+            }
+        except subprocess.TimeoutExpired:
+            return {"error": "Command timed out"}
+        except Exception as e:
+            return {"error": str(e)}
