@@ -1,0 +1,63 @@
+# AI Agents
+
+A self-hosted, multi-agent system that automates the software development lifecycle (and a
+few personal-productivity chores) with LLM-powered agents coordinated by a central
+orchestrator.
+
+You drop a task in (chat UI, JSON file, or schedule). An LLM router classifies it and picks a
+pipeline, for example `PM → Coding → Reviewer → TestDesigner → QA → Verifier` to build
+something, `Research` to answer a question, or `Knowledge` to ingest a document into a
+second brain. Each stage is a specialised agent with its own permissions, retry budget and
+failure path.
+
+## Highlights
+
+- **Dynamic pipeline routing**: about 15 pipeline templates (full SDLC, review-only, QA-only,
+  research, briefing, knowledge ingest/query, and more), chosen per task by a router model.
+  Pin one with a `Pipeline type: <name>` line in the task.
+- **Specialised agents**: PM, Coding, Reviewer, TestDesigner, QA, Verifier, Research,
+  Knowledge (RAG), Productivity (Gmail and Calendar), Content, Scheduler, Memory, Reflection,
+  Monitor, ContextScout, Decomposer and others, each under `agents/<name>/`.
+- **Self-reliability**: per-stage retries and jump-back targets, failure classification,
+  circuit breakers, a self-monitor that watches the system's own success rate, and a
+  `needs_input` pause that escalates only decisions a human must make.
+- **Safety rails**: a capability matrix per agent, risk rules and an approval gate for
+  destructive commands (`rm`, `git push --force`, `DROP TABLE`, and so on), path allowlists
+  for local writes, and an optional sandbox mode.
+- **Independent verification**: the Verifier maps each acceptance criterion to evidence and
+  runs its own property and golden tests, so the model isn't the only one checking its work.
+- **Eval harness**: `eval/` runs realistic tasks end to end and emits grading packets.
+
+## Quick start
+
+```bash
+python3.12 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env        # then fill in your keys
+python main.py              # starts the orchestrator plus the chat UI on http://localhost:8000
+```
+
+LLM calls go through the OpenAI API, or through the Claude Agent SDK when
+`USE_CLAUDE_CODE=true`. See `.env.example` for every setting. Gmail and Calendar access is
+optional: run `scripts/setup_google_auth.py` once.
+
+## Layout
+
+| Path | What it is |
+|------|------------|
+| `main.py`, `config.py` | Entrypoint and all tunables (env-driven) |
+| `orchestrator/` | Router, pipeline executor and validator, failure classifier, stage invoker |
+| `agents/` | One package per agent |
+| `utils/` | LLM client, tool runner, workspace, approval and risk gates, Google and GitHub clients |
+| `db/` | SQLite schema and data access |
+| `chat/` | FastAPI and WebSocket chat UI |
+| `eval/` | End-to-end quality eval harness, rubric and findings |
+| `docs/` | Benchmark reports |
+| `tests/` | Unit and integration tests (`pytest`) |
+| `CLAUDE.md` | Detailed architecture reference (also used as AI-assistant context) |
+
+## Tests
+
+```bash
+pytest tests/
+```
