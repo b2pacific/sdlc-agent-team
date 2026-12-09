@@ -1,0 +1,96 @@
+from __future__ import annotations
+"""
+Verifier LLM — acceptance-criteria traceability + independent-oracle authoring.
+
+A single structured call does two jobs:
+
+1. **Traceability** — for each acceptance criterion, decide whether the built
+   code + the QA tests actually satisfy it (``satisfied`` / ``partial`` /
+   ``unmet``), citing the test or code that shows it.
+
+2. **Independent oracle** — the QA tests were written by the same class of
+   model that may have written the bug, so "tests pass" can mean "the model
+   agrees with itself". For criteria that are cheaply checkable in isolation
+   (numeric, pure-function, deterministic I/O), author a *fresh* property or
+   golden-file test that exercises the real code independently. Skip criteria
+   that need external services / non-determinism, recording why.
+
+The agent executes the authored oracles and folds their pass/fail back into the
+verdict — a failing oracle demotes its criterion to ``unmet`` even if
+traceability thought it satisfied.
+"""
+import json
+import logging
+
+from utils.llm_client import call_llm
+from utils.llm_parsing import parse_llm_json, format_steering_block
+from utils.memory_recall import format_recall_block
+from utils.model_router import model_for
+
+logger = logging.getLogger(__name__)
+
+SYSTEM_PROMPT = """You are the Verifier for an autonomous software team. Code has \
+been built and QA has run tests. Your job is to decide whether the code actually \
+satisfies the ACCEPTANCE CRITERIA — not merely whether the QA tests pass (those \
+tests were written by another model and may share its blind spots).
+
+Do TWO things and return STRICT JSON.
+
+1) TRACEABILITY — for every acceptance criterion, judge whether the code + the \
+existing tests satisfy it. status is one of:
+   - "satisfied": clear evidence (name the test or the code path).
+   - "partial":   partially addressed / weakly tested.
+   - "unmet":     no evidence it is implemented or tested.
+
+2) INDEPENDENT ORACLES — for criteria that are deterministically checkable in \
+isolation (numeric results, pure functions, parsing, data transforms), write a \
+NEW self-contained test that imports and exercises the REAL implementation (never \
+re-implement the logic; never assert on mocks). Give it a unique filename and a \
+run_command. For criteria that need external services, network, randomness, or \
+human judgement, set feasible=false and give a short skip_reason. Prefer the \
+project's existing test framework/language; match the workspace's language.
+
+Return ONLY this JSON:
+{
+  "criteria": [
+    {"criterion": "<verbatim>", "status": "satisfied|partial|unmet",
+     "evidence": "<test/code that shows it, or ''>", "reason": "<short>"}
+  ],
+  "oracles": [
+    {"criterion": "<verbatim>", "feasible": true,
+     "path": "verify_oracle_<n>.<ext>", "content": "<full test file>",
+     "run_command": "<command that exits 0 on pass>", "skip_reason": ""}
+  ],
+  "summary": "<2-3 sentence verdict rationale>"
+}
+Emit an oracle entry for every criterion: feasible=true with a file, or \
+feasible=false with a skip_reason. Do not wrap the JSON in prose."""
+
+
+def verify(task: dict, acceptance_criteria: list, qa_summary: dict,
+           plan_steps: list, workspace_files: dict,
+           model: str | None = None) -> dict:
+    """Single structured call → traceability + oracle specs. Raises on bad JSON."""
+    context = {
+        "task_description": task.get("description", ""),
+        "acceptance_criteria": acceptance_criteria,
+        "qa": qa_summary,
+        "plan_steps": plan_steps,
+        "source_files": workspace_files,
+    }
+    user_content = json.dumps(context)
+    user_content += format_steering_block(task)
+    user_content += format_recall_block(task)
+
+    content = call_llm(
+        [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": user_content},
+        ],
+        model=model or model_for("verifier"),
+        agent="verifier",
+    )
+    parsed = parse_llm_json(content, source="verifier")
+    if not isinstance(parsed, dict):
+        raise ValueError("verifier LLM did not return a JSON object")
+    return parsed

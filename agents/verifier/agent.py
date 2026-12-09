@@ -1,0 +1,182 @@
+from __future__ import annotations
+"""
+Verifier — closes the "did we build the right thing?" gap (gap 5).
+
+Runs after QA. Two layers:
+- **Traceability**: maps each acceptance criterion to satisfying test/code.
+- **Independent oracle**: generates fresh property/golden tests and RUNS them
+  against the real implementation, breaking the LLM-checks-LLM circularity of
+  QA self-authored tests. A failing oracle demotes its criterion to ``unmet``.
+
+Verdict ``unmet`` is routed back to coding by the ``verifier_unmet`` predicate
+(bounded by VERIFIER_MAX_RETRIES); on exhaustion the executor escalates (WS4).
+"""
+import logging
+import os
+
+from utils.retry import retry
+from utils.result_types import VerificationResult
+from utils.model_router import model_for
+from utils.step_executor import run_shell
+from utils.workspace import (
+    read_workspace_files, filter_workspace_to_plan, resolve_task_workspace,
+    _TEST_PREFIXES, _TEST_SUFFIXES,
+)
+from agents.verifier.llm import verify
+
+logger = logging.getLogger(__name__)
+
+
+class VerifierAgent:
+    def __init__(self, db=None):
+        self._db = db
+
+    def run(self, task: dict, acceptance_criteria: list = None,
+            qa_summary: dict = None, plan_steps: list = None) -> VerificationResult:
+        task_id = task["task_id"]
+        acceptance_criteria = acceptance_criteria or []
+        plan_steps = plan_steps or []
+        qa_summary = qa_summary or {}
+
+        # No acceptance criteria to check against → nothing to verify. Pass
+        # through rather than block (e.g. a task with no formal spec).
+        if not acceptance_criteria:
+            logger.info(f"[{task_id}] verifier: no acceptance criteria — passing through")
+            return VerificationResult(
+                verdict="verified",
+                summary="No acceptance criteria to verify.",
+            )
+
+        workspace, _ = resolve_task_workspace(task)
+        # Include delivered test files: the verifier must SEE the QA-authored
+        # test module to trace "tests are included" criteria. The plan-filter
+        # keeps the map focused on implementation files, so union the test files
+        # (which are never coding-plan steps) back in explicitly. Without this the
+        # verifier is structurally blind to tests and marks them "unmet" while its
+        # own oracle for the same criterion passes.
+        all_files = read_workspace_files(workspace, include_tests=True)
+        workspace_files = filter_workspace_to_plan(all_files, plan_steps)
+        for _p, _c in all_files.items():
+            _base = os.path.basename(_p)
+            if _base.startswith(_TEST_PREFIXES) or _base.endswith(_TEST_SUFFIXES):
+                workspace_files.setdefault(_p, _c)
+
+        logger.info(f"[{task_id}] verifier: checking {len(acceptance_criteria)} criteria")
+        parsed = retry(lambda: verify(
+            task, acceptance_criteria, qa_summary, plan_steps, workspace_files,
+            model=model_for("verifier"),
+        ))
+
+        criteria = parsed.get("criteria", []) or []
+        oracle_specs = parsed.get("oracles", []) or []
+
+        oracles = self._run_oracles(task_id, workspace, oracle_specs)
+
+        unmet = self._compute_unmet(criteria, oracles)
+        verdict = "verified" if not unmet else "unmet"
+
+        summary = parsed.get("summary", "")
+        summary = (
+            f"{verdict.upper()}: {len(criteria)} criteria checked, "
+            f"{len([o for o in oracles if o['executed']])} oracle(s) run, "
+            f"{len(unmet)} unmet. {summary}"
+        )
+        logger.info(f"[{task_id}] verifier verdict={verdict} unmet={unmet}")
+
+        return VerificationResult(
+            verdict=verdict,
+            criteria=criteria,
+            oracles=oracles,
+            unmet_criteria=unmet,
+            summary=summary,
+        )
+
+    # ------------------------------------------------------------------ oracles
+    def _run_oracles(self, task_id: str, workspace: str, specs: list) -> list:
+        """Write each feasible oracle test to the workspace and execute it."""
+        results = []
+        for i, spec in enumerate(specs):
+            criterion = spec.get("criterion", "")
+            if not spec.get("feasible"):
+                results.append({
+                    "criterion": criterion, "feasible": False, "executed": False,
+                    "passed": None, "run_command": "",
+                    "skip_reason": spec.get("skip_reason", "not feasible"),
+                    "output": "",
+                })
+                continue
+
+            path = spec.get("path") or f"verify_oracle_{i}.py"
+            content = spec.get("content", "")
+            run_command = spec.get("run_command", "")
+            dest = self._safe_join(workspace, path)
+            if dest is None or not content or not run_command:
+                results.append({
+                    "criterion": criterion, "feasible": True, "executed": False,
+                    "passed": None, "run_command": run_command,
+                    "skip_reason": "unsafe path or missing content/command",
+                    "output": "",
+                })
+                continue
+
+            try:
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                with open(dest, "w") as f:
+                    f.write(content)
+                res = run_shell(run_command, cwd=workspace)
+                results.append({
+                    "criterion": criterion, "feasible": True, "executed": True,
+                    "passed": res.ok, "run_command": res.command,
+                    "skip_reason": "",
+                    "output": (res.output or "")[:1500],
+                })
+                logger.info(
+                    f"[{task_id}] oracle '{path}' → "
+                    f"{'PASS' if res.ok else 'FAIL'} (criterion: {criterion[:60]})"
+                )
+            except Exception as e:  # a broken oracle must not sink verification
+                logger.warning(f"[{task_id}] oracle '{path}' errored: {e}")
+                results.append({
+                    "criterion": criterion, "feasible": True, "executed": False,
+                    "passed": None, "run_command": run_command,
+                    "skip_reason": f"execution error: {e}", "output": "",
+                })
+        return results
+
+    @staticmethod
+    def _compute_unmet(criteria: list, oracles: list) -> list:
+        """Unmet = (LLM-judged unmet OR an executed oracle failed) AND no
+        executed oracle for the criterion passed.
+
+        Independent execution against the real implementation is strictly
+        stronger evidence than an LLM reading files, so a criterion whose oracle
+        PASSED is met regardless of the traceability judgment. This also makes it
+        impossible for a criterion to be simultaneously oracle-PASS and unmet.
+        """
+        unmet = []
+        for c in criteria:
+            if c.get("status") == "unmet":
+                unmet.append(c.get("criterion", ""))
+        failed_oracle_criteria = {
+            o["criterion"] for o in oracles
+            if o.get("executed") and o.get("passed") is False
+        }
+        for crit in failed_oracle_criteria:
+            if crit and crit not in unmet:
+                unmet.append(crit)
+        passed_oracle_criteria = {
+            o["criterion"] for o in oracles
+            if o.get("executed") and o.get("passed") is True
+        }
+        return [c for c in unmet if c not in passed_oracle_criteria]
+
+    @staticmethod
+    def _safe_join(workspace: str, rel_path: str) -> "str | None":
+        """Resolve rel_path under workspace, rejecting traversal / absolute paths."""
+        if os.path.isabs(rel_path) or ".." in rel_path.split(os.sep):
+            return None
+        dest = os.path.normpath(os.path.join(workspace, rel_path))
+        ws = os.path.normpath(workspace)
+        if not (dest == ws or dest.startswith(ws + os.sep)):
+            return None
+        return dest
