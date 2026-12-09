@@ -1,0 +1,927 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI Agents</title>
+  <script src="https://cdn.jsdelivr.net/npm/marked@9/marked.min.js"></script>
+  <style>
+    :root {
+      --bg:          #0a0a0a;
+      --sidebar-bg:  #111111;
+      --header-bg:   #111111;
+      --card-bg:     #161616;
+      --card-border: #222222;
+      --input-bg:    #1a1a1a;
+      --text:        #e2e2e2;
+      --text-sub:    #999;
+      --text-muted:  #555;
+      --blue:        #2563eb;
+      --blue-hover:  #1d4ed8;
+      --green:       #22c55e;
+      --red:         #ef4444;
+      --orange:      #f59e0b;
+      --sidebar-w:   256px;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      height: 100vh;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+
+    /* ---- Login ---- */
+    #login-overlay {
+      position: fixed; inset: 0;
+      background: var(--bg);
+      display: flex; flex-direction: column;
+      align-items: center; justify-content: center;
+      z-index: 200;
+    }
+    #login-overlay h2 {
+      font-size: 1.25rem; font-weight: 700; color: #fff;
+      margin-bottom: 24px; letter-spacing: -.02em;
+    }
+    #login-box {
+      background: #161616; border: 1px solid #242424; border-radius: 16px;
+      padding: 28px 32px; width: 320px;
+      display: flex; flex-direction: column; gap: 14px;
+    }
+    #login-box label { font-size: 0.78rem; color: var(--text-muted); }
+    #login-password {
+      background: #0d0d0d; border: 1px solid #242424; border-radius: 8px;
+      color: var(--text); padding: 10px 12px; font-size: 0.88rem;
+      outline: none; width: 100%; transition: border-color .15s;
+    }
+    #login-password:focus { border-color: #383838; }
+    #login-btn {
+      background: var(--blue); color: #fff; border: none;
+      border-radius: 8px; padding: 10px; font-size: 0.88rem;
+      font-weight: 500; cursor: pointer; transition: background .15s;
+    }
+    #login-btn:hover { background: var(--blue-hover); }
+    #login-btn:disabled { background: #252525; color: #555; cursor: not-allowed; }
+    #login-error { font-size: 0.78rem; color: var(--red); text-align: center; min-height: 1em; }
+
+    /* ---- App shell ---- */
+    #app { flex: 1; display: flex; overflow: hidden; }
+
+    /* ---- Sidebar ---- */
+    .sidebar {
+      width: var(--sidebar-w); flex-shrink: 0;
+      background: var(--sidebar-bg); border-right: 1px solid #1a1a1a;
+      display: flex; flex-direction: column; overflow: hidden;
+    }
+    .sidebar-header {
+      padding: 18px 16px 14px; border-bottom: 1px solid #1a1a1a; flex-shrink: 0;
+    }
+    .sidebar-header h1 { font-size: 0.92rem; font-weight: 700; color: #fff; letter-spacing: -.01em; }
+    .sidebar-header .sub { font-size: 0.7rem; color: var(--text-muted); margin-top: 2px; }
+
+    .sb-section {
+      font-size: 0.65rem; font-weight: 600; text-transform: uppercase;
+      letter-spacing: .08em; color: var(--text-muted);
+      padding: 12px 16px 4px; flex-shrink: 0;
+    }
+    #task-list {
+      flex: 1; overflow-y: auto; padding: 2px 8px 16px;
+    }
+    #task-list:empty::after {
+      content: 'No tasks yet';
+      display: block; padding: 10px 8px;
+      font-size: 0.75rem; color: var(--text-muted);
+    }
+    .task-entry {
+      display: flex; align-items: center; gap: 9px;
+      padding: 7px 9px; border-radius: 7px;
+      cursor: pointer; transition: background .1s; margin-bottom: 1px;
+    }
+    .task-entry:hover { background: #1a1a1a; }
+    .task-entry.active { background: #172040; }
+    .te-icon { font-size: 0.82rem; flex-shrink: 0; width: 18px; text-align: center; }
+    .te-icon.spin { display: inline-block; animation: spin 1.4s linear infinite; }
+    .te-info { flex: 1; min-width: 0; }
+    .te-name { font-size: 0.8rem; font-weight: 500; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .te-status { font-size: 0.68rem; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 1px; }
+
+    /* ---- Main area ---- */
+    .main-area { flex: 1; display: flex; flex-direction: column; overflow: hidden; min-width: 0; }
+
+    header {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 11px 20px; background: var(--header-bg);
+      border-bottom: 1px solid #1a1a1a; flex-shrink: 0;
+    }
+    header h2 { font-size: 0.82rem; font-weight: 500; color: var(--text-muted); }
+    #approval-badge {
+      display: none; background: #3d0c0c; color: #fca5a5;
+      font-size: 0.72rem; font-weight: 600; padding: 3px 10px;
+      border-radius: 12px; cursor: pointer; border: 1px solid #7f1d1d;
+    }
+    #approval-badge.visible { display: inline-block; }
+
+    /* ---- Messages ---- */
+    #messages {
+      flex: 1; overflow-y: auto;
+      padding: 20px 20px 0;
+      display: flex; flex-direction: column; gap: 10px;
+    }
+
+    .msg {
+      max-width: 78%; padding: 10px 14px; border-radius: 12px;
+      line-height: 1.6; font-size: 0.875rem; word-break: break-word;
+    }
+    .msg.user {
+      align-self: flex-end; background: var(--blue); color: #fff;
+      border-bottom-right-radius: 3px; white-space: pre-wrap;
+    }
+    .msg.assistant {
+      align-self: flex-start; background: var(--card-bg);
+      border: 1px solid var(--card-border); border-bottom-left-radius: 3px;
+    }
+    /* markdown resets */
+    .msg.assistant p { margin-bottom: .55em; }
+    .msg.assistant p:last-child { margin-bottom: 0; }
+    .msg.assistant h1,.msg.assistant h2,.msg.assistant h3 { font-size: 1em; font-weight: 600; margin: .6em 0 .3em; }
+    .msg.assistant ul,.msg.assistant ol { padding-left: 1.4em; margin-bottom: .5em; }
+    .msg.assistant li { margin-bottom: .2em; }
+    .msg.assistant code {
+      background: #0d0d0d; padding: 1px 5px; border-radius: 4px;
+      font-size: .8em; font-family: "SFMono-Regular", Consolas, monospace; color: #7dd3fc;
+    }
+    .msg.assistant pre {
+      background: #0d0d0d; border: 1px solid #1e1e1e; border-radius: 8px;
+      padding: 10px 12px; overflow-x: auto; margin: .5em 0;
+    }
+    .msg.assistant pre code { background: none; padding: 0; color: #e2e8f0; }
+    .msg.assistant a { color: #60a5fa; }
+    .msg.assistant a:hover { text-decoration: underline; }
+    .msg.assistant blockquote {
+      border-left: 3px solid #333; margin: .4em 0; padding-left: 10px;
+      color: var(--text-sub); font-style: italic;
+    }
+    .msg.system {
+      align-self: center; background: transparent; color: var(--text-muted);
+      font-size: 0.73rem; padding: 3px 10px; border-radius: 20px;
+      border: 1px solid #1e1e1e;
+    }
+
+    /* ---- Task card ---- */
+    .task-card {
+      align-self: flex-start; width: 100%; max-width: 680px;
+      background: var(--card-bg); border: 1px solid var(--card-border);
+      border-radius: 12px; overflow: hidden; transition: border-color .25s;
+      flex-shrink: 0;
+    }
+    .task-card.tc-active { border-color: #1e3a6e; }
+    .task-card.tc-done   { border-color: #14532d; }
+    .task-card.tc-failed { border-color: #450a0a; }
+
+    .tc-header {
+      display: flex; align-items: center; gap: 10px;
+      padding: 10px 14px; cursor: pointer; user-select: none;
+      transition: background .1s;
+    }
+    .tc-header:hover { background: #1a1a1a; }
+    .tc-icon { font-size: 0.9rem; flex-shrink: 0; }
+    .tc-icon.spin { display: inline-block; animation: spin 1.4s linear infinite; }
+    .tc-body { flex: 1; min-width: 0; }
+    .tc-title { font-size: 0.83rem; font-weight: 600; color: var(--text); }
+    .tc-subtitle { font-size: 0.72rem; color: var(--text-muted); margin-top: 1px; }
+    .tc-chevron { font-size: 0.68rem; color: var(--text-muted); transition: transform .2s; }
+    .tc-chevron.open { transform: rotate(180deg); }
+
+    /* ---- Timeline ---- */
+    .tc-timeline { border-top: 1px solid var(--card-border); padding: 6px 0 4px; display: none;
+      max-height: 60vh; overflow-y: auto; }
+    .tc-timeline.open { display: block; }
+
+    .tl-row {
+      display: flex; align-items: baseline; gap: 9px;
+      padding: 4px 14px; animation: tl-in .18s ease;
+    }
+    @keyframes tl-in { from { opacity: 0; transform: translateY(-3px); } to { opacity: 1; transform: none; } }
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    .tl-dot {
+      width: 6px; height: 6px; border-radius: 50%;
+      flex-shrink: 0; margin-top: 4px;
+    }
+    .tl-start .tl-dot  { background: #3b82f6; animation: pulse-dot 1.6s ease-in-out infinite; }
+    .tl-start.resolved .tl-dot { animation: none; background: #60a5fa; }
+    .tl-done .tl-dot   { background: var(--green); }
+    .tl-warn .tl-dot   { background: var(--orange); }
+    .tl-fail .tl-dot   { background: var(--red); }
+    .tl-info .tl-dot   { background: #333; }
+    @keyframes pulse-dot { 0%,100%{opacity:1} 50%{opacity:.3} }
+
+    .tl-text { flex: 1; font-size: 0.79rem; line-height: 1.45; }
+    .tl-start .tl-text { color: #93c5fd; }
+    .tl-done  .tl-text { color: #86efac; }
+    .tl-warn  .tl-text { color: #fcd34d; }
+    .tl-fail  .tl-text { color: #fca5a5; }
+    .tl-info  .tl-text { color: var(--text-sub); }
+
+    .tl-time { font-size: 0.65rem; color: var(--text-muted); flex-shrink: 0; font-variant-numeric: tabular-nums; }
+
+    /* ---- Task cost footer ---- */
+    .tc-cost {
+      border-top: 1px solid var(--card-border); padding: 5px 14px;
+      font-size: 0.67rem; color: var(--text-muted);
+      display: flex; gap: 10px; align-items: center;
+    }
+    .tc-cost-item { display: flex; gap: 4px; }
+    .tc-cost-val  { color: var(--text-sub); font-variant-numeric: tabular-nums; }
+
+    /* ---- Per-task thread (steering / context / cancel / query) ---- */
+    .tc-thread {
+      border-top: 1px solid var(--card-border);
+      padding: 8px 14px 10px;
+    }
+    .tc-thread-log {
+      display: flex; flex-direction: column; gap: 5px;
+      margin-bottom: 8px; max-height: 200px; overflow-y: auto;
+    }
+    .tc-thread-log:empty { display: none; }
+    .tc-thread-row {
+      font-size: 0.76rem; line-height: 1.45;
+      padding: 4px 8px; border-radius: 6px;
+      animation: tl-in .18s ease;
+    }
+    .tc-thread-row.user      { background: #0e1830; color: #93c5fd; align-self: flex-end; max-width: 86%; }
+    .tc-thread-row.assistant { background: #141414; color: var(--text-sub); border: 1px solid #1e1e1e; max-width: 86%; }
+    .tc-thread-row.system    { background: transparent; color: var(--text-muted); font-size: 0.7rem; font-style: italic; align-self: center; }
+    .tc-thread-row.queued    { background: #2a1f07; color: #fcd34d; border: 1px solid #44403c; }
+    .tc-thread-row.delivered { background: #07251c; color: #6ee7b7; border: 1px solid #14532d; }
+    .tc-thread-row.cancel    { background: #2a0f0f; color: #fca5a5; border: 1px solid #450a0a; }
+    .tc-thread-input {
+      display: flex; gap: 6px; align-items: center;
+    }
+    .tc-thread-input input {
+      flex: 1; background: var(--input-bg); border: 1px solid #242424;
+      border-radius: 8px; color: var(--text); padding: 6px 10px;
+      font-size: 0.78rem; outline: none; transition: border-color .15s;
+      font-family: inherit;
+    }
+    .tc-thread-input input:focus { border-color: #333; }
+    .tc-thread-input input::placeholder { color: var(--text-muted); }
+    .tc-thread-input button {
+      background: var(--blue); color: #fff; border: none; border-radius: 7px;
+      padding: 6px 12px; font-size: 0.76rem; cursor: pointer;
+      transition: background .15s; flex-shrink: 0;
+    }
+    .tc-thread-input button:hover { background: var(--blue-hover); }
+    .tc-thread-input button:disabled { background: #1e1e1e; color: #383838; cursor: not-allowed; }
+    .task-card.tc-done .tc-thread-input,
+    .task-card.tc-failed .tc-thread-input { display: none; }
+
+    /* ---- Approval card ---- */
+    .approval-card {
+      align-self: flex-start; max-width: 680px; width: 100%;
+      background: var(--card-bg); border: 1px solid #78350f;
+      border-radius: 12px; padding: 14px;
+    }
+    .a-label { font-size: 0.7rem; font-weight: 600; color: var(--orange); text-transform: uppercase; letter-spacing: .06em; margin-bottom: 5px; }
+    .a-badge {
+      display: inline-block; font-size: 0.68rem; padding: 1px 6px;
+      border-radius: 5px; background: #1c1407; color: #d97706;
+      border: 1px solid #44403c; margin-left: 6px;
+      text-transform: none; letter-spacing: 0; font-weight: 500;
+    }
+    .a-desc { font-size: 0.84rem; color: var(--text); margin-bottom: 10px; }
+    .a-code {
+      background: #0a0a0a; border: 1px solid #1e1e1e; border-radius: 7px;
+      padding: 8px 10px; font-size: 0.78rem; color: #7dd3fc;
+      overflow-x: auto; margin-bottom: 12px;
+      font-family: "SFMono-Regular", Consolas, monospace;
+      white-space: pre-wrap; word-break: break-all;
+    }
+    .a-btns { display: flex; gap: 8px; }
+    .btn { padding: 5px 16px; border: none; border-radius: 6px; cursor: pointer; font-size: 0.81rem; font-weight: 500; transition: opacity .15s; }
+    .btn:disabled { opacity: .4; cursor: not-allowed; }
+    .btn.approve { background: #14532d; color: #86efac; }
+    .btn.approve:hover:not(:disabled) { background: #166534; }
+    .btn.reject  { background: #450a0a; color: #fca5a5; }
+    .btn.reject:hover:not(:disabled)  { background: #7f1d1d; }
+
+    /* ---- Input ---- */
+    #input-area {
+      padding: 12px 20px 16px; display: flex; gap: 8px;
+      align-items: flex-end; border-top: 1px solid #161616;
+    }
+    #msg-input {
+      flex: 1; background: var(--input-bg); border: 1px solid #242424;
+      border-radius: 12px; color: var(--text); padding: 10px 14px;
+      font-size: 0.875rem; resize: none; outline: none;
+      max-height: 140px; overflow-y: auto; line-height: 1.5;
+      transition: border-color .15s; font-family: inherit;
+    }
+    #msg-input:focus { border-color: #333; }
+    #msg-input::placeholder { color: var(--text-muted); }
+    #send-btn {
+      background: var(--blue); color: #fff; border: none; border-radius: 10px;
+      width: 40px; height: 40px; cursor: pointer; font-size: 1rem;
+      display: flex; align-items: center; justify-content: center; flex-shrink: 0;
+      transition: background .15s;
+    }
+    #send-btn:hover { background: var(--blue-hover); }
+    #send-btn:disabled { background: #1e1e1e; color: #383838; cursor: not-allowed; }
+
+    /* ---- Typing indicator ---- */
+    .typing { align-self: flex-start; display: flex; align-items: center; gap: 8px; padding: 6px 2px; }
+    .typing-label { font-size: 0.78rem; color: var(--text-muted); }
+    .typing-dots { display: flex; gap: 3px; }
+    .typing-dots span { width: 4px; height: 4px; background: #444; border-radius: 50%; animation: db .8s infinite; }
+    .typing-dots span:nth-child(2) { animation-delay: .13s; }
+    .typing-dots span:nth-child(3) { animation-delay: .26s; }
+    @keyframes db { 0%,80%,100%{transform:scale(1)} 40%{transform:scale(1.5)} }
+
+    /* ---- Scrollbar ---- */
+    ::-webkit-scrollbar { width: 4px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: #2a2a2a; border-radius: 2px; }
+
+    /* ---- Mobile ---- */
+    @media (max-width: 640px) {
+      .sidebar { display: none; }
+      #messages { padding: 14px 12px 0; }
+      #input-area { padding: 10px 12px 14px; }
+    }
+  </style>
+</head>
+<body>
+
+<!-- Login -->
+<div id="login-overlay">
+  <h2>AI Agents</h2>
+  <div id="login-box">
+    <label for="login-password">Access password</label>
+    <input id="login-password" type="password" placeholder="Enter your CHAT_SECRET"
+           onkeydown="if(event.key==='Enter')attemptLogin()" autocomplete="current-password" />
+    <button id="login-btn" onclick="attemptLogin()">Connect</button>
+    <div id="login-error"></div>
+  </div>
+</div>
+
+<div id="app">
+  <!-- Sidebar -->
+  <aside class="sidebar">
+    <div class="sidebar-header">
+      <h1>AI Agents</h1>
+      <div class="sub">Multi-agent SDLC</div>
+    </div>
+    <div class="sb-section">Tasks</div>
+    <div id="task-list"></div>
+  </aside>
+
+  <!-- Main -->
+  <div class="main-area">
+    <header>
+      <h2>Chat</h2>
+      <span id="approval-badge" onclick="scrollToApprovals()">⚠ Approvals pending</span>
+    </header>
+    <div id="messages"></div>
+    <div id="input-area">
+      <textarea id="msg-input" rows="1" placeholder="Message your AI team…"
+                onkeydown="handleKey(event)" oninput="autoResize(this)"></textarea>
+      <button id="send-btn" onclick="sendMessage()">&#9654;</button>
+    </div>
+  </div>
+</div>
+
+<script>
+  if (typeof marked !== 'undefined') marked.setOptions({ breaks: true, gfm: true });
+
+  // ---- Elements ----
+  const messagesEl  = document.getElementById('messages');
+  const inputEl     = document.getElementById('msg-input');
+  const sendBtn     = document.getElementById('send-btn');
+  const badge       = document.getElementById('approval-badge');
+  const loginOverlay = document.getElementById('login-overlay');
+  const loginError  = document.getElementById('login-error');
+  const loginBtn    = document.getElementById('login-btn');
+  const taskListEl  = document.getElementById('task-list');
+
+  // ---- State ----
+  let ws, sessionId = 'session-' + Date.now();
+  let pendingApprovals = 0;
+  let _token = sessionStorage.getItem('chat_token') || '';
+  let _authenticated = false;
+
+  // task_id → { cardEl, timelineEl, tcIconEl, tcSubtitleEl, tcChevronEl,
+  //             teIconEl, teStatusEl, teEntryEl, status, timelineOpen, lastStartRow }
+  const tasks = {};
+
+  const TERMINAL = new Set(['completed', 'qa_passed', 'failed', 'qa_exhausted', 'cancelled']);
+
+  // ---- Login ----
+
+  function attemptLogin() {
+    const val = document.getElementById('login-password').value.trim();
+    if (!val) return;
+    loginError.textContent = '';
+    loginBtn.disabled = true;
+    _token = val;
+    connect();
+  }
+
+  function onAuthenticated() {
+    _authenticated = true;
+    sessionStorage.setItem('chat_token', _token);
+    loginOverlay.style.display = 'none';
+    inputEl.focus();
+  }
+
+  // ---- WebSocket ----
+
+  function connect() {
+    const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+    const url = _token
+      ? `${proto}://${location.host}/ws?token=${encodeURIComponent(_token)}`
+      : `${proto}://${location.host}/ws`;
+    ws = new WebSocket(url);
+    ws.onopen = () => {};
+    ws.onmessage = evt => {
+      if (!_authenticated) onAuthenticated();
+      dispatch(JSON.parse(evt.data));
+    };
+    ws.onclose = evt => {
+      if (evt.code === 4401) {
+        _token = ''; _authenticated = false;
+        sessionStorage.removeItem('chat_token');
+        loginOverlay.style.display = 'flex';
+        loginError.textContent = 'Incorrect password. Please try again.';
+        loginBtn.disabled = false;
+        return;
+      }
+      if (_authenticated) { addSystemMsg('Disconnected — reconnecting…'); setTimeout(connect, 3000); }
+      else loginBtn.disabled = false;
+    };
+    ws.onerror = e => console.error('WS error', e);
+  }
+
+  // ---- Dispatch ----
+
+  function dispatch(data) {
+    switch (data.type) {
+      case 'connected': break;
+
+      case 'chat_response':
+        hideTyping();
+        addAssistantMsg(data.response, data.tasks_created || []);
+        break;
+
+      case 'task_created':
+        ensureTask(data.task_id);
+        break;
+
+      case 'task_update':
+        onTaskUpdate(data);
+        break;
+
+      case 'approval_request':
+        addApprovalCard(data);
+        break;
+
+      case 'approval_resolved':
+        removeApprovalCard(data.approval_id);
+        addSystemMsg(`Approval #${data.approval_id}: ${data.status}`);
+        break;
+
+      case 'pending_approvals':
+        (data.approvals || []).forEach(a => addApprovalCard({
+          approval_id: a.id, task_id: a.task_id, agent: a.agent,
+          action_type: a.action_type, description: a.description,
+          payload: a.payload || {},
+        }));
+        break;
+
+      case 'pending_task_inbox':
+        // Rehydrate per-task threads on reconnect.
+        Object.entries(data.by_task || {}).forEach(([tid, msgs]) => {
+          ensureTask(tid);
+          (msgs || []).forEach(m => addThreadRow(tid, 'queued',
+            `⏳ Queued (${m.kind}): ${m.content}`));
+        });
+        break;
+
+      case 'task_message_response':
+        // Chat agent's classification response in a task thread.
+        if (data.task_id && data.response) {
+          addThreadRow(data.task_id, 'assistant', data.response);
+        }
+        break;
+
+      case 'error':
+        addSystemMsg('Error: ' + data.detail);
+        break;
+    }
+  }
+
+  // ---- Task update logic ----
+
+  function onTaskUpdate(data) {
+    const tid = data.task_id;
+    const status = data.status;
+    // extra fields may arrive top-level (server merges them) or nested
+    const msg = data.message || (data.extra && data.extra.message);
+    const result = data.result || (data.extra && data.extra.result);
+
+    ensureTask(tid);
+
+    if (status.endsWith('_started')) {
+      addTimelineRow(tid, 'start', msg || status);
+      setInProgress(tid, msg || status);
+    } else if (status === 'retrying') {
+      addTimelineRow(tid, 'warn', msg || '⚠ Retrying…');
+      setSubtitle(tid, msg || '⚠ Retrying…');
+    } else if (status === 'qa_progress') {
+      addTimelineRow(tid, 'info', msg || 'QA running…');
+    } else if (status === 'steering_queued') {
+      addThreadRow(tid, 'queued', msg || '⏳ Steering queued');
+    } else if (status === 'steering_delivered') {
+      addThreadRow(tid, 'delivered', msg || '✓ Steering delivered');
+      addTimelineRow(tid, 'info', msg || 'Steering delivered to agent');
+    } else if (status === 'citation_rejected') {
+      addTimelineRow(tid, 'fail', msg || '✗ Citation validation failed');
+      setSubtitle(tid, msg || '✗ Citation validation failed');
+    } else if (status === 'citation_warning') {
+      addTimelineRow(tid, 'warn', msg || '⚠ Citation warning');
+    } else if (TERMINAL.has(status)) {
+      const ok = status === 'completed' || status === 'qa_passed';
+      const isCancelled = status === 'cancelled';
+      resolveLastStart(tid);
+      const tlType = ok ? 'done' : (isCancelled ? 'warn' : 'fail');
+      addTimelineRow(tid, tlType,
+        msg || (ok ? '✓ Pipeline completed'
+                   : isCancelled ? '⏹ Task cancelled' : '✗ Pipeline failed'));
+      setTerminal(tid, status);
+      const costUsd      = data.cost_usd      || (data.extra && data.extra.cost_usd);
+      const inputTokens  = data.input_tokens  || (data.extra && data.extra.input_tokens);
+      const outputTokens = data.output_tokens || (data.extra && data.extra.output_tokens);
+      setTaskCost(tid, costUsd, inputTokens, outputTokens);
+      postCompletionBubble(tid, status, result);
+    } else {
+      // Stage completion: planning, building, reviewing, etc.
+      resolveLastStart(tid);
+      if (msg) {
+        addTimelineRow(tid, 'done', msg);
+        setSubtitle(tid, msg);
+      }
+    }
+  }
+
+  // ---- Per-task thread ----
+
+  function addThreadRow(tid, kind, text) {
+    const t = tasks[tid]; if (!t || !t.threadLogEl) return;
+    const row = document.createElement('div');
+    row.className = `tc-thread-row ${kind}`;
+    row.textContent = text;
+    t.threadLogEl.appendChild(row);
+    t.threadLogEl.scrollTop = t.threadLogEl.scrollHeight;
+  }
+
+  function sendTaskMessage(tid) {
+    const t = tasks[tid]; if (!t || !t.threadInputEl) return;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    const text = t.threadInputEl.value.trim();
+    if (!text) return;
+    addThreadRow(tid, 'user', text);
+    t.threadInputEl.value = '';
+    ws.send(JSON.stringify({
+      type: 'task_message',
+      task_id: tid,
+      message: text,
+      session_id: sessionId,
+    }));
+  }
+
+  // ---- Task card / sidebar ----
+
+  function ensureTask(tid) {
+    if (tasks[tid]) return;
+
+    // Sidebar entry
+    const te = document.createElement('div');
+    te.className = 'task-entry';
+    te.innerHTML = `
+      <span class="te-icon" id="tei-${tid}">·</span>
+      <div class="te-info">
+        <div class="te-name">${esc(tid)}</div>
+        <div class="te-status" id="tes-${tid}">Queued</div>
+      </div>`;
+    te.addEventListener('click', () => scrollToTask(tid));
+    taskListEl.appendChild(te);
+
+    // Message card
+    const card = document.createElement('div');
+    card.className = 'task-card';
+    card.id = `tc-${tid}`;
+    card.innerHTML = `
+      <div class="tc-header">
+        <span class="tc-icon" id="tci-${tid}">·</span>
+        <div class="tc-body">
+          <div class="tc-title">${esc(tid)}</div>
+          <div class="tc-subtitle" id="tcs-${tid}">Queued</div>
+        </div>
+        <span class="tc-chevron" id="tcv-${tid}">▾</span>
+      </div>
+      <div class="tc-timeline" id="tl-${tid}"></div>
+      <div class="tc-thread" id="th-${tid}">
+        <div class="tc-thread-log" id="thl-${tid}"></div>
+        <div class="tc-thread-input">
+          <input type="text" id="thi-${tid}" placeholder="Steer, ask, or cancel…"
+                 onkeydown="if(event.key==='Enter')sendTaskMessage('${esc(tid)}')" />
+          <button onclick="sendTaskMessage('${esc(tid)}')">Send</button>
+        </div>
+      </div>`;
+    card.querySelector('.tc-header').addEventListener('click', () => toggleTimeline(tid));
+    messagesEl.appendChild(card);
+    scrollBottom();
+
+    tasks[tid] = {
+      cardEl:       card,
+      timelineEl:   card.querySelector(`#tl-${tid}`),
+      tcIconEl:     card.querySelector(`#tci-${tid}`),
+      tcSubEl:      card.querySelector(`#tcs-${tid}`),
+      tcChevronEl:  card.querySelector(`#tcv-${tid}`),
+      teIconEl:     te.querySelector(`#tei-${tid}`),
+      teStatusEl:   te.querySelector(`#tes-${tid}`),
+      teEntryEl:    te,
+      threadEl:     card.querySelector(`#th-${tid}`),
+      threadLogEl:  card.querySelector(`#thl-${tid}`),
+      threadInputEl: card.querySelector(`#thi-${tid}`),
+      status:       'queued',
+      timelineOpen: false,
+      lastStartRow: null,
+    };
+  }
+
+  function addTimelineRow(tid, type, text) {
+    const t = tasks[tid]; if (!t) return;
+    const row = document.createElement('div');
+    row.className = `tl-row tl-${type}`;
+    const hms = new Date().toLocaleTimeString('en-US', { hour12: false });
+    row.innerHTML = `<span class="tl-dot"></span><span class="tl-text">${esc(text)}</span><span class="tl-time">${hms}</span>`;
+    t.timelineEl.appendChild(row);
+    if (!t.timelineOpen) {
+      t.timelineOpen = true;
+      t.timelineEl.classList.add('open');
+      t.tcChevronEl.classList.add('open');
+    }
+    if (type === 'start') t.lastStartRow = row;
+    t.timelineEl.scrollTop = t.timelineEl.scrollHeight;
+    scrollBottom();
+  }
+
+  function resolveLastStart(tid) {
+    const t = tasks[tid]; if (!t || !t.lastStartRow) return;
+    t.lastStartRow.classList.add('resolved');
+    t.lastStartRow = null;
+  }
+
+  function setInProgress(tid, stageMsg) {
+    const t = tasks[tid]; if (!t) return;
+    t.status = 'in_progress';
+    t.cardEl.className = 'task-card tc-active';
+    t.tcIconEl.textContent = '↻'; t.tcIconEl.classList.add('spin');
+    t.tcSubEl.textContent = stageMsg || 'Running…';
+    t.teIconEl.textContent = '↻'; t.teIconEl.classList.add('spin');
+    t.teStatusEl.textContent = stageMsg || 'Running…';
+  }
+
+  function setSubtitle(tid, msg) {
+    const t = tasks[tid]; if (!t) return;
+    if (t.status === 'in_progress') {
+      t.tcSubEl.textContent = msg;
+      t.teStatusEl.textContent = msg;
+    }
+  }
+
+  function setTerminal(tid, status) {
+    const t = tasks[tid]; if (!t) return;
+    const ok = status === 'completed' || status === 'qa_passed';
+    const cancelled = status === 'cancelled';
+    const icon = ok ? '✓' : (cancelled ? '⏹' : '✗');
+    const label = ok
+      ? (status === 'qa_passed' ? 'QA passed' : 'Completed')
+      : cancelled
+        ? 'Cancelled'
+        : (status === 'qa_exhausted' ? 'Exhausted' : 'Failed');
+    t.status = status;
+    t.cardEl.className = 'task-card ' + (ok ? 'tc-done' : 'tc-failed');
+    t.tcIconEl.textContent = icon; t.tcIconEl.classList.remove('spin');
+    t.tcSubEl.textContent = label;
+    t.teIconEl.textContent = icon; t.teIconEl.classList.remove('spin');
+    t.teStatusEl.textContent = label;
+  }
+
+  function setTaskCost(tid, costUsd, inputTok, outputTok) {
+    const t = tasks[tid]; if (!t) return;
+    if (!costUsd && !inputTok && !outputTok) return;
+    const existing = t.cardEl.querySelector('.tc-cost');
+    if (existing) existing.remove();
+    const div = document.createElement('div');
+    div.className = 'tc-cost';
+    const totalTok = (inputTok || 0) + (outputTok || 0);
+    if (costUsd) {
+      div.innerHTML += `<span class="tc-cost-item">Cost <span class="tc-cost-val">$${costUsd.toFixed(4)}</span></span>`;
+    }
+    if (totalTok) {
+      const fmt = n => n >= 1000 ? (n / 1000).toFixed(1) + 'k' : n;
+      div.innerHTML += `<span class="tc-cost-item">Tokens <span class="tc-cost-val">${fmt(totalTok)}</span></span>`;
+      if (inputTok && outputTok) {
+        div.innerHTML += `<span class="tc-cost-item" style="color:#444">${fmt(inputTok)} in / ${fmt(outputTok)} out</span>`;
+      }
+    }
+    t.cardEl.appendChild(div);
+  }
+
+  function toggleTimeline(tid) {
+    const t = tasks[tid]; if (!t) return;
+    t.timelineOpen = !t.timelineOpen;
+    t.timelineEl.classList.toggle('open', t.timelineOpen);
+    t.tcChevronEl.classList.toggle('open', t.timelineOpen);
+  }
+
+  function scrollToTask(tid) {
+    const card = document.getElementById(`tc-${tid}`);
+    if (card) card.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    document.querySelectorAll('.task-entry').forEach(e => e.classList.remove('active'));
+    if (tasks[tid]) tasks[tid].teEntryEl.classList.add('active');
+  }
+
+  function postCompletionBubble(tid, status, result) {
+    const ok = status === 'completed' || status === 'qa_passed';
+    const parts = [];
+
+    parts.push(ok ? `✓ **Task \`${tid}\` completed.**` : `✗ **Task \`${tid}\` failed.**`);
+
+    if (result) {
+      // Most result types carry a human-readable summary
+      if (result.summary) parts.push(result.summary);
+
+      // BuildResult: report step count
+      if (result.completed_steps && result.completed_steps.length) {
+        const n = result.completed_steps.length;
+        parts.push(`${n} build step${n !== 1 ? 's' : ''} executed.`);
+      }
+
+      // Failure detail
+      if (!ok && result.error) parts.push(`**Error:** ${result.error}`);
+
+      // ResearchResult extras
+      if (result.insights && result.insights.length)
+        parts.push(result.insights.map(i => '• ' + i).join('\n'));
+      if (result.sources && result.sources.length)
+        parts.push('**Sources:**\n' + result.sources.map(s => '- ' + s).join('\n'));
+    }
+
+    addAssistantMsg(parts.join('\n\n'), []);
+  }
+
+  // ---- Send ----
+
+  function sendMessage() {
+    const text = inputEl.value.trim();
+    if (!text || !ws || ws.readyState !== WebSocket.OPEN) return;
+    addUserMsg(text);
+    inputEl.value = ''; autoResize(inputEl);
+    showTyping(); sendBtn.disabled = true;
+    ws.send(JSON.stringify({ type: 'chat', message: text, session_id: sessionId }));
+  }
+
+  function handleKey(e) {
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendMessage(); }
+  }
+
+  // ---- Approvals ----
+
+  function sendApproval(approvalId, approved, cardEl) {
+    cardEl.querySelectorAll('.btn').forEach(b => b.disabled = true);
+    ws.send(JSON.stringify({ type: 'approve', approval_id: approvalId, approved }));
+  }
+
+  function removeApprovalCard(approvalId) {
+    const card = document.getElementById(`approval-${approvalId}`);
+    if (card) card.remove();
+    pendingApprovals = Math.max(0, pendingApprovals - 1);
+    updateBadge();
+  }
+
+  function scrollToApprovals() {
+    const first = messagesEl.querySelector('.approval-card');
+    if (first) first.scrollIntoView({ behavior: 'smooth' });
+  }
+
+  function updateBadge() {
+    if (pendingApprovals > 0) {
+      badge.textContent = `⚠ ${pendingApprovals} approval${pendingApprovals > 1 ? 's' : ''} pending`;
+      badge.classList.add('visible');
+    } else badge.classList.remove('visible');
+  }
+
+  // ---- DOM helpers ----
+
+  function addUserMsg(text) {
+    const el = document.createElement('div');
+    el.className = 'msg user';
+    el.textContent = text;
+    messagesEl.appendChild(el);
+    scrollBottom(true);
+  }
+
+  function addAssistantMsg(text, taskIds) {
+    const el = document.createElement('div');
+    el.className = 'msg assistant';
+    el.innerHTML = renderMd(text);
+    messagesEl.appendChild(el);
+    (taskIds || []).forEach(tid => ensureTask(tid));
+    scrollBottom(true);
+    sendBtn.disabled = false;
+  }
+
+  function addSystemMsg(text) {
+    const el = document.createElement('div');
+    el.className = 'msg system';
+    el.textContent = text;
+    messagesEl.appendChild(el);
+    scrollBottom(true);
+  }
+
+  function addApprovalCard(data) {
+    if (document.getElementById(`approval-${data.approval_id}`)) return;
+    const card = document.createElement('div');
+    card.className = 'approval-card';
+    card.id = `approval-${data.approval_id}`;
+    const payload = data.payload || {};
+    const cmdText = payload.command || JSON.stringify(payload, null, 2);
+    card.innerHTML = `
+      <div class="a-label">⚠ Approval Required <span class="a-badge">${esc(data.action_type || data.agent)}</span></div>
+      <div class="a-desc">${esc(data.description)}</div>
+      <div class="a-code">${esc(cmdText)}</div>
+      <div class="a-btns">
+        <button class="btn approve" onclick="sendApproval(${data.approval_id},true,this.closest('.approval-card'))">Approve</button>
+        <button class="btn reject"  onclick="sendApproval(${data.approval_id},false,this.closest('.approval-card'))">Reject</button>
+      </div>`;
+    messagesEl.appendChild(card);
+    pendingApprovals++;
+    updateBadge();
+    scrollBottom(true);
+  }
+
+  let typingEl = null;
+  function showTyping() {
+    if (typingEl) return;
+    typingEl = document.createElement('div');
+    typingEl.className = 'typing';
+    typingEl.innerHTML = `<span class="typing-label">AI team is thinking</span><span class="typing-dots"><span></span><span></span><span></span></span>`;
+    messagesEl.appendChild(typingEl);
+    scrollBottom();
+  }
+  function hideTyping() { if (typingEl) { typingEl.remove(); typingEl = null; } }
+
+  function isNearBottom() {
+    return messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 120;
+  }
+  // Soft scroll: only scrolls if already near the bottom (used for task card updates).
+  // Hard scroll (force=true): always scrolls (used for new user/assistant messages).
+  function scrollBottom(force) {
+    if (force || isNearBottom()) messagesEl.scrollTop = messagesEl.scrollHeight;
+  }
+
+  function autoResize(el) {
+    el.style.height = 'auto';
+    el.style.height = Math.min(el.scrollHeight, 140) + 'px';
+  }
+
+  function renderMd(text) {
+    if (typeof marked !== 'undefined') {
+      try { return marked.parse(text); } catch(e) {}
+    }
+    return esc(text).replace(/\n/g, '<br>');
+  }
+
+  function esc(s) {
+    return String(s)
+      .replace(/&/g,'&amp;').replace(/</g,'&lt;')
+      .replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+  }
+
+  // ---- Init ----
+  if (_token) {
+    loginOverlay.style.display = 'none';
+    connect();
+  } else {
+    document.getElementById('login-password').focus();
+  }
+</script>
+</body>
+</html>
