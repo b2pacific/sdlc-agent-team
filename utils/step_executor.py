@@ -58,15 +58,8 @@ def run_shell(
         from utils.safe_env import scrubbed_env
         env = scrubbed_env()
     try:
-        result = subprocess.run(
-            normalized,
-            shell=True,
-            capture_output=True,
-            text=True,
-            cwd=cwd,
-            timeout=timeout,
-            env=env,
-        )
+        from utils import sandbox
+        result = sandbox.run(normalized, cwd=cwd, timeout=timeout, env=env)
         return ShellResult(
             returncode=result.returncode,
             stdout=result.stdout,

@@ -234,6 +234,12 @@ The planner generates plans using these step types, executed sequentially by the
 | `GIT_IDENTITY` | `"bot"` | Whose identity drives the orchestrator's own (trusted) git calls in `git_manager`. `"bot"` injects `GITHUB_TOKEN` and overrides `~/.gitconfig` and `GIT_AUTHOR_*`. `"user"` leaves your `~/.gitconfig`, SSH agent, and `gh auth login` token alone (commits are authored by you). Commands chosen by agents never get these credentials (see **Safety**). HTTP tool calls in `utils/tool_runner.py` keep using `GITHUB_TOKEN` regardless. |
 | `CHAT_SECRET` | `""` | Chat UI/API secret. Auth is always on: when empty, one is generated into `.chat_secret` (0600) and a login link is printed at startup |
 | `CHAT_ALLOWED_ORIGINS` | `""` | Extra browser origins (comma-separated) allowed to use the chat API/WebSocket; same-origin localhost / `CHAT_HOST` is always allowed |
+| `COMMAND_SANDBOX` | `auto` | OS sandbox for agent commands: `auto` (Seatbelt on macOS), `seatbelt`, `off` |
+| `SANDBOX_REQUIRED` | `true` | Refuse agent commands when no sandbox backend is available (fail closed) |
+| `SANDBOX_NETWORK` | `allowlist` | `allowlist` (localhost + allowed domains via proxy), `none` (localhost only), `open` |
+| `SANDBOX_ALLOWED_DOMAINS` / `SANDBOX_EXTRA_DOMAINS` | registries + GitHub | Domains sandboxed commands may reach (subdomains included); `EXTRA` appends to the default list |
+| `SANDBOX_DENY_READ_EXTRA` / `SANDBOX_ALLOW_WRITE_EXTRA` | `""` | Extra comma-separated paths to hide from / make writable for sandboxed commands |
+| `SANDBOX_STATE_DIR` | `workspace/_sandbox` | Per-workspace redirected install dirs; removed when a task workspace is wiped |
 | `KNOWLEDGE_CHUNK_SIZE` | `800` | Words per knowledge chunk |
 | `KNOWLEDGE_CHUNK_OVERLAP` | `100` | Overlapping words between adjacent chunks |
 | `KNOWLEDGE_TOP_K` | `5` | Number of chunks returned per knowledge query |
@@ -253,7 +259,14 @@ Agents run shell commands on the host, so every agent-chosen command is constrai
   1. *Hard deny* (no approval possible): `sudo`/`su`, force / mirror / delete pushes (incl. `+ref` and `:ref`), piping downloads into a shell or interpreter, `rm` or redirects targeting paths outside the workspace / temp / `DEV_ROOTS` allowlist, `DROP DATABASE`, dumping the environment, `gh auth|secret|repo delete`.
   2. *Read-only mode* for `run_workspace_command`: refuses file-mutating commands, `sed -i`, state-changing git commands and redirects into the workspace. Builds, tests and clones into temp dirs are allowed.
   3. *Risk rules* (`risk_rules` table, seeded from `DEFAULT_RISK_RULES`) via `RiskChecker` → `approval_gate.request_approval`. Without task/DB context it fails closed (deny).
-- **Credential-free environment** (`utils/safe_env.py`): agent commands, QA/verifier test runs (`utils/step_executor.run_shell`) and the compile gate get an env with API keys, tokens, cloud creds and `SSH_AUTH_SOCK` stripped, a git config with no credential helper and hooks disabled, and an empty `GH_CONFIG_DIR`. Only trusted orchestrator git code (`git_manager._git_env`) holds credentials, and it disables repository hooks (`core.hooksPath=/dev/null`) so a hook an agent planted can't run with them. Agents can't write inside `.git/`. This is a credential boundary, not a sandbox: files your user can read remain readable.
+- **Credential-free environment** (`utils/safe_env.py`): agent commands, QA/verifier test runs (`utils/step_executor.run_shell`) and the compile gate get an env with API keys, tokens, cloud creds and `SSH_AUTH_SOCK` stripped, a git config with no credential helper and hooks disabled, and an empty `GH_CONFIG_DIR`. Agents can't write inside `.git/` via `write_workspace_file`.
+- **OS sandbox** (`utils/sandbox.py`, macOS Seatbelt via `sandbox-exec`): every agent command, test run, compile gate **and the orchestrator's own local git operations** run confined.
+  - *Writes*: only the workspace, a per-workspace state dir (`SANDBOX_STATE_DIR`; `PYTHONUSERBASE`, `npm_config_prefix`, `GOBIN`, `CARGO_INSTALL_ROOT`, `GEM_HOME` are redirected there, so `pip install` into a system Python lands per-task), temp dirs, `/dev` and toolchain download caches. In an existing repo `.git/config` and `.git/hooks` stay read-only.
+  - *Reads*: denied for credential stores (SSH, cloud CLIs, gh, netrc, registry tokens, keychains, browser profiles, shell history, assistant configs), this project's `.env` / `.chat_secret` / task DB, and other tasks' workspaces. Keychain access via `securityd` is blocked too.
+  - *Network* (`SANDBOX_NETWORK`): `allowlist` (default) permits localhost plus `SANDBOX_ALLOWED_DOMAINS` through an in-process filtering proxy (`utils/egress_proxy.py`; CONNECT/HTTP to ports 80/443 only, TLS untouched); `none` = localhost only; `open` = unrestricted. The chat port and Docker/Podman/SSH-agent/gpg-agent sockets are always blocked.
+  - Timed-out commands have their whole process group killed.
+  - `SANDBOX_REQUIRED=true` (default): when no backend is available (e.g. Linux — no bubblewrap backend yet) agent commands are **refused** (exit 126); the orchestrator's own fixed git commands still run, credential-free.
+- **Trusted git** (`agents/coding/git_manager.py`): local git ops use `safe_env.trusted_git_env()` (no credentials) inside the sandbox, with `GIT_SAFETY_OVERRIDES` (hooksPath=/dev/null, fsmonitor/gpgSign off, pager/editor neutered) beating any repo config; arguments are passed as argv (the LLM-written commit message never reaches a shell). Host-side read-only git (`workspace_state`, `build_check`, coding retry diff) uses the same env. Only `_git_env()` carries credentials, reserved for a future delivery stage.
 - **Stage cancellation** (`utils/stage_context.py`): a stage that exceeds its wall-clock budget is flagged cancelled; its abandoned thread's workspace tool calls are refused so it can't race the retry.
 - **Chat server** (`chat/auth.py`): secret always required; WebSocket and non-GET HTTP requests must come from an allowed Origin; Host header checked against DNS rebinding.
 - **Audit loop** never disables risk rules; it only logs `recommend_rule_relaxation` entries for rules humans approve > `AUDIT_RULE_APPROVAL_THRESHOLD`. Protected rules (force push, DROP, rmtree) are never suggested.
@@ -276,6 +289,10 @@ Agents run shell commands on the host, so every agent-chosen command is constrai
 | `utils/tool_runner.py` | Tool definitions + execution: GitHub, URL, RSS, YouTube |
 | `utils/capabilities.py` | Capability matrix for all agents |
 | `utils/contracts.py` | `filter_context()` — strips context keys agents are not permitted to receive |
+| `utils/sandbox.py` | OS command sandbox (Seatbelt profile, env redirection, process-group timeout) |
+| `utils/egress_proxy.py` | Domain-allowlisting HTTP(S) proxy for sandboxed commands |
+| `utils/command_policy.py` | Pre-execution command policy (hard deny, read-only mode, risk rules → approval) |
+| `utils/safe_env.py` | Credential-free env + git safety overrides for agent and local-git subprocesses |
 | `utils/workspace.py` | Shared workspace file reader; per-file cap 50 KB, aggregate cap 400 KB (safety net against token overflow) |
 | `utils/locks.py` | File-based locking primitives |
 | `utils/retry.py` | Retry wrapper with configurable attempts and delay |

@@ -224,9 +224,11 @@ def _build_user_content(
     if retry_count > 0 and original_commit and workspace_path:
         import subprocess
         try:
+            from utils.safe_env import trusted_git_env
             diff_res = subprocess.run(
-                ["git", "diff", "--stat", original_commit],
+                ["git", "diff", "--stat", "--no-ext-diff", original_commit],
                 cwd=workspace_path, capture_output=True, text=True, timeout=30,
+                env=trusted_git_env(),
             )
         except (subprocess.TimeoutExpired, OSError):
             diff_res = None

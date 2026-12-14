@@ -20,6 +20,7 @@ import re
 import subprocess
 
 from config import QA_COMMAND_TIMEOUT
+from utils import sandbox
 from utils.command_policy import check_command
 from utils.safe_env import scrubbed_env
 from utils.stage_context import get_stage, is_cancelled
@@ -306,10 +307,10 @@ class WorkspaceToolRunner:
             return decision.as_error()
         # LLM-chosen commands get a credential-free environment: no API keys,
         # no GitHub token, no git credential helper, no SSH agent.
+        # LLM-chosen commands run in the OS sandbox (utils/sandbox.py).
         try:
-            result = subprocess.run(
-                command, shell=True, capture_output=True, text=True,
-                cwd=self._workspace, timeout=QA_COMMAND_TIMEOUT,
+            result = sandbox.run(
+                command, cwd=self._workspace, timeout=QA_COMMAND_TIMEOUT,
                 env=scrubbed_env(),
             )
             return {

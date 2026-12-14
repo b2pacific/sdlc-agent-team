@@ -149,6 +149,8 @@ class Orchestrator:
         if stale:
             logger.warning("Recovered %d stale task(s) from previous run: %s", len(stale), stale)
         self.db.ensure_system_monitor()  # reserved row self-monitor alerts hang off
+        from utils import sandbox
+        sandbox.log_startup_status()
         logger.info("Orchestrator started")
         _sweep_counter = 0
         try:
@@ -755,3 +757,5 @@ class Orchestrator:
         if os.path.exists(workspace):
             shutil.rmtree(workspace)
             logger.debug(f"Wiped workspace for {task_id}")
+        from utils import sandbox
+        sandbox.remove_state(workspace)

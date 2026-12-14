@@ -16,8 +16,13 @@ Tests that need a flag ON set it explicitly (via monkeypatch) and reload
 config/router themselves; they are responsible for restoring it to "false".
 """
 import os
+import tempfile
 
 # Pin autonomy opt-in flags to their documented defaults for the whole session.
 # Must run at import time (before test modules import config), not in a fixture.
 os.environ["CONTEXT_SCOUT_ENABLED"] = "false"
 os.environ["DECOMPOSITION_ENABLED"] = "false"
+
+# Sandbox install state (pip --user etc.) for commands the tests run must not
+# accumulate under the real workspace/ directory.
+os.environ.setdefault("SANDBOX_STATE_DIR", tempfile.mkdtemp(prefix="sbx-state-test-"))

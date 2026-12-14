@@ -379,6 +379,59 @@ CHAT_ALLOWED_ORIGINS = [
 # Sandbox mode — when True, write-tools return mock results instead of real API calls
 SANDBOX_MODE = os.getenv("SANDBOX_MODE", "false").lower() == "true"
 
+# ---------------------------------------------------------------------------
+# Command sandbox (utils/sandbox.py) — OS-level isolation for every shell
+# command an agent chooses (run_command, test runs, compile gate). Unrelated to
+# SANDBOX_MODE above, which mocks external write APIs.
+# ---------------------------------------------------------------------------
+# auto     — use the best backend for this OS (macOS: seatbelt); none → see REQUIRED
+# seatbelt — macOS sandbox-exec
+# off      — no OS isolation (policy + scrubbed env still apply)
+COMMAND_SANDBOX = os.getenv("COMMAND_SANDBOX", "auto").strip().lower()
+# When true and no sandbox backend is available, agent commands are refused
+# (fail closed). Set false to run unsandboxed with a startup warning instead.
+SANDBOX_REQUIRED = os.getenv("SANDBOX_REQUIRED", "true").lower() == "true"
+# Network for sandboxed commands:
+#   allowlist — localhost + SANDBOX_ALLOWED_DOMAINS through a filtering proxy
+#   none      — localhost only
+#   open      — unrestricted
+SANDBOX_NETWORK = os.getenv("SANDBOX_NETWORK", "allowlist").strip().lower()
+_DEFAULT_SANDBOX_DOMAINS = (
+    # Python
+    "pypi.org,files.pythonhosted.org,"
+    # JavaScript
+    "registry.npmjs.org,registry.yarnpkg.com,nodejs.org,"
+    # Go
+    "proxy.golang.org,sum.golang.org,index.golang.org,golang.org,go.dev,dl.google.com,"
+    # Java / Kotlin
+    "repo1.maven.org,repo.maven.apache.org,plugins.gradle.org,services.gradle.org,"
+    "downloads.gradle.org,"
+    # Rust / Ruby
+    "crates.io,static.crates.io,index.crates.io,rubygems.org,"
+    # Source hosting (read-only without credentials, which commands never get)
+    "github.com,api.github.com,codeload.github.com,objects.githubusercontent.com,"
+    "raw.githubusercontent.com"
+)
+SANDBOX_ALLOWED_DOMAINS = [
+    d.strip().lower() for d in
+    (os.getenv("SANDBOX_ALLOWED_DOMAINS", _DEFAULT_SANDBOX_DOMAINS) + ","
+     + os.getenv("SANDBOX_EXTRA_DOMAINS", "")).split(",")
+    if d.strip()
+]
+# Extra paths sandboxed commands may not read / may write (comma-separated).
+SANDBOX_DENY_READ_EXTRA = [
+    os.path.expanduser(p.strip()) for p in os.getenv("SANDBOX_DENY_READ_EXTRA", "").split(",")
+    if p.strip()
+]
+# Where per-workspace install dirs (pip --user, npm -g, go install, ...) live.
+SANDBOX_STATE_DIR = os.path.expanduser(
+    os.getenv("SANDBOX_STATE_DIR", os.path.join(WORKSPACE_DIR, "_sandbox"))
+)
+SANDBOX_ALLOW_WRITE_EXTRA = [
+    os.path.expanduser(p.strip()) for p in os.getenv("SANDBOX_ALLOW_WRITE_EXTRA", "").split(",")
+    if p.strip()
+]
+
 # Google OAuth (Phase 3)
 GOOGLE_CREDENTIALS_PATH = os.path.expanduser(
     os.getenv("GOOGLE_CREDENTIALS_PATH", "~/.ai-agents/google_credentials.json")
