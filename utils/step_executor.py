@@ -49,9 +49,14 @@ def run_shell(
         command: Raw command string (will be normalised).
         cwd:     Working directory for the subprocess.
         timeout: Wall-clock seconds before the process is killed.
-        env:     Optional environment dict; inherits parent env when None.
+        env:     Optional environment dict; a secret-scrubbed copy of the
+                 parent env when None.
     """
     normalized = normalize_command(command)
+    if env is None:
+        # Callers run LLM-written tests/oracles here: never hand them secrets.
+        from utils.safe_env import scrubbed_env
+        env = scrubbed_env()
     try:
         result = subprocess.run(
             normalized,

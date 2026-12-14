@@ -383,6 +383,9 @@ MIGRATIONS = [
     # exhausts its retry budget, and the stage to resume from once answered.
     "ALTER TABLE tasks ADD COLUMN escalation_context TEXT",
     "ALTER TABLE tasks ADD COLUMN resume_from TEXT",
+    # Crash recovery: the stage a pipeline was in when it last made progress,
+    # so a restart resumes there instead of re-running the whole pipeline.
+    "ALTER TABLE tasks ADD COLUMN checkpoint_stage TEXT",
 ]
 
 

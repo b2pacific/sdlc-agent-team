@@ -30,24 +30,7 @@ def setup_directories():
         os.makedirs(d, exist_ok=True)
 
 
-DEFAULT_RISK_RULES = [
-    ("command_pattern", r"\brm\s",
-     "Shell rm — may delete pre-existing files"),
-    ("command_pattern", r"\brmdir\s",
-     "Shell rmdir — may delete pre-existing directories"),
-    ("command_pattern", r"shutil\.rmtree",
-     "Python shutil.rmtree — recursive deletion"),
-    ("command_pattern", r"git\s+push",
-     "Git push — may overwrite existing remote branch"),
-    ("command_pattern", r"git\s+push.*--force",
-     "Git force-push — destructive remote overwrite"),
-    ("command_pattern", r"gh\s+pr\s+create",
-     "GitHub PR creation — creates a visible external artifact"),
-    ("command_pattern", r"DROP\s+TABLE",
-     "SQL DROP TABLE — destructive database operation"),
-    ("command_pattern", r"DROP\s+DATABASE",
-     "SQL DROP DATABASE — destructive database operation"),
-]
+from utils.command_policy import DEFAULT_RISK_RULES  # noqa: E402  (re-exported for eval/run_eval.py)
 
 
 def seed_risk_rules(db: DatabaseManager):
@@ -87,7 +70,11 @@ if __name__ == "__main__":
 
     # Start FastAPI + uvicorn in the main thread (blocking)
     display_host = "localhost" if CHAT_HOST in ("0.0.0.0", "::") else CHAT_HOST
+    from chat.auth import chat_secret
+    _secret = chat_secret()
     logger.info(f"Chat server starting — open http://{display_host}:{CHAT_PORT} in your browser")
+    # Printed once to the local console only (never sent anywhere).
+    print(f"\n  Chat UI login link: http://{display_host}:{CHAT_PORT}/#token={_secret}\n", flush=True)
     try:
         uvicorn.run(app, host=CHAT_HOST, port=CHAT_PORT, log_level="info")
     except BaseException:

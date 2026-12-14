@@ -3,12 +3,13 @@
 Validates that:
 1. TERMINAL_STATUSES in orchestrator/router.py is computed from PIPELINE_TEMPLATES,
    so no template's terminal_status can silently be absent from the set.
-2. deps_satisfied() unblocks dependents for every terminal status a template declares.
+2. deps_satisfied() unblocks dependents for every success status a template declares,
+   and never for a failed/cancelled dependency.
 """
 from __future__ import annotations
 
 import pytest
-from orchestrator.router import PIPELINE_TEMPLATES, TERMINAL_STATUSES
+from orchestrator.router import PIPELINE_TEMPLATES, TERMINAL_STATUSES, SUCCESS_TERMINAL_STATUSES
 
 
 class TestTerminalStatusCoverage:
@@ -87,17 +88,22 @@ class TestDepsSatisfied:
         self._add_dep(db, "B", "A")
         assert db.deps_satisfied("B") is True
 
-    def test_deps_satisfied_when_dep_failed(self, db):
-        self._create_task(db, "A", status="failed")
+    @pytest.mark.parametrize("failure_status", ["failed", "qa_exhausted", "cancelled"])
+    def test_failed_dep_does_not_satisfy_but_is_reported(self, db, failure_status):
+        """A failed/cancelled dependency must not unblock its dependent (which
+        would build on broken work); it is surfaced so the orchestrator can fail
+        the dependent instead of leaving it pending forever."""
+        self._create_task(db, "A", status=failure_status)
         self._create_task(db, "B", status="pending")
         self._add_dep(db, "B", "A")
-        assert db.deps_satisfied("B") is True
+        assert db.deps_satisfied("B") is False
+        assert db.get_failed_dependencies("B") == [{"task_id": "A", "status": failure_status}]
 
-    def test_deps_satisfied_when_dep_qa_exhausted(self, db):
-        self._create_task(db, "A", status="qa_exhausted")
+    def test_successful_dep_is_not_reported_as_failed(self, db):
+        self._create_task(db, "A", status="qa_passed")
         self._create_task(db, "B", status="pending")
         self._add_dep(db, "B", "A")
-        assert db.deps_satisfied("B") is True
+        assert db.get_failed_dependencies("B") == []
 
     def test_deps_not_satisfied_when_dep_pending(self, db):
         self._create_task(db, "A", status="pending")
@@ -115,9 +121,9 @@ class TestDepsSatisfied:
         self._create_task(db, "solo", status="pending")
         assert db.deps_satisfied("solo") is True
 
-    @pytest.mark.parametrize("terminal_status", list(TERMINAL_STATUSES))
-    def test_deps_satisfied_for_all_terminal_statuses(self, db, terminal_status):
-        """Parametrised: every terminal status must unblock a dependent."""
+    @pytest.mark.parametrize("terminal_status", sorted(SUCCESS_TERMINAL_STATUSES))
+    def test_deps_satisfied_for_all_success_statuses(self, db, terminal_status):
+        """Parametrised: every success terminal status must unblock a dependent."""
         a_id = f"A_{terminal_status}"
         b_id = f"B_{terminal_status}"
         self._create_task(db, a_id, status=terminal_status)

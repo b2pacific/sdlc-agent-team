@@ -13,17 +13,17 @@ Endpoints:
 import json
 import logging
 import os
-import secrets
 import threading
 from contextlib import asynccontextmanager
 from typing import Optional
 
-from fastapi import Depends, FastAPI, Header, Query, WebSocket, WebSocketDisconnect, HTTPException
+from fastapi import Depends, FastAPI, Header, Query, Request, WebSocket, WebSocketDisconnect, HTTPException
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from config import CHAT_SECRET, DB_PATH, OUTPUTS_DIR
+from config import DB_PATH, OUTPUTS_DIR
+from chat.auth import check_secret, host_allowed, origin_allowed
 from db.schema import initialize_db
 from db.manager import DatabaseManager
 from agents.chat.agent import ChatAgent
@@ -36,11 +36,13 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 def _require_auth(authorization: str = Header(default="")) -> None:
-    """Enforce Bearer token auth on HTTP routes when CHAT_SECRET is set."""
-    if not CHAT_SECRET:
-        return  # auth disabled — safe for local use
+    """Enforce Bearer token auth on HTTP API routes (always on).
+
+    The secret comes from CHAT_SECRET or, when unset, an auto-generated one
+    stored in .chat_secret (see chat/auth.py).
+    """
     scheme, _, token = authorization.partition(" ")
-    if scheme.lower() != "bearer" or not secrets.compare_digest(token, CHAT_SECRET):
+    if scheme.lower() != "bearer" or not check_secret(token):
         raise HTTPException(status_code=401, detail="Unauthorized")
 
 
@@ -105,6 +107,18 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="AI Agents Chat", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def _origin_and_host_guard(request: Request, call_next):
+    """Block cross-site requests and DNS-rebinding before any route runs."""
+    host = request.headers.get("host")
+    if not host_allowed(host):
+        return JSONResponse({"detail": "Host not allowed"}, status_code=403)
+    if request.method not in ("GET", "HEAD", "OPTIONS"):
+        if not origin_allowed(request.headers.get("origin"), host):
+            return JSONResponse({"detail": "Origin not allowed"}, status_code=403)
+    return await call_next(request)
 
 # Static files (frontend)
 _static_dir = os.path.join(os.path.dirname(__file__), "static")
@@ -291,7 +305,17 @@ async def task_message(task_id: str, req: TaskMessageRequest,
 
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket, token: str = Query(default="")):
-    if CHAT_SECRET and not secrets.compare_digest(token, CHAT_SECRET):
+    # Browsers don't apply CORS to WebSockets: without these checks any page
+    # the user visits could connect, read approvals and submit tasks.
+    host = websocket.headers.get("host")
+    if not host_allowed(host) or not origin_allowed(websocket.headers.get("origin"), host):
+        logger.warning(
+            "Rejected WebSocket from origin=%r host=%r",
+            websocket.headers.get("origin"), host,
+        )
+        await websocket.close(code=4403)
+        return
+    if not check_secret(token):
         await websocket.close(code=4401)
         return
     await websocket.accept()

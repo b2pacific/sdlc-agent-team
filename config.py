@@ -365,9 +365,16 @@ APPROVAL_TIMEOUT_SECONDS = int(os.getenv("APPROVAL_TIMEOUT_SECONDS", "600"))
 # WebSocket client connected, or when a notify-policy action fires.
 # Leave empty to disable Slack notifications for approvals.
 SLACK_APPROVAL_NOTIFY_EMAIL = os.getenv("SLACK_APPROVAL_NOTIFY_EMAIL", "")
-# Set to a long random string to restrict access when hosting on a cloud instance.
-# Leave empty to disable auth (safe for local-only use).
+# Chat auth is always on. Set CHAT_SECRET to choose the secret; when empty a
+# random one is generated once and stored in .chat_secret (see chat/auth.py).
 CHAT_SECRET = os.getenv("CHAT_SECRET", "")
+# Extra browser origins allowed to use the chat API/WebSocket, comma-separated
+# (e.g. "https://agents.example.com" when hosted behind a domain). Same-origin
+# requests from localhost / CHAT_HOST are always allowed.
+CHAT_ALLOWED_ORIGINS = [
+    o.strip().rstrip("/") for o in os.getenv("CHAT_ALLOWED_ORIGINS", "").split(",")
+    if o.strip()
+]
 
 # Sandbox mode — when True, write-tools return mock results instead of real API calls
 SANDBOX_MODE = os.getenv("SANDBOX_MODE", "false").lower() == "true"

@@ -136,6 +136,7 @@ class Orchestrator:
 
         self._active: set = set()
         self._active_lock = threading.Lock()
+        self._slow_warned: set = set()
         self._pool = ThreadPoolExecutor(max_workers=WORKER_THREADS)
         self._tasks_since_reflection = 0
         self._reflections_since_audit = 0
@@ -280,6 +281,10 @@ class Orchestrator:
         pending = self.db.get_tasks_by_status("pending")
         for task in pending:
             task_id = task["task_id"]
+            failed_deps = self.db.get_failed_dependencies(task_id)
+            if failed_deps:
+                self._fail_blocked_task(task_id, failed_deps)
+                continue
             if not self.db.deps_satisfied(task_id):
                 continue
             with self._active_lock:
@@ -288,6 +293,38 @@ class Orchestrator:
                 self._active.add(task_id)
             self._pool.submit(self._run_pipeline, task_id)
 
+    def _fail_blocked_task(self, task_id: str, failed_deps: list[dict]) -> None:
+        """Fail a pending task whose dependency failed or was cancelled.
+
+        Running it would build on broken or missing work. Failing it here also
+        propagates transitively: its own dependents see a failed dependency on
+        the next dispatch cycle.
+        """
+        with self._active_lock:
+            if task_id in self._active:
+                return
+        detail = ", ".join(f"{d['task_id']} ({d['status']})" for d in failed_deps)
+        error = f"dependency_failed: upstream task(s) did not succeed: {detail}"
+        logger.warning(f"[{task_id}] {error} — failing without running")
+        self.db.update_task_fields(task_id, status="failed", last_error=error)
+        from config import OUTPUTS_DIR
+        try:
+            os.makedirs(OUTPUTS_DIR, exist_ok=True)
+            with open(os.path.join(OUTPUTS_DIR, f"{task_id}.json"), "w") as f:
+                json.dump({
+                    "task_id": task_id,
+                    "status": "failed",
+                    "error": error,
+                    "failed_dependencies": failed_deps,
+                }, f, indent=2)
+        except OSError as e:
+            logger.warning(f"[{task_id}] could not write output: {e}")
+        if self._on_task_status_change:
+            try:
+                self._on_task_status_change(task_id, "failed", {"message": error})
+            except Exception as cb_err:
+                logger.debug(f"on_status_change callback failed for {task_id}: {cb_err}")
+
     # -------------------------------------------------------------------------
     # Main pipeline — dynamic routing
     # -------------------------------------------------------------------------
@@ -295,9 +332,26 @@ class Orchestrator:
     def _sweep_orphaned_tasks(self):
         """Detect and reset tasks that have been in-progress beyond the stale timeout."""
         orphans = self.db.get_orphaned_tasks(TASK_STALE_TIMEOUT)
-        if orphans:
-            logger.warning("Orphan sweep: resetting %d task(s): %s", len(orphans), orphans)
-            self.db.reset_stale_tasks(wipe_workspace_fn=self._wipe_workspace)
+        if not orphans:
+            return
+        # A task still owned by a worker thread in this process is slow, not
+        # orphaned: resetting it would flip a live pipeline back to pending.
+        # Wedged stages are bounded by the per-stage wall-clock budget instead.
+        with self._active_lock:
+            active = set(self._active)
+        dead = [t for t in orphans if t not in active]
+        for t in orphans:
+            if t in active and t not in self._slow_warned:
+                self._slow_warned.add(t)
+                logger.warning(
+                    "Task %s has been running longer than %ss — still owned by a "
+                    "worker, leaving it alone", t, TASK_STALE_TIMEOUT,
+                )
+        if dead:
+            logger.warning("Orphan sweep: resetting %d task(s): %s", len(dead), dead)
+            self.db.reset_stale_tasks(
+                wipe_workspace_fn=self._wipe_workspace, task_ids=dead,
+            )
 
     def _run_pipeline(self, task_id: str):
         logger.info(f"Pipeline start: {task_id}")
@@ -394,6 +448,7 @@ class Orchestrator:
             self._post_pipeline(task_id)
             with self._active_lock:
                 self._active.discard(task_id)
+            self._slow_warned.discard(task_id)
             logger.info(f"Pipeline end: {task_id}")
 
     # -------------------------------------------------------------------------
@@ -537,29 +592,36 @@ class Orchestrator:
     # -------------------------------------------------------------------------
 
     def _analyze_audit_patterns(self):
+        """Report risk rules that humans almost always approve.
+
+        This used to *disable* such rules automatically, which meant that
+        approving, say, force-push four times out of five switched that gate off
+        for every future task with no human decision. Safety rules are now only
+        ever changed by a person: the loop logs a recommendation and records it
+        in the audit log, and protected rules are never even suggested.
+        """
+        from utils.command_policy import PROTECTED_RULE_PATTERNS
         rule_stats = self.db.get_approval_rate_by_rule(since_days=30)
         for stat in rule_stats:
             tc = stat["trigger_count"]
             ac = stat["approved_count"]
             if tc < AUDIT_MIN_TRIGGER_COUNT:
                 continue
+            if stat["pattern"] in PROTECTED_RULE_PATTERNS:
+                continue
             approval_rate = ac / tc
             if approval_rate > AUDIT_RULE_APPROVAL_THRESHOLD:
-                self.db.disable_risk_rule(stat["rule_id"])
+                detail = (
+                    f"rule_id={stat['rule_id']} "
+                    f"pattern={stat['pattern']!r} "
+                    f"approval_rate={approval_rate:.2f} ({ac}/{tc}) — consider an "
+                    f"auto_approve approval policy for this rule"
+                )
                 self.db.log_capability_use(
-                    "system", "audit_loop", "auto_disable_rule",
-                    detail=(
-                        f"rule_id={stat['rule_id']} "
-                        f"pattern={stat['pattern']!r} "
-                        f"approval_rate={approval_rate:.2f} "
-                        f"({ac}/{tc})"
-                    ),
-                    violation=False,
+                    "system", "audit_loop", "recommend_rule_relaxation",
+                    detail=detail, violation=False,
                 )
-                logger.info(
-                    f"Audit loop: auto-disabled risk rule {stat['rule_id']} "
-                    f"(approval rate {approval_rate:.0%})"
-                )
+                logger.info(f"Audit loop recommendation (not applied): {detail}")
 
         violation_stats = self.db.get_violation_stats(since_days=30)
         if violation_stats:

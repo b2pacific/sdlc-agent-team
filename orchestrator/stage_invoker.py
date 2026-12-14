@@ -1,10 +1,12 @@
 from __future__ import annotations
 """StageInvoker — resolves agent calls for a single pipeline stage."""
 import logging
+import threading
 
 from config import MEMORY_MIN_RELEVANCE
 from utils.capabilities import enforce_capability, CapabilityViolation, can_use_local_tools
 from utils.llm_client import current_agent, current_task_local_tools
+from utils.stage_context import StageContext, current_stage
 
 logger = logging.getLogger(__name__)
 
@@ -65,14 +67,22 @@ class StageInvoker:
         # on_progress(task_id, msg) — optional, used for QA chunk progress
         self._on_progress = on_progress
 
-    def call(self, agent_name: str, inputs: dict, task_id: str, reg) -> object:
+    def call(self, agent_name: str, inputs: dict, task_id: str, reg,
+             cancel_event: threading.Event | None = None) -> object:
         token = current_agent.set(agent_name)
         local_token = current_task_local_tools.set(
             self._local_tools_for(agent_name, task_id)
         )
+        stage_token = current_stage.set(StageContext(
+            task_id=task_id,
+            agent=agent_name,
+            db=self._db,
+            cancelled=cancel_event or threading.Event(),
+        ))
         try:
             return self._call_inner(agent_name, inputs, task_id, reg)
         finally:
+            current_stage.reset(stage_token)
             current_agent.reset(token)
             current_task_local_tools.reset(local_token)
 

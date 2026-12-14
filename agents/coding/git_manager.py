@@ -44,7 +44,7 @@ def _git_env() -> dict:
         for key in ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL",
                     "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"):
             env.pop(key, None)
-        return env
+        return _disable_hooks(env)
 
     env = os.environ.copy()
     env.update({
@@ -62,6 +62,22 @@ def _git_env() -> dict:
     for key in list(env):
         if key.startswith("GIT_CONFIG_KEY_") or key.startswith("GIT_CONFIG_VALUE_") or key == "GIT_CONFIG_COUNT":
             del env[key]
+    return _disable_hooks(env)
+
+
+def _disable_hooks(env: dict) -> dict:
+    """Never run repository git hooks from credentialed git invocations.
+
+    Agents can write arbitrary files into the workspace, including
+    ``.git/hooks/*``. This env carries the user's/bot's credentials, so a hook
+    planted by an agent would run with them on the next trusted commit/push.
+    """
+    for key in list(env):
+        if key.startswith("GIT_CONFIG_KEY_") or key.startswith("GIT_CONFIG_VALUE_") or key == "GIT_CONFIG_COUNT":
+            del env[key]
+    env["GIT_CONFIG_COUNT"] = "1"
+    env["GIT_CONFIG_KEY_0"] = "core.hooksPath"
+    env["GIT_CONFIG_VALUE_0"] = "/dev/null"
     return env
 
 

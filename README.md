@@ -37,6 +37,9 @@ cp .env.example .env        # then fill in your keys
 python main.py              # starts the orchestrator plus the chat UI on http://localhost:8000
 ```
 
+The chat UI always requires a secret. Set `CHAT_SECRET`, or leave it empty and a
+secret is generated into `.chat_secret`; `main.py` prints a one-click login link.
+
 LLM calls go through the OpenAI API, or through the Claude Agent SDK when
 `USE_CLAUDE_CODE=true`. See `.env.example` for every setting. Gmail and Calendar access is
 optional: run `scripts/setup_google_auth.py` once.

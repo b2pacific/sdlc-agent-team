@@ -16,6 +16,17 @@ logger = logging.getLogger(__name__)
 from utils.task_status import TERMINAL_STATUSES, IN_PROGRESS_STATUSES
 
 
+def _runtime_success_statuses() -> frozenset[str]:
+    """Success terminal statuses derived from PIPELINE_TEMPLATES at call time."""
+    try:
+        from orchestrator.router import SUCCESS_TERMINAL_STATUSES as _router_success
+        return _router_success
+    except ImportError:
+        pass
+    from utils.task_status import SUCCESS_TERMINAL_STATUSES
+    return SUCCESS_TERMINAL_STATUSES
+
+
 def _runtime_terminal_statuses() -> frozenset[str]:
     """Return terminal statuses derived from PIPELINE_TEMPLATES at call time.
 
@@ -214,6 +225,7 @@ class DatabaseManager:
             "last_error", "last_failed_step", "review_feedback", "status",
             "workspace_path", "original_branch", "original_commit", "agent_branch",
             "description", "dispatched_at", "escalation_context", "resume_from",
+            "checkpoint_stage",
         }
         updates = {k: v for k, v in kwargs.items() if k in allowed}
         if not updates:
@@ -280,8 +292,13 @@ class DatabaseManager:
         self._commit()
 
     def deps_satisfied(self, task_id: str) -> bool:
-        terminals = tuple(_runtime_terminal_statuses())
-        placeholders = ",".join("?" * len(terminals))
+        """True when every dependency finished *successfully*.
+
+        A dependency that failed or was cancelled never satisfies its
+        dependents; the orchestrator fails them via ``get_failed_dependencies``.
+        """
+        successes = tuple(_runtime_success_statuses())
+        placeholders = ",".join("?" * len(successes))
         row = self._execute(
             f"""
             SELECT COUNT(*) AS cnt FROM task_deps td
@@ -289,9 +306,24 @@ class DatabaseManager:
             WHERE td.task_id = ?
               AND (t.task_id IS NULL OR t.status NOT IN ({placeholders}))
             """,
-            (task_id, *terminals),
+            (task_id, *successes),
         ).fetchone()
         return row["cnt"] == 0
+
+    def get_failed_dependencies(self, task_id: str) -> list[dict]:
+        """Dependencies of *task_id* that ended in a failure status."""
+        from utils.task_status import FAILURE_TERMINAL_STATUSES
+        failures = tuple(FAILURE_TERMINAL_STATUSES)
+        placeholders = ",".join("?" * len(failures))
+        rows = self._execute(
+            f"""
+            SELECT t.task_id AS task_id, t.status AS status FROM task_deps td
+            JOIN tasks t ON t.task_id = td.depends_on
+            WHERE td.task_id = ? AND t.status IN ({placeholders})
+            """,
+            (task_id, *failures),
+        ).fetchall()
+        return [dict(r) for r in rows]
 
     def task_exists(self, task_id: str) -> bool:
         row = self._execute(
@@ -307,32 +339,57 @@ class DatabaseManager:
         )
         self._commit()
 
-    def reset_stale_tasks(self, wipe_workspace_fn=None) -> list[str]:
-        """
-        Reset all mid-flight tasks back to pending on startup (crash recovery).
+    # Stage a crash-recovered task resumes at, keyed by the stage it was in.
+    # Only stages whose inputs can be rebuilt from DB-persisted artifacts are
+    # listed; qa steps back to test_designer (whose output QA needs and which
+    # is only persisted once QA writes its report). Anything else restarts.
+    _CRASH_RESUME_TARGET = {
+        "coding": "coding",
+        "reviewer": "reviewer",
+        "test_designer": "test_designer",
+        "qa": "test_designer",
+        "verifier": "verifier",
+    }
 
-        Preserves last_error, last_failed_step, and retry_count so the planner
-        can resume intelligently from where the previous run left off rather
-        than starting from scratch. Workspaces are also preserved — recon will
-        detect the existing repo and generate a resume plan.
+    def reset_stale_tasks(self, wipe_workspace_fn=None,
+                          task_ids: list[str] | None = None) -> list[str]:
+        """
+        Reset mid-flight tasks back to pending (crash recovery).
+
+        With ``task_ids=None`` (startup) every in-progress task is reset. The
+        periodic orphan sweep passes an explicit list so tasks that are still
+        running in this process are never touched.
+
+        Preserves last_error and last_failed_step, and the workspace. When the
+        task's ``checkpoint_stage`` maps to a resumable stage, ``resume_from``
+        is set so the orchestrator reuses the persisted pipeline and resumes
+        there instead of re-running every stage.
 
         Returns the list of task_ids that were reset.
         """
         in_progress = _runtime_in_progress_statuses()
         placeholders = ",".join("?" * len(in_progress))
-        rows = self._execute(
-            f"SELECT task_id FROM tasks WHERE status IN ({placeholders})",
-            tuple(in_progress),
-        ).fetchall()
+        sql = (
+            f"SELECT task_id, checkpoint_stage, resume_from FROM tasks "
+            f"WHERE status IN ({placeholders})"
+        )
+        params: tuple = tuple(in_progress)
+        if task_ids is not None:
+            if not task_ids:
+                return []
+            sql += f" AND task_id IN ({','.join('?' * len(task_ids))})"
+            params += tuple(task_ids)
+        rows = self._execute(sql, params).fetchall()
         reset_ids = [r["task_id"] for r in rows]
-        for task_id in reset_ids:
-            # Keep last_error / last_failed_step / retry_count intact so the
-            # planner sees the full error history and can resume mid-task.
+        for r in rows:
+            resume_from = r["resume_from"] or self._CRASH_RESUME_TARGET.get(
+                r["checkpoint_stage"] or ""
+            )
             self._execute(
                 "UPDATE tasks SET status='pending', dispatched_at=NULL, "
-                "retry_count=0, debug_count=0, updated_at=? "
+                "retry_count=0, debug_count=0, resume_from=?, updated_at=? "
                 "WHERE task_id=?",
-                (_now(), task_id),
+                (resume_from, _now(), r["task_id"]),
             )
         if reset_ids:
             self._commit()
