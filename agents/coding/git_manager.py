@@ -161,6 +161,45 @@ def commit_changes(task_id, workspace, branch_name=None, task_description: str =
         logger.info(f"Committed changes for {task_id}: {msg}")
 
 
+_DEFAULT_GITIGNORE = (
+    ".venv/\nvenv/\n__pycache__/\n*.pyc\n.pytest_cache/\nnode_modules/\n"
+    ".DS_Store\n"
+)
+
+
+def ensure_workspace_repo(workspace) -> str | None:
+    """Make an internal task workspace its own git repository.
+
+    Internal workspaces live under the orchestrator's own checkout. Without a
+    repo of their own, git walked up into *that* repo, where ``workspace/`` is
+    ignored, so agent work was never committed ("No changes to commit"); and
+    ``git add -A`` would have staged the user's own uncommitted project changes.
+
+    Creates the repo (default branch ``main``) with a ``.gitignore`` and a
+    baseline commit when ``workspace/.git`` is missing. Returns HEAD, or None
+    if git failed.
+    """
+    env = _local_git_env()
+    if not os.path.exists(os.path.join(workspace, ".git")):
+        init = _run(["git", "init", "-q", "-b", "main"], cwd=workspace, env=env)
+        if init.returncode != 0:
+            logger.warning(f"git init failed in {workspace}: {init.stderr or init.stdout}")
+            return None
+        gi = os.path.join(workspace, ".gitignore")
+        if not os.path.exists(gi):
+            with open(gi, "w") as f:
+                f.write(_DEFAULT_GITIGNORE)
+        _run(["git", "add", "-A"], cwd=workspace, env=env)
+        base = _run(["git", "commit", "-q", "--allow-empty", "-m", "workspace baseline"],
+                    cwd=workspace, env=env)
+        if base.returncode != 0:
+            logger.warning(f"baseline commit failed in {workspace}: {base.stderr or base.stdout}")
+            return None
+        logger.info(f"Initialised task repository in {workspace}")
+    head = _run(["git", "rev-parse", "HEAD"], cwd=workspace, env=env)
+    return head.stdout.strip() if head.returncode == 0 else None
+
+
 def capture_repo_state(workspace) -> tuple[str | None, str | None]:
     env = _local_git_env()
     branch = _run("git rev-parse --abbrev-ref HEAD", cwd=workspace, env=env)

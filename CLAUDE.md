@@ -62,7 +62,7 @@ A task can pin its routing by including a `Pipeline type: <name>` line anywhere 
 | Reviewer | `agents/reviewer/agent.py` | LLM-powered: reviews correctness, security, and code quality; approves or feeds findings back into replanning; only sends plan-touched files to the LLM (falls back to all workspace files if no file steps exist) |
 | TestDesigner | `agents/test_designer/agent.py` | LLM-powered: builds a structured code inventory and lists prioritised test cases (no test code, no execution). Output feeds the QA agent or stands alone as the `test_design` pipeline result |
 | QA/SDET | `agents/qa/agent.py` | LLM-powered: takes test cases from TestDesigner, generates executable test code, self-reviews assertions, runs them in chunks, analyses coverage |
-| Verifier | `agents/verifier/agent.py` | LLM-powered (gap 5): maps each acceptance criterion → satisfying test/code (traceability), and generates + runs **independent** property/golden oracle tests against the real implementation to break the LLM-checks-LLM circularity. `unmet` verdict loops back to `coding` (`VERIFIER_MAX_RETRIES`), then escalates. Runs after QA in `full_sdlc`/`build_and_test` |
+| Verifier | `agents/verifier/agent.py` | LLM-powered (gap 5): when the pipeline has no PM spec (`build_and_test`, `plan_and_build`) it first derives acceptance criteria from the task description, so it never silently passes through; maps each acceptance criterion → satisfying test/code (traceability), and generates + runs **independent** property/golden oracle tests against the real implementation to break the LLM-checks-LLM circularity. `unmet` verdict loops back to `coding` (`VERIFIER_MAX_RETRIES`), then escalates. Runs after QA in `full_sdlc`/`build_and_test` |
 | Debugger | `agents/debugger/agent.py` | LLM-powered with tool use: fetches external context to research failures, generates patch plans; applies via Builder |
 | SelfMonitor | `agents/self_monitor/agent.py` | Watches the team's own vital signs (gap 2): rolling success rate, stuck-task count, escalation backlog. Fires `monitor_alerts` (reusing the external monitor's alert table + WebSocket push) on threshold trips, deduped by `[kind]` prefix. Runs on a periodic orchestrator sweep (`SELF_MONITOR_INTERVAL`) |
 | Research | `agents/research/agent.py` | LLM-powered: answers queries with insights, sources, and summaries; cached in DB |
@@ -247,6 +247,10 @@ The planner generates plans using these step types, executed sequentially by the
 | `KNOWLEDGE_EMBEDDING_MODEL` | `text-embedding-3-small` | OpenAI embedding model used by the knowledge agent |
 | `MONITOR_CHECK_INTERVAL` | `300` | Seconds between monitor sweep runs in the orchestrator loop |
 | `BRIEFING_LOOKBACK_HOURS` | `24` | Hours of task history included in a daily briefing |
+
+## Task workspaces
+
+Internal task workspaces (`workspace/<task_id>`) live inside this repo's checkout, so each one is made **its own git repository** by the coding agent (`git_manager.ensure_workspace_repo`: `main` branch, default `.gitignore`, a "workspace baseline" commit recorded as `original_commit`). Every sandboxed command in an internal workspace also gets `GIT_CEILING_DIRECTORIES=<WORKSPACE_DIR>`, so git can never discover — and stage or commit into — the orchestrator's own repo. `WorkspaceToolRunner` strips a re-stated workspace prefix (`workspace/<task>/foo.py` → `foo.py`) when no such real subdirectory exists.
 
 ## Concurrency
 

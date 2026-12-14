@@ -283,10 +283,23 @@ def build_profile(workspace: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+def with_git_ceiling(env: dict, workspace: str) -> dict:
+    """Stop git discovering the orchestrator's own repo from a task workspace.
+
+    Internal task workspaces sit inside the orchestrator's checkout. A
+    workspace without its own ``.git`` would otherwise resolve to that repo.
+    """
+    from config import WORKSPACE_DIR
+    ws_root = _real(WORKSPACE_DIR)
+    if _real(workspace).startswith(ws_root + os.sep):
+        env["GIT_CEILING_DIRECTORIES"] = ws_root
+    return env
+
+
 def sandbox_env(base_env: dict, workspace: str, proxy_port: int | None) -> dict:
     """Environment additions: proxy + install locations redirected into state."""
     state = state_dir(workspace)
-    env = dict(base_env)
+    env = with_git_ceiling(dict(base_env), workspace)
     env.update({
         "PYTHONUSERBASE": os.path.join(state, "pyuser"),
         "npm_config_prefix": os.path.join(state, "npm-global"),
@@ -353,7 +366,7 @@ def run(command: str, cwd: str, timeout: float | None = None,
         argv = [SANDBOX_EXEC, "-p", build_profile(cwd),
                 "/bin/sh", "-c", command]
     else:
-        full_env = base
+        full_env = with_git_ceiling(dict(base), cwd)
         argv = ["/bin/sh", "-c", command]
 
     proc = subprocess.Popen(

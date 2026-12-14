@@ -24,7 +24,38 @@ def _patch_verify(monkeypatch, payload):
 
 
 class TestVerdict:
-    def test_no_criteria_passes_through(self, tmp_path):
+    def test_no_criteria_and_nothing_derivable_passes_through(self, tmp_path, monkeypatch):
+        import agents.verifier.agent as mod
+        monkeypatch.setattr(mod, "derive_acceptance_criteria", lambda *a, **k: [])
+        res = VerifierAgent().run(_task(tmp_path), acceptance_criteria=[])
+        assert res.verdict == "verified"
+
+    def test_no_spec_derives_criteria_and_verifies(self, tmp_path, monkeypatch):
+        """build_and_test has no PM stage: criteria come from the description."""
+        import agents.verifier.agent as mod
+        monkeypatch.setattr(mod, "derive_acceptance_criteria",
+                            lambda *a, **k: ["get on missing key returns None"])
+        seen = {}
+
+        def fake_verify(task, criteria, *a, **k):
+            seen["criteria"] = criteria
+            return {"criteria": [{"criterion": criteria[0], "status": "unmet"}],
+                    "oracles": []}
+
+        _patch_verify(monkeypatch, None)
+        monkeypatch.setattr(mod, "verify", fake_verify)
+        res = VerifierAgent().run(_task(tmp_path), acceptance_criteria=[])
+        assert seen["criteria"] == ["get on missing key returns None"]
+        assert res.verdict == "unmet"
+        assert "derived from the task description" in res.summary
+
+    def test_derivation_failure_passes_through(self, tmp_path, monkeypatch):
+        import agents.verifier.agent as mod
+
+        def boom(*a, **k):
+            raise ValueError("bad json")
+
+        monkeypatch.setattr(mod, "derive_acceptance_criteria", boom)
         res = VerifierAgent().run(_task(tmp_path), acceptance_criteria=[])
         assert res.verdict == "verified"
 

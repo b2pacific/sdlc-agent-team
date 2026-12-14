@@ -22,7 +22,7 @@ from utils.workspace import (
     read_workspace_files, filter_workspace_to_plan, resolve_task_workspace,
     _TEST_PREFIXES, _TEST_SUFFIXES,
 )
-from agents.verifier.llm import verify
+from agents.verifier.llm import verify, derive_acceptance_criteria
 
 logger = logging.getLogger(__name__)
 
@@ -38,8 +38,28 @@ class VerifierAgent:
         plan_steps = plan_steps or []
         qa_summary = qa_summary or {}
 
-        # No acceptance criteria to check against → nothing to verify. Pass
-        # through rather than block (e.g. a task with no formal spec).
+        # Pipelines without a PM stage (build_and_test, plan_and_build) have no
+        # spec. Passing through there made the verifier a no-op on exactly the
+        # unattended coding runs it exists to gate, so derive the criteria from
+        # the task description instead.
+        derived = False
+        if not acceptance_criteria:
+            try:
+                acceptance_criteria = derive_acceptance_criteria(
+                    task, model=model_for("verifier"),
+                )
+                derived = bool(acceptance_criteria)
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[{task_id}] verifier: deriving criteria failed: {e}")
+                acceptance_criteria = []
+            if derived:
+                logger.info(
+                    f"[{task_id}] verifier: no spec — derived "
+                    f"{len(acceptance_criteria)} criteria from the task description"
+                )
+
+        # Still nothing checkable → nothing to verify. Pass through rather than
+        # block (e.g. a task whose description states no testable requirement).
         if not acceptance_criteria:
             logger.info(f"[{task_id}] verifier: no acceptance criteria — passing through")
             return VerificationResult(
@@ -76,6 +96,8 @@ class VerifierAgent:
         verdict = "verified" if not unmet else "unmet"
 
         summary = parsed.get("summary", "")
+        if derived:
+            summary = "(criteria derived from the task description) " + summary
         summary = (
             f"{verdict.upper()}: {len(criteria)} criteria checked, "
             f"{len([o for o in oracles if o['executed']])} oracle(s) run, "

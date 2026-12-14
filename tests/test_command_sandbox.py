@@ -345,3 +345,91 @@ class TestTrustedGit:
         assert keys["core.fsmonitor"] == "false"
         assert keys["core.hooksPath"] == "/dev/null"
         assert keys["commit.gpgSign"] == "false"
+
+
+# --------------------------------------------------------------------------- eval findings
+class TestWorkspacePathNormalization:
+    """Eval run: QA wrote workspace/<task>/test_x.py into a nested copy."""
+
+    def _runner(self, root, name="task_x"):
+        from utils.workspace_tools import WorkspaceToolRunner
+        ws = root / "workspace" / name
+        ws.mkdir(parents=True)
+        return ws, WorkspaceToolRunner(str(ws))
+
+    @pytest.mark.parametrize("given", [
+        "workspace/task_x/test_a.py", "task_x/test_a.py", "./workspace/task_x/test_a.py",
+    ])
+    def test_restated_workspace_prefix_is_stripped(self, tmp_path, given):
+        ws, r = self._runner(tmp_path)
+        assert "error" not in r.execute("write_workspace_file", {"path": given, "content": "x"})
+        assert (ws / "test_a.py").read_text() == "x"
+        assert not (ws / "workspace").exists() and not (ws / "task_x").exists()
+        assert r.execute("read_workspace_file", {"path": given})["content"] == "x"
+
+    def test_real_subdirectory_is_respected(self, tmp_path):
+        ws, r = self._runner(tmp_path)
+        (ws / "workspace").mkdir()
+        r.execute("write_workspace_file", {"path": "workspace/task_x/a.py", "content": "y"})
+        assert (ws / "workspace" / "task_x" / "a.py").exists()
+
+    def test_unrelated_relative_path_untouched(self, tmp_path):
+        ws, r = self._runner(tmp_path)
+        r.execute("write_workspace_file", {"path": "src/mod.py", "content": "z"})
+        assert (ws / "src" / "mod.py").exists()
+
+
+class TestTaskWorkspaceRepo:
+    """Eval run: internal workspaces resolved to the orchestrator's own repo."""
+
+    @pytest.fixture
+    def nested(self, tmp_path, monkeypatch):
+        import config
+        proj = tmp_path / "proj"
+        proj.mkdir()
+        g = ["git", "-c", "user.name=u", "-c", "user.email=u@u"]
+        subprocess.run(["git", "init", "-q"], cwd=proj, check=True)
+        (proj / ".gitignore").write_text("workspace/\n")
+        (proj / "app.py").write_text("v1\n")
+        subprocess.run(["git", "add", "-A"], cwd=proj, check=True)
+        subprocess.run(g + ["commit", "-qm", "base"], cwd=proj, check=True)
+        (proj / "app.py").write_text("USER'S UNCOMMITTED WORK\n")  # dirty tracked file
+        ws_root = proj / "workspace"
+        ws = ws_root / "t1"
+        ws.mkdir(parents=True)
+        monkeypatch.setattr(config, "WORKSPACE_DIR", str(ws_root))
+        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=proj,
+                              capture_output=True, text=True).stdout.strip()
+        return proj, ws, head
+
+    def _parent_untouched(self, proj, head):
+        now = subprocess.run(["git", "rev-parse", "HEAD"], cwd=proj,
+                             capture_output=True, text=True).stdout.strip()
+        staged = subprocess.run(["git", "diff", "--cached", "--name-only"], cwd=proj,
+                                capture_output=True, text=True).stdout.strip()
+        assert now == head and staged == ""
+        assert (proj / "app.py").read_text() == "USER'S UNCOMMITTED WORK\n"
+
+    def test_ensure_repo_isolates_commits(self, nested, monkeypatch):
+        from agents.coding import git_manager
+        proj, ws, head = nested
+        baseline = git_manager.ensure_workspace_repo(str(ws))
+        assert baseline and (ws / ".git").is_dir()
+        assert "node_modules/" in (ws / ".gitignore").read_text()
+        monkeypatch.setattr(git_manager, "_generate_commit_message", lambda *a: "feat: x")
+        (ws / "lru.py").write_text("code\n")
+        git_manager.commit_changes("t1", str(ws))
+        log = subprocess.run(["git", "log", "--format=%s"], cwd=ws,
+                             capture_output=True, text=True).stdout.split("\n")
+        assert log[:2] == ["feat: x", "workspace baseline"]
+        self._parent_untouched(proj, head)
+        assert git_manager.ensure_workspace_repo(str(ws)) != baseline  # idempotent: HEAD moved
+
+    def test_without_repo_git_never_reaches_parent(self, nested):
+        from agents.coding import git_manager
+        proj, ws, head = nested
+        (ws / "lru.py").write_text("code\n")
+        git_manager.commit_changes("t1", str(ws))   # must not commit into proj
+        r = sandbox.run("git status --porcelain", cwd=str(ws))
+        assert r.returncode != 0 and "not a git repository" in r.stderr.lower()
+        self._parent_untouched(proj, head)

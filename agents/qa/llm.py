@@ -335,7 +335,7 @@ On setup failure (can't install deps or build the project):
 def _build_qa_context(task: dict, test_cases: list, code_analysis: dict,
                       workspace: str) -> str:
     existing_files = _list_workspace_files(workspace)
-    parts = [f"LOCAL WORKSPACE: {workspace}"]
+    parts = [f"LOCAL WORKSPACE: {workspace}\n(Tool paths are relative to this directory: write 'foo.py', not 'workspace/<task>/foo.py' or the absolute path. Commands already run with this directory as cwd.)"]
 
     if existing_files:
         parts.append("\nWORKSPACE FILES (read relevant ones before writing tests):")
