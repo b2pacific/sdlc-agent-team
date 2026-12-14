@@ -361,6 +361,12 @@ SCHEDULER_MAX_RECURRING = 50
 CHAT_HOST = os.getenv("CHAT_HOST", "127.0.0.1")
 CHAT_PORT = int(os.getenv("CHAT_PORT", "8000"))
 APPROVAL_TIMEOUT_SECONDS = int(os.getenv("APPROVAL_TIMEOUT_SECONDS", "600"))
+# When an approval needs a human but nobody can answer (no chat UI connected
+# and no Slack notification configured), deny at once instead of blocking the
+# stage for APPROVAL_TIMEOUT_SECONDS and then denying anyway.
+APPROVAL_FAIL_FAST_UNATTENDED = (
+    os.getenv("APPROVAL_FAIL_FAST_UNATTENDED") or "true"
+).lower() == "true"
 # Email address (Slack DM target) to notify when a require_human approval has no
 # WebSocket client connected, or when a notify-policy action fires.
 # Leave empty to disable Slack notifications for approvals.
@@ -387,15 +393,15 @@ SANDBOX_MODE = os.getenv("SANDBOX_MODE", "false").lower() == "true"
 # auto     — use the best backend for this OS (macOS: seatbelt); none → see REQUIRED
 # seatbelt — macOS sandbox-exec
 # off      — no OS isolation (policy + scrubbed env still apply)
-COMMAND_SANDBOX = os.getenv("COMMAND_SANDBOX", "auto").strip().lower()
+COMMAND_SANDBOX = (os.getenv("COMMAND_SANDBOX") or "auto").strip().lower()
 # When true and no sandbox backend is available, agent commands are refused
 # (fail closed). Set false to run unsandboxed with a startup warning instead.
-SANDBOX_REQUIRED = os.getenv("SANDBOX_REQUIRED", "true").lower() == "true"
+SANDBOX_REQUIRED = (os.getenv("SANDBOX_REQUIRED") or "true").lower() == "true"
 # Network for sandboxed commands:
 #   allowlist — localhost + SANDBOX_ALLOWED_DOMAINS through a filtering proxy
 #   none      — localhost only
 #   open      — unrestricted
-SANDBOX_NETWORK = os.getenv("SANDBOX_NETWORK", "allowlist").strip().lower()
+SANDBOX_NETWORK = (os.getenv("SANDBOX_NETWORK") or "allowlist").strip().lower()
 _DEFAULT_SANDBOX_DOMAINS = (
     # Python
     "pypi.org,files.pythonhosted.org,"
@@ -414,7 +420,7 @@ _DEFAULT_SANDBOX_DOMAINS = (
 )
 SANDBOX_ALLOWED_DOMAINS = [
     d.strip().lower() for d in
-    (os.getenv("SANDBOX_ALLOWED_DOMAINS", _DEFAULT_SANDBOX_DOMAINS) + ","
+    ((os.getenv("SANDBOX_ALLOWED_DOMAINS") or _DEFAULT_SANDBOX_DOMAINS) + ","
      + os.getenv("SANDBOX_EXTRA_DOMAINS", "")).split(",")
     if d.strip()
 ]
@@ -424,9 +430,10 @@ SANDBOX_DENY_READ_EXTRA = [
     if p.strip()
 ]
 # Where per-workspace install dirs (pip --user, npm -g, go install, ...) live.
-SANDBOX_STATE_DIR = os.path.expanduser(
-    os.getenv("SANDBOX_STATE_DIR", os.path.join(WORKSPACE_DIR, "_sandbox"))
-)
+# (An empty value in .env means "use the default", never "current directory".)
+SANDBOX_STATE_DIR = os.path.abspath(os.path.expanduser(
+    os.getenv("SANDBOX_STATE_DIR") or os.path.join(WORKSPACE_DIR, "_sandbox")
+))
 SANDBOX_ALLOW_WRITE_EXTRA = [
     os.path.expanduser(p.strip()) for p in os.getenv("SANDBOX_ALLOW_WRITE_EXTRA", "").split(",")
     if p.strip()

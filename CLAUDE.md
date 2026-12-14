@@ -240,6 +240,7 @@ The planner generates plans using these step types, executed sequentially by the
 | `SANDBOX_ALLOWED_DOMAINS` / `SANDBOX_EXTRA_DOMAINS` | registries + GitHub | Domains sandboxed commands may reach (subdomains included); `EXTRA` appends to the default list |
 | `SANDBOX_DENY_READ_EXTRA` / `SANDBOX_ALLOW_WRITE_EXTRA` | `""` | Extra comma-separated paths to hide from / make writable for sandboxed commands |
 | `SANDBOX_STATE_DIR` | `workspace/_sandbox` | Per-workspace redirected install dirs; removed when a task workspace is wiped |
+| `APPROVAL_FAIL_FAST_UNATTENDED` | `true` | When an approval needs a human but none is reachable (no chat UI connected, no Slack notify), deny immediately (`no_approver`) instead of blocking the stage for `APPROVAL_TIMEOUT_SECONDS` |
 | `KNOWLEDGE_CHUNK_SIZE` | `800` | Words per knowledge chunk |
 | `KNOWLEDGE_CHUNK_OVERLAP` | `100` | Overlapping words between adjacent chunks |
 | `KNOWLEDGE_TOP_K` | `5` | Number of chunks returned per knowledge query |
@@ -266,6 +267,7 @@ Agents run shell commands on the host, so every agent-chosen command is constrai
   - *Network* (`SANDBOX_NETWORK`): `allowlist` (default) permits localhost plus `SANDBOX_ALLOWED_DOMAINS` through an in-process filtering proxy (`utils/egress_proxy.py`; CONNECT/HTTP to ports 80/443 only, TLS untouched); `none` = localhost only; `open` = unrestricted. The chat port and Docker/Podman/SSH-agent/gpg-agent sockets are always blocked.
   - Timed-out commands have their whole process group killed.
   - `SANDBOX_REQUIRED=true` (default): when no backend is available (e.g. Linux — no bubblewrap backend yet) agent commands are **refused** (exit 126); the orchestrator's own fixed git commands still run, credential-free.
+- **Smoke test** (`eval/sandbox_smoke.py`): replays real agent command sequences (pip/pytest, npm, go, git, background servers, abuse attempts) through the live policy → sandbox → proxy path without LLM calls. Run it after changing any of these layers.
 - **Trusted git** (`agents/coding/git_manager.py`): local git ops use `safe_env.trusted_git_env()` (no credentials) inside the sandbox, with `GIT_SAFETY_OVERRIDES` (hooksPath=/dev/null, fsmonitor/gpgSign off, pager/editor neutered) beating any repo config; arguments are passed as argv (the LLM-written commit message never reaches a shell). Host-side read-only git (`workspace_state`, `build_check`, coding retry diff) uses the same env. Only `_git_env()` carries credentials, reserved for a future delivery stage.
 - **Stage cancellation** (`utils/stage_context.py`): a stage that exceeds its wall-clock budget is flagged cancelled; its abandoned thread's workspace tool calls are refused so it can't race the retry.
 - **Chat server** (`chat/auth.py`): secret always required; WebSocket and non-GET HTTP requests must come from an allowed Origin; Host header checked against DNS rebinding.
