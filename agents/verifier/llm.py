@@ -48,7 +48,10 @@ NEW self-contained test that imports and exercises the REAL implementation (neve
 re-implement the logic; never assert on mocks). Give it a unique filename and a \
 run_command. For criteria that need external services, network, randomness, or \
 human judgement, set feasible=false and give a short skip_reason. Prefer the \
-project's existing test framework/language; match the workspace's language.
+project's existing test framework/language; match the workspace's language. \
+The oracle file is written at "path" relative to the workspace root, and \
+run_command is executed WITH THE WORKSPACE ROOT AS ITS WORKING DIRECTORY: do not \
+cd anywhere and do not use absolute paths (e.g. "python3 -m pytest -q verify_oracle_1.py").
 
 Return ONLY this JSON:
 {

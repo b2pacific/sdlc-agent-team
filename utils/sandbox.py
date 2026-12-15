@@ -308,6 +308,14 @@ def sandbox_env(base_env: dict, workspace: str, proxy_port: int | None) -> dict:
         "GEM_HOME": os.path.join(state, "gem"),
         "PIP_DISABLE_PIP_VERSION_CHECK": "1",
     })
+    # Executables installed into those redirected locations (pytest, black,
+    # npm -g CLIs, go install binaries ...) must be runnable by name. Without
+    # this, `pip install pytest` succeeded but `pytest ...` was "command not
+    # found", and every verifier oracle failed.
+    bins = [os.path.join(state, d) for d in (
+        "pyuser/bin", "npm-global/bin", "gobin", "cargo/bin", "gem/bin",
+    )]
+    env["PATH"] = os.pathsep.join(bins + [env.get("PATH", os.defpath)])
     if proxy_port:
         url = f"http://127.0.0.1:{proxy_port}"
         for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy",

@@ -13,6 +13,7 @@ Verdict ``unmet`` is routed back to coding by the ``verifier_unmet`` predicate
 """
 import logging
 import os
+import re
 
 from utils.retry import retry
 from utils.result_types import VerificationResult
@@ -145,6 +146,7 @@ class VerifierAgent:
                 os.makedirs(os.path.dirname(dest), exist_ok=True)
                 with open(dest, "w") as f:
                     f.write(content)
+                run_command = self._normalize_oracle_command(run_command, workspace)
                 res = run_shell(run_command, cwd=workspace)
                 results.append({
                     "criterion": criterion, "feasible": True, "executed": True,
@@ -156,6 +158,13 @@ class VerifierAgent:
                     f"[{task_id}] oracle '{path}' → "
                     f"{'PASS' if res.ok else 'FAIL'} (criterion: {criterion[:60]})"
                 )
+                if not res.ok:
+                    # Without the output a failing oracle is undiagnosable
+                    # (an infra error looks exactly like a real defect).
+                    logger.info(
+                        f"[{task_id}] oracle '{path}' command={res.command[:200]!r} "
+                        f"rc={res.returncode} output={(res.output or '')[-400:]!r}"
+                    )
             except Exception as e:  # a broken oracle must not sink verification
                 logger.warning(f"[{task_id}] oracle '{path}' errored: {e}")
                 results.append({
@@ -191,6 +200,29 @@ class VerifierAgent:
             if o.get("executed") and o.get("passed") is True
         }
         return [c for c in unmet if c not in passed_oracle_criteria]
+
+    _LEADING_CD = re.compile(r"""^\s*cd\s+('[^']*'|"[^"]*"|[^\s;&|]+)\s*(&&|;)\s*""")
+
+    @classmethod
+    def _normalize_oracle_command(cls, command: str, workspace: str) -> str:
+        """Drop leading ``cd <dir> &&`` hops that leave the workspace.
+
+        Oracles are written into, and run from, the workspace root. A live eval
+        showed the model prefixing ``cd '<project root>' &&``, which moved the
+        command away from the oracle file ("file or directory not found") and
+        failed every oracle. A ``cd`` into a subdirectory of the workspace is
+        kept.
+        """
+        ws = os.path.realpath(workspace)
+        while True:
+            m = cls._LEADING_CD.match(command)
+            if not m:
+                return command
+            target = m.group(1).strip("'\"")
+            full = os.path.realpath(os.path.join(ws, os.path.expanduser(target)))
+            if full != ws and full.startswith(ws + os.sep):
+                return command  # legitimate hop into a workspace subdirectory
+            command = command[m.end():]
 
     @staticmethod
     def _safe_join(workspace: str, rel_path: str) -> "str | None":

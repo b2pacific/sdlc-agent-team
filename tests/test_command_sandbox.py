@@ -129,6 +129,9 @@ class TestProfile:
         assert env["HTTPS_PROXY"] == "http://127.0.0.1:4567"
         assert "localhost" in env["NO_PROXY"]
         assert "-Dhttps.proxyPort=4567" in env["MAVEN_OPTS"]
+        path = env["PATH"].split(os.pathsep)
+        assert path[0] == os.path.join(state, "pyuser/bin")
+        assert os.path.join(state, "gobin") in path and path[-1] == "/usr/bin"
         assert not state.startswith(os.path.realpath(ws_root / "task_a"))
 
     def test_remove_state(self, ws_root):

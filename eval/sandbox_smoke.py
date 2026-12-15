@@ -77,6 +77,9 @@ try:
     check("py: venv + pip install pytest/requests via proxy", res.get("returncode") == 0, res.get("stderr", "")[-300:] or res.get("error"))
     res = cmd(r, ".venv/bin/python -m pytest -q")
     check("py: pytest passes", res.get("returncode") == 0 and "1 passed" in res.get("stdout", ""), res.get("stdout", "")[-300:])
+    # Bare CLI after a non-venv install — how verifier oracles invoke pytest.
+    res = cmd(r, f"({PY} -m pip install --break-system-packages -q pytest 2>/dev/null || {PY} -m pip install -q pytest) && pytest -q test_calc.py 2>&1 | tail -1")
+    check("py: pip-installed CLI runnable by name (pytest)", res.get("returncode") == 0 and "1 passed" in res.get("stdout", ""), (res.get("stdout", "") + res.get("stderr", ""))[-300:])
     res = cmd(r, ".venv/bin/python -c \"import requests;print(requests.get('https://pypi.org/simple/six/',timeout=20).status_code)\"")
     check("py: requests to allowlisted host through proxy", res.get("stdout", "").strip() == "200", (res.get("stdout", "") + res.get("stderr", ""))[-300:])
     res = cmd(r, ".venv/bin/python -c \"import requests;requests.get('https://example.com',timeout=20)\"")
