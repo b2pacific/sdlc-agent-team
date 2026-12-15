@@ -25,7 +25,7 @@ failure path.
   shell), risk rules checked on every agent shell command with a human approval gate for
   destructive ones (`rm` outside agent-created files, `git push`, `DROP TABLE`, and so on), agent
   commands run without your GitHub token, path allowlists for local writes, and a chat server
-  that refuses other websites and, without `CHAT_SECRET`, anything but `localhost`.
+  that refuses other websites and always needs its login link or secret.
   Only you can approve, with the buttons in the chat page. See "Safety" in `CLAUDE.md`.
 - **Independent verification**: the Verifier maps each acceptance criterion to evidence and
   runs its own property and golden tests, so the model isn't the only one checking its work.
@@ -47,6 +47,10 @@ The chat UI always requires a secret. Set `CHAT_SECRET`, or leave it empty and a
 secret is generated into `.chat_secret`; `main.py` prints a one-click login link.
 The server listens on `127.0.0.1` by default. To reach it from another machine, set
 `CHAT_HOST=0.0.0.0` and list its address in `CHAT_ALLOWED_ORIGINS`.
+
+Agent shell commands run in an OS sandbox on macOS. Windows and Linux have none yet, so
+there they are refused until you set `SANDBOX_REQUIRED=false` in `.env`, which runs them
+directly on your machine (approvals and credential stripping still apply).
 
 LLM calls go through the OpenAI API, or through the Claude Agent SDK when
 `USE_CLAUDE_CODE=true`. See `.env.example` for every setting. Gmail and Calendar access is

@@ -111,7 +111,7 @@ def _git_diff_stat(
     try:
         # Tracked changes against the baseline commit.
         diff = subprocess.run(
-            ["git", "diff", "--stat", f"{original_commit}..HEAD"],
+            ["git", "diff", "--stat", "--no-ext-diff", f"{original_commit}..HEAD"],
             cwd=workspace_path, capture_output=True, text=True,
             timeout=30, env=env,
         )
@@ -201,13 +201,10 @@ def inspect_workspace_state(
     )
 
     if has_git and original_commit:
-        # Reuse the bot/user identity env from the coding git manager so
-        # token-injected URLs work and author identity is consistent.
-        try:
-            from agents.coding.git_manager import _git_env
-            env = _git_env()
-        except Exception:
-            env = None
+        # Local, read-only git: no credentials, and git's execution vectors
+        # (fsmonitor on `git status`, hooks, pagers) forced off.
+        from utils.safe_env import trusted_git_env
+        env = trusted_git_env()
         diff_changed, diff_summary = _git_diff_stat(workspace_path, original_commit, env=env)
         # When a git baseline is available, the diff is the authoritative
         # signal for "what changed in this run" — supersede the filesystem

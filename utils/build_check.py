@@ -21,10 +21,8 @@ _COMPILE_TIMEOUT = QA_COMMAND_TIMEOUT
 
 def _run(cmd: str, cwd: str, env=None) -> tuple[int, str]:
     try:
-        r = subprocess.run(
-            cmd, shell=True, capture_output=True, text=True,
-            cwd=cwd, timeout=_COMPILE_TIMEOUT, env=env,
-        )
+        from utils import sandbox
+        r = sandbox.run(cmd, cwd=cwd, timeout=_COMPILE_TIMEOUT, env=env)
         return r.returncode, (r.stderr + r.stdout).strip()
     except subprocess.TimeoutExpired:
         return -1, f"Compile check timed out after {_COMPILE_TIMEOUT}s"
@@ -36,9 +34,11 @@ def _changed_py_files(workspace: str, original_commit: Optional[str]) -> list[st
     """Return .py files changed since original_commit; falls back to all .py files."""
     if original_commit:
         try:
+            from utils.safe_env import trusted_git_env
             r = subprocess.run(
                 ["git", "diff", "--name-only", f"{original_commit}..HEAD"],
                 cwd=workspace, capture_output=True, text=True, timeout=15,
+                env=trusted_git_env(),
             )
             if r.returncode == 0:
                 files = [

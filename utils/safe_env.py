@@ -16,12 +16,12 @@ the user's credentials.
 - ``gh`` pointed at an empty config dir so it is not logged in;
 - ``SSH_AUTH_SOCK`` removed so the user's SSH agent cannot authenticate pushes.
 
-This is a credential boundary, not a sandbox: files readable by the user (for
-example ``~/.netrc``) remain readable. Process/filesystem isolation is a
-separate, later step.
+On its own this is a credential boundary, not a sandbox; ``utils/sandbox.py``
+adds the filesystem/network confinement (hiding files like ``~/.netrc``).
 
-Trusted orchestrator code that genuinely needs credentials (``git_manager``
-commits, repo cloning) keeps using ``git_manager._git_env()``.
+The orchestrator's own local git operations use ``trusted_git_env()`` (also
+credential-free). Only ``git_manager._git_env()`` carries credentials, for
+operations that genuinely need them (remote pushes in a future delivery stage).
 """
 from __future__ import annotations
 
@@ -135,3 +135,39 @@ def scrubbed_env(base: dict | None = None) -> dict:
         "GH_PROMPT_DISABLED": "1",
     })
     return env
+
+
+# Repo-config settings that make git execute programs. Forced off (via the
+# GIT_CONFIG_* env scope, which beats repo config) for every git process the
+# orchestrator runs itself, so a value an agent planted in .git/config can't
+# turn a routine status/commit/stash into code execution.
+GIT_SAFETY_OVERRIDES: tuple[tuple[str, str], ...] = (
+    ("core.hooksPath", "/dev/null"),
+    ("core.fsmonitor", "false"),
+    ("commit.gpgSign", "false"),
+    ("tag.gpgSign", "false"),
+    ("core.pager", "cat"),
+    ("core.editor", "true"),
+    ("sequence.editor", "true"),
+)
+
+
+def apply_git_safety(env: dict) -> dict:
+    """Return *env* with GIT_CONFIG_* set to GIT_SAFETY_OVERRIDES only."""
+    for key in list(env):
+        if key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")) or key == "GIT_CONFIG_COUNT":
+            del env[key]
+    env["GIT_CONFIG_COUNT"] = str(len(GIT_SAFETY_OVERRIDES))
+    for i, (k, v) in enumerate(GIT_SAFETY_OVERRIDES):
+        env[f"GIT_CONFIG_KEY_{i}"] = k
+        env[f"GIT_CONFIG_VALUE_{i}"] = v
+    return env
+
+
+def trusted_git_env() -> dict:
+    """Env for the orchestrator's own *local* git operations.
+
+    Credential-free (local ops never need a token) and with the execution
+    vectors in GIT_SAFETY_OVERRIDES disabled.
+    """
+    return apply_git_safety(scrubbed_env())

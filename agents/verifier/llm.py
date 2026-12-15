@@ -48,7 +48,10 @@ NEW self-contained test that imports and exercises the REAL implementation (neve
 re-implement the logic; never assert on mocks). Give it a unique filename and a \
 run_command. For criteria that need external services, network, randomness, or \
 human judgement, set feasible=false and give a short skip_reason. Prefer the \
-project's existing test framework/language; match the workspace's language.
+project's existing test framework/language; match the workspace's language. \
+The oracle file is written at "path" relative to the workspace root, and \
+run_command is executed WITH THE WORKSPACE ROOT AS ITS WORKING DIRECTORY: do not \
+cd anywhere and do not use absolute paths (e.g. "python3 -m pytest -q verify_oracle_1.py").
 
 Return ONLY this JSON:
 {
@@ -94,3 +97,31 @@ def verify(task: dict, acceptance_criteria: list, qa_summary: dict,
     if not isinstance(parsed, dict):
         raise ValueError("verifier LLM did not return a JSON object")
     return parsed
+
+
+DERIVE_PROMPT = """You turn a software task description into ACCEPTANCE CRITERIA \
+for a verifier. The task went through a pipeline with no product-spec stage, so \
+the description is the only statement of what was asked.
+
+Extract every concrete, checkable requirement the description states or clearly \
+implies: names/signatures it fixes, behaviours, edge cases it lists, complexity \
+or performance bounds, and deliverables (e.g. "tests included"). One requirement \
+per criterion, phrased as a verifiable statement. Do NOT invent requirements the \
+description does not support. If it states nothing checkable, return an empty list.
+
+Respond with STRICT JSON only: {"acceptance_criteria": ["...", "..."]}"""
+
+
+def derive_acceptance_criteria(task: dict, model: str | None = None) -> list[str]:
+    """Derive acceptance criteria from the task description (no PM spec)."""
+    content = call_llm(
+        [
+            {"role": "system", "content": DERIVE_PROMPT},
+            {"role": "user", "content": task.get("description", "")},
+        ],
+        model=model or model_for("verifier"),
+        agent="verifier",
+    )
+    parsed = parse_llm_json(content, source="verifier_derive")
+    criteria = parsed.get("acceptance_criteria", []) if isinstance(parsed, dict) else []
+    return [str(c).strip() for c in criteria if str(c).strip()][:20]

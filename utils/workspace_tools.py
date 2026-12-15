@@ -20,6 +20,7 @@ import re
 import subprocess
 
 from config import QA_COMMAND_TIMEOUT
+from utils import sandbox
 from utils.command_policy import check_command
 from utils.safe_env import scrubbed_env
 from utils.stage_context import get_stage, is_cancelled
@@ -258,10 +259,38 @@ class WorkspaceToolRunner:
         self._record(name, args, result)
         return result
 
+    def _strip_workspace_prefix(self, path: str) -> str:
+        """Undo a model re-stating the workspace's own location in a relative path.
+
+        Models shown ``LOCAL WORKSPACE: /…/sdlc-agent-team/workspace/<task>``
+        sometimes pass ``workspace/<task>/foo.py``, which used to land in a
+        nested ``workspace/<task>/workspace/<task>/foo.py`` copy (an eval run's
+        QA wrote its tests there, then ran the coding agent's tests instead).
+        When the leading components of a relative path equal the trailing
+        components of the workspace path, and the workspace has no real
+        directory by that first name, drop them.
+        """
+        if not path or os.path.isabs(path):
+            return path
+        parts = [p for p in os.path.normpath(path).split(os.sep) if p not in ("", ".")]
+        if len(parts) < 2 or os.path.exists(os.path.join(self._workspace, parts[0])):
+            return path
+        ws_parts = os.path.realpath(self._workspace).split(os.sep)
+        for k in range(min(len(parts) - 1, len(ws_parts)), 0, -1):
+            if parts[:k] == ws_parts[-k:]:
+                stripped = os.path.join(*parts[k:])
+                logger.info(
+                    "workspace path %r re-stated the workspace location; using %r",
+                    path, stripped,
+                )
+                return stripped
+        return path
+
     def _resolve(self, path: str) -> str | None:
         """Resolve a path inside the workspace, refusing escapes."""
         if not path:
             return None
+        path = self._strip_workspace_prefix(path)
         full = os.path.realpath(os.path.join(self._workspace, path))
         ws = os.path.realpath(self._workspace)
         if full != ws and not full.startswith(ws + os.sep):
@@ -335,10 +364,10 @@ class WorkspaceToolRunner:
             return decision.as_error()
         # LLM-chosen commands get a credential-free environment: no API keys,
         # no GitHub token, no git credential helper, no SSH agent.
+        # LLM-chosen commands run in the OS sandbox (utils/sandbox.py).
         try:
-            result = subprocess.run(
-                command, shell=True, capture_output=True, text=True,
-                cwd=self._workspace, timeout=QA_COMMAND_TIMEOUT,
+            result = sandbox.run(
+                command, cwd=self._workspace, timeout=QA_COMMAND_TIMEOUT,
                 env=scrubbed_env(),
             )
             return {

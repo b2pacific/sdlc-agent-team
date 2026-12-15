@@ -182,7 +182,7 @@ def _build_user_content(
     retry_count: int,
     max_retries: int,
 ) -> str:
-    parts = [f"LOCAL WORKSPACE: {workspace_path}"]
+    parts = [f"LOCAL WORKSPACE: {workspace_path}\n(Tool paths are relative to this directory: write 'foo.py', not 'workspace/<task>/foo.py' or the absolute path. Commands already run with this directory as cwd.)"]
 
     existing_files = _list_workspace_files(workspace_path)
     if existing_files:
@@ -224,9 +224,11 @@ def _build_user_content(
     if retry_count > 0 and original_commit and workspace_path:
         import subprocess
         try:
+            from utils.safe_env import trusted_git_env
             diff_res = subprocess.run(
-                ["git", "diff", "--stat", original_commit],
+                ["git", "diff", "--stat", "--no-ext-diff", original_commit],
                 cwd=workspace_path, capture_output=True, text=True, timeout=30,
+                env=trusted_git_env(),
             )
         except (subprocess.TimeoutExpired, OSError):
             diff_res = None

@@ -157,6 +157,7 @@ class TestRequestApprovalPolicy:
 
         with mock.patch("utils.approval_gate._push_approval_request",
                         side_effect=_capture_and_resolve), \
+             mock.patch("utils.approval_gate._approver_reachable", return_value=True), \
              mock.patch("utils.approval_gate._warn_if_no_clients"), \
              mock.patch("utils.approval_gate._log_decision"):
             result = request_approval("tpolicy", "builder", v, real_db)
@@ -177,12 +178,51 @@ class TestRequestApprovalPolicy:
             "APPROVAL_TIMEOUT_SECONDS", new=0,
         ), mock.patch("utils.approval_gate.APPROVAL_TIMEOUT_SECONDS", 0), \
            mock.patch("utils.approval_gate._push_approval_request"), \
+           mock.patch("utils.approval_gate._approver_reachable", return_value=True), \
            mock.patch("utils.approval_gate._warn_if_no_clients"), \
            mock.patch("utils.approval_gate._log_decision"):
             result = request_approval("tpolicy", "builder", v, real_db,
                                       action_type="command")
 
         assert result is False
+
+    def test_no_reachable_approver_denies_immediately(self, tmp_path):
+        """Headless runs must not freeze a stage for APPROVAL_TIMEOUT_SECONDS."""
+        import time
+        from utils.approval_gate import request_approval
+
+        self._mock_db("require_human", tmp_path)
+        real_db = _make_db(tmp_path / "real3")
+        _make_task(real_db)
+        v = _violation("gh pr create --fill")
+
+        start = time.monotonic()
+        with mock.patch("utils.approval_gate._approver_reachable", return_value=False), \
+             mock.patch("utils.approval_gate.APPROVAL_TIMEOUT_SECONDS", 600), \
+             mock.patch("utils.approval_gate._push_approval_request") as push, \
+             mock.patch("utils.approval_gate._log_decision"):
+            result = request_approval("tpolicy", "coding", v, real_db)
+
+        assert result is False
+        assert time.monotonic() - start < 2
+        push.assert_not_called()
+        statuses = [r["status"] for r in real_db._execute(
+            "SELECT status FROM approvals").fetchall()]
+        assert statuses == ["no_approver"]
+
+    def test_fail_fast_can_be_disabled(self, tmp_path, monkeypatch):
+        import config
+        from utils.approval_gate import request_approval
+        monkeypatch.setattr(config, "APPROVAL_FAIL_FAST_UNATTENDED", False)
+        real_db = _make_db(tmp_path / "real4")
+        _make_task(real_db)
+        with mock.patch("utils.approval_gate._approver_reachable", return_value=False), \
+             mock.patch("utils.approval_gate.APPROVAL_TIMEOUT_SECONDS", 0), \
+             mock.patch("utils.approval_gate._push_approval_request") as push, \
+             mock.patch("utils.approval_gate._warn_if_no_clients"), \
+             mock.patch("utils.approval_gate._log_decision"):
+            assert request_approval("tpolicy", "coding", _violation("gh pr create"), real_db) is False
+        push.assert_called_once()  # took the waiting path
 
 
 # ---------------------------------------------------------------------------

@@ -63,7 +63,7 @@ A task can pin its routing by including a `Pipeline type: <name>` line anywhere 
 | Reviewer | `agents/reviewer/agent.py` | LLM-powered: reviews correctness, security, and code quality; approves or feeds findings back into replanning; only sends plan-touched files to the LLM (falls back to all workspace files if no file steps exist) |
 | TestDesigner | `agents/test_designer/agent.py` | LLM-powered: builds a structured code inventory and lists prioritised test cases (no test code, no execution). Output feeds the QA agent or stands alone as the `test_design` pipeline result |
 | QA/SDET | `agents/qa/agent.py` | LLM-powered: takes test cases from TestDesigner, generates executable test code, self-reviews assertions, runs them in chunks, analyses coverage |
-| Verifier | `agents/verifier/agent.py` | LLM-powered (gap 5): maps each acceptance criterion → satisfying test/code (traceability), and generates + runs **independent** property/golden oracle tests against the real implementation to break the LLM-checks-LLM circularity. `unmet` verdict loops back to `coding` (`VERIFIER_MAX_RETRIES`), then escalates. Runs after QA in `full_sdlc`/`build_and_test` |
+| Verifier | `agents/verifier/agent.py` | LLM-powered (gap 5): when the pipeline has no PM spec (`build_and_test`, `plan_and_build`) it first derives acceptance criteria from the task description, so it never silently passes through; maps each acceptance criterion → satisfying test/code (traceability), and generates + runs **independent** property/golden oracle tests against the real implementation to break the LLM-checks-LLM circularity. `unmet` verdict loops back to `coding` (`VERIFIER_MAX_RETRIES`), then escalates. Runs after QA in `full_sdlc`/`build_and_test` |
 | SelfMonitor | `agents/self_monitor/agent.py` | Watches the team's own vital signs (gap 2): rolling success rate, stuck-task count, escalation backlog. Fires `monitor_alerts` (reusing the external monitor's alert table + WebSocket push) on threshold trips, deduped by `[kind]` prefix. Runs on a periodic orchestrator sweep (`SELF_MONITOR_INTERVAL`) |
 | Research | `agents/research/agent.py` | LLM-powered: answers queries with insights, sources, and summaries; cached in DB |
 | Productivity | `agents/productivity/agent.py` | Tool-calling agent: reads/sends Gmail, manages Google Calendar; write actions require approval |
@@ -238,12 +238,23 @@ These step types come from the old Planner/Builder plan format. The Coding agent
 | `GIT_IDENTITY` | `"bot"` | Whose identity drives the orchestrator's own (trusted) git calls in `git_manager`. `"bot"` injects `GITHUB_TOKEN` and overrides `~/.gitconfig` and `GIT_AUTHOR_*`. `"user"` leaves your `~/.gitconfig`, SSH agent, and `gh auth login` token alone (commits are authored by you). Commands chosen by agents never get these credentials (see **Safety**). HTTP tool calls in `utils/tool_runner.py` keep using `GITHUB_TOKEN` regardless. |
 | `CHAT_SECRET` | `""` | Chat UI/API secret. Auth is always on: when empty, one is generated into `.chat_secret` (0600) and a login link is printed at startup |
 | `CHAT_ALLOWED_ORIGINS` | `""` | Extra browser origins (comma-separated) allowed to use the chat API/WebSocket; same-origin localhost / `CHAT_HOST` is always allowed |
+| `COMMAND_SANDBOX` | `auto` | OS sandbox for agent commands: `auto` (Seatbelt on macOS), `seatbelt`, `off` |
+| `SANDBOX_REQUIRED` | `true` | Refuse agent commands when no sandbox backend is available (fail closed) |
+| `SANDBOX_NETWORK` | `allowlist` | `allowlist` (localhost + allowed domains via proxy), `none` (localhost only), `open` |
+| `SANDBOX_ALLOWED_DOMAINS` / `SANDBOX_EXTRA_DOMAINS` | registries + GitHub | Domains sandboxed commands may reach (subdomains included); `EXTRA` appends to the default list |
+| `SANDBOX_DENY_READ_EXTRA` / `SANDBOX_ALLOW_WRITE_EXTRA` | `""` | Extra comma-separated paths to hide from / make writable for sandboxed commands |
+| `SANDBOX_STATE_DIR` | `workspace/_sandbox` | Per-workspace redirected install dirs; removed when a task workspace is wiped |
+| `APPROVAL_FAIL_FAST_UNATTENDED` | `true` | When an approval needs a human but none is reachable (no chat UI connected), deny immediately (`no_approver`) instead of blocking the stage for `APPROVAL_TIMEOUT_SECONDS` |
 | `KNOWLEDGE_CHUNK_SIZE` | `800` | Words per knowledge chunk |
 | `KNOWLEDGE_CHUNK_OVERLAP` | `100` | Overlapping words between adjacent chunks |
 | `KNOWLEDGE_TOP_K` | `5` | Number of chunks returned per knowledge query |
 | `KNOWLEDGE_EMBEDDING_MODEL` | `text-embedding-3-small` | OpenAI embedding model used by the knowledge agent |
 | `MONITOR_CHECK_INTERVAL` | `300` | Seconds between monitor sweep runs in the orchestrator loop |
 | `BRIEFING_LOOKBACK_HOURS` | `24` | Hours of task history included in a daily briefing |
+
+## Task workspaces
+
+Internal task workspaces (`workspace/<task_id>`) live inside this repo's checkout, so each one is made **its own git repository** by the coding agent (`git_manager.ensure_workspace_repo`: `main` branch, default `.gitignore`, a "workspace baseline" commit recorded as `original_commit`). Every sandboxed command in an internal workspace also gets `GIT_CEILING_DIRECTORIES=<WORKSPACE_DIR>`, so git can never discover — and stage or commit into — the orchestrator's own repo. `WorkspaceToolRunner` strips a re-stated workspace prefix (`workspace/<task>/foo.py` → `foo.py`) when no such real subdirectory exists.
 
 ## Concurrency
 
@@ -253,13 +264,25 @@ The orchestrator uses a `ThreadPoolExecutor` (size `WORKER_THREADS`) to run task
 
 Agents run shell commands on the host, so every agent-chosen command is constrained:
 
-- **Command policy** (`utils/command_policy.py`), applied in `WorkspaceToolRunner` before `run_command` / `run_workspace_command` execute:
+- **Command policy** (`utils/command_policy.py`), applied before `run_command` / `run_workspace_command` and `utils/step_executor.run_shell` (QA/verifier test runs) execute:
   1. *Hard deny* (no approval possible): `sudo`/`su`, force / mirror / delete pushes (incl. `+ref` and `:ref`), piping downloads into a shell or interpreter, `rm` or redirects targeting paths outside the workspace / temp / `DEV_ROOTS` allowlist, `DROP DATABASE`, dumping the environment, `gh auth|secret|repo delete`.
   2. *Read-only mode* for `run_workspace_command`: refuses file-mutating commands, `sed -i`, state-changing git commands and redirects into the workspace. Builds, tests and clones into temp dirs are allowed.
-  3. *Risk rules* (`risk_rules` table, seeded from `DEFAULT_RISK_RULES`) via `RiskChecker` → `approval_gate.request_approval`. Without task/DB context it fails closed (deny).
-- **Credential-free environment** (`utils/safe_env.py`): agent commands, QA/verifier test runs (`utils/step_executor.run_shell`) and the compile gate get an env with API keys, tokens, cloud creds and `SSH_AUTH_SOCK` stripped, a git config with no credential helper and hooks disabled, and an empty `GH_CONFIG_DIR`. Only trusted orchestrator git code (`git_manager._git_env`) holds credentials, and it disables repository hooks (`core.hooksPath=/dev/null`) so a hook an agent planted can't run with them. Agents can't write inside `.git/`. This is a credential boundary, not a sandbox: files your user can read remain readable.
+  3. *Risk rules* (`risk_rules` table, seeded from `DEFAULT_RISK_RULES`) via `RiskChecker` → `approval_gate.request_approval`. Without task/DB context it fails closed (deny). Includes Windows `del`/`erase`, `rd`, `Remove-Item`. `seed_risk_rules` adds missing defaults to an existing database and never re-adds one you disabled. `rm` skips approval only when every target is a plain path inside the workspace holding no pre-existing file. Commands are split the way the OS shell would (`_split_command`).
+- **Credential-free environment** (`utils/safe_env.py`): agent commands, QA/verifier test runs (`utils/step_executor.run_shell`) and the compile gate get an env with API keys, tokens, cloud creds and `SSH_AUTH_SOCK` stripped, a git config with no credential helper and hooks disabled, and an empty `GH_CONFIG_DIR`. Agents can't write inside `.git/` via `write_workspace_file`.
+- **OS sandbox** (`utils/sandbox.py`, macOS Seatbelt via `sandbox-exec`): every agent command, test run, compile gate **and the orchestrator's own local git operations** run confined.
+  - *Writes*: only the workspace, a per-workspace state dir (`SANDBOX_STATE_DIR`; `PYTHONUSERBASE`, `npm_config_prefix`, `GOBIN`, `CARGO_INSTALL_ROOT`, `GEM_HOME` are redirected there, so `pip install` into a system Python lands per-task), temp dirs, `/dev` and toolchain download caches. In an existing repo `.git/config` and `.git/hooks` stay read-only.
+  - *Reads*: denied for credential stores (SSH, cloud CLIs, gh, netrc, registry tokens, keychains, browser profiles, shell history, assistant configs), this project's `.env` / `.chat_secret` / task DB, and other tasks' workspaces. Keychain access via `securityd` is blocked too.
+  - *Network* (`SANDBOX_NETWORK`): `allowlist` (default) permits localhost plus `SANDBOX_ALLOWED_DOMAINS` through an in-process filtering proxy (`utils/egress_proxy.py`; CONNECT/HTTP to ports 80/443 only, TLS untouched); `none` = localhost only; `open` = unrestricted. The chat port and Docker/Podman/SSH-agent/gpg-agent sockets are always blocked.
+  - Timed-out commands have their whole process group killed (`taskkill /T` on Windows).
+  - Windows: string commands run through cmd.exe and `python3` is mapped to `python`; git runs from argument lists with no shell.
+  - `SANDBOX_REQUIRED=true` (default): when no backend is available (Windows, Linux) agent commands are **refused** (exit 126), so agents can't build or test. `SANDBOX_REQUIRED=false` runs them unconfined, with the policy, approvals and credential-free env still applied; the orchestrator's own fixed git commands still run, credential-free.
+- **Smoke test** (`eval/sandbox_smoke.py`): replays real agent command sequences (pip/pytest, npm, go, git, background servers, abuse attempts) through the live policy → sandbox → proxy path without LLM calls. Run it after changing any of these layers.
+- **Trusted git** (`agents/coding/git_manager.py`): local git ops use `safe_env.trusted_git_env()` (no credentials) inside the sandbox, with `GIT_SAFETY_OVERRIDES` (hooksPath=/dev/null, fsmonitor/gpgSign off, pager/editor neutered) beating any repo config; arguments are passed as argv (the LLM-written commit message never reaches a shell). Host-side read-only git (`workspace_state`, `build_check`, coding retry diff) uses the same env. Only `_git_env()` carries credentials, reserved for a future delivery stage.
 - **Stage cancellation** (`utils/stage_context.py`): a stage that exceeds its wall-clock budget is flagged cancelled; its abandoned thread's workspace tool calls are refused so it can't race the retry.
 - **Chat server** (`chat/auth.py`): secret always required; WebSocket and non-GET HTTP requests must come from an allowed Origin; Host header checked against DNS rebinding.
+- **Per-agent tools** (`workspace_tools_for`): an agent only gets the workspace tools its capabilities allow (see Capability Matrix)
+- **Approvals are human-only**: the chat AI has no tool to approve or reject; only the Approve/Reject buttons (HTTP `/tasks/{id}/approve` or the WebSocket `approve` message) can, and both check the approval exists, belongs to the task and is still pending
+- **Task ids** must match `[A-Za-z0-9][A-Za-z0-9._-]{0,199}` (`db.manager.is_valid_task_id`) because they become `workspace/<id>` and `outputs/<id>.json`; `_wipe_workspace` also refuses anything that isn't a direct child of `workspace/`
 - **Audit loop** never disables risk rules; it only logs `recommend_rule_relaxation` entries for rules humans approve > `AUDIT_RULE_APPROVAL_THRESHOLD`. Protected rules (force push, DROP, rmtree) are never suggested.
 
 ## Key Files
@@ -280,8 +303,12 @@ Agents run shell commands on the host, so every agent-chosen command is constrai
 | `utils/tool_runner.py` | Tool definitions + execution: GitHub, URL, RSS, YouTube |
 | `utils/capabilities.py` | Capability matrix for all agents |
 | `utils/contracts.py` | `filter_context()` — strips context keys agents are not permitted to receive |
+| `utils/sandbox.py` | OS command sandbox (Seatbelt profile, env redirection, process-group timeout) |
+| `utils/egress_proxy.py` | Domain-allowlisting HTTP(S) proxy for sandboxed commands |
+| `utils/command_policy.py` | Pre-execution command policy (hard deny, read-only mode, risk rules → approval) |
+| `utils/safe_env.py` | Credential-free env + git safety overrides for agent and local-git subprocesses |
 | `utils/workspace.py` | Shared workspace file reader; per-file cap 50 KB, aggregate cap 400 KB (safety net against token overflow) |
-| `utils/risk_checker.py` | Risk rules for shell commands + `guard_command()`, which every agent shell call goes through |
+| `utils/risk_checker.py` | Evaluates the DB risk rules for a shell command (called by `utils/command_policy.py`) |
 | `utils/approval_gate.py` | Blocks a stage until a human approves/rejects in the chat UI |
 | `utils/retry.py` | Retry wrapper with configurable attempts and delay |
 | `utils/memory_recall.py` | Recalls + injects relevant past learnings into core-agent prompts (gap 1) |
@@ -314,18 +341,9 @@ Agents run shell commands on the host, so every agent-chosen command is constrai
 - Coding failure: error recorded on the task, workspace snapshotted then wiped (internal tasks) or stashed and reset (external repos), Coding retries with the error as context
 - Reviewer rejection / QA failure / Verifier `unmet`: findings fed back, Coding retries
 - Retries are counted per stage in memory; when a stage runs out, the task escalates to `needs_input`
-- A process crash leaves tasks in an in-progress status; on the next start `reset_stale_tasks()` puts them back to `pending`. There is no periodic reset of running tasks — a pipeline thread always reaches its `finally`. The self-monitor reports long-running ("stuck") tasks instead
+- A process crash leaves tasks in an in-progress status; on the next start `reset_stale_tasks()` puts them back to `pending`. A periodic sweep resets only tasks past `TASK_STALE_TIMEOUT` that no live worker owns; slow running tasks are left alone and reported by the self-monitor
 - Install commands: `utils/command_normalizer.py` rewrites unsafe package-manager flags before execution (e.g. `pip install` → `pip install --break-system-packages`, `npm install -g` → `npm install`)
 - External context: PM, Coding and the review agents fetch it on demand via tool calls (GitHub issues, PRs, URLs)
-
-## Safety
-
-- **Risky shell commands**: every agent shell call (`run_workspace_command`, `run_command`, `utils/step_executor.run_shell`) goes through `utils/risk_checker.guard_command()`. It checks the command against the `risk_rules` table (seeded in `main.py`: `rm`, `rmdir`, `shutil.rmtree`, `git push`, force-push, `gh pr create`, `DROP TABLE/DATABASE`, and on the Windows side `del`/`erase`, `rd`, `Remove-Item`; `seed_risk_rules` adds any missing default to an existing database and never re-adds one you disabled). A match blocks the stage on the approval gate; a rejection returns an error to the agent and the command never runs. `rm` skips approval only when every target is a plain path inside the workspace holding no pre-existing file; anything with globs, `~`, `$`, chaining, pipes or paths outside the workspace asks. Commands are split the way the OS shell would (`_split_command`: POSIX `shlex` on Mac/Linux, no backslash escapes on Windows, where `%VAR%` and `^` count as unsafe instead). The task context comes from a context variable set by `StageInvoker.call`
-- **Credentials**: agent shell commands run without `GH_TOKEN`, `GITHUB_TOKEN` or the bot's `GIT_CONFIG_GLOBAL` (`agent_shell_env()`), so a command cannot print the token. `git_manager` and the GitHub tools still use it
-- **Approvals are human-only**: the chat AI has no tool to approve or reject; only the Approve/Reject buttons (HTTP `/tasks/{id}/approve` or the WebSocket `approve` message) can, and both check the approval exists, belongs to the task and is still pending
-- **Chat server**: requests and WebSocket connections whose `Origin` doesn't match `Host` are refused (browsers don't apply CORS to WebSockets). Without `CHAT_SECRET` the server only answers when reached as `localhost`/`127.0.0.1`/`::1` (blocks DNS rebinding and LAN access). Chat replies run in a worker thread so the event loop keeps pushing updates
-- **Task ids** must match `[A-Za-z0-9][A-Za-z0-9._-]{0,199}` (`db.manager.is_valid_task_id`) because they become `workspace/<id>` and `outputs/<id>.json`; `_wipe_workspace` also refuses anything that isn't a direct child of `workspace/`
-- **Git**: `git_manager` runs git with argument lists, never a shell, so LLM-written commit messages and branch names stay plain text
 
 ## Self-Reliability
 

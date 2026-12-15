@@ -66,31 +66,40 @@ def _git_env() -> dict:
 
 
 def _disable_hooks(env: dict) -> dict:
-    """Never run repository git hooks from credentialed git invocations.
+    """Never let repository config make credentialed git execute programs.
 
-    Agents can write arbitrary files into the workspace, including
-    ``.git/hooks/*``. This env carries the user's/bot's credentials, so a hook
-    planted by an agent would run with them on the next trusted commit/push.
+    Agents can write into the workspace, so a hook, ``fsmonitor`` command or
+    gpg program planted in the repo would otherwise run with the credentials
+    this env carries. See ``utils.safe_env.GIT_SAFETY_OVERRIDES``.
     """
-    for key in list(env):
-        if key.startswith("GIT_CONFIG_KEY_") or key.startswith("GIT_CONFIG_VALUE_") or key == "GIT_CONFIG_COUNT":
-            del env[key]
-    env["GIT_CONFIG_COUNT"] = "1"
-    env["GIT_CONFIG_KEY_0"] = "core.hooksPath"
-    env["GIT_CONFIG_VALUE_0"] = "/dev/null"
-    return env
+    from utils.safe_env import apply_git_safety
+    return apply_git_safety(env)
+
+
+def _local_git_env() -> dict:
+    """Env for local git operations: no credentials, execution vectors off."""
+    from utils.safe_env import trusted_git_env
+    return trusted_git_env()
 
 
 _GIT_TIMEOUT = 120  # seconds — a local git op should never take this long
 
 
 def _run(cmd: list, cwd=None, env=None):
-    # Argument list, no shell: commit messages and branch names come from the
-    # LLM, and quotes, backticks or $(...) in them must stay plain text.
+    """Run a *local* git command inside the command sandbox.
+
+    ``cmd`` is an argument list, never a shell string: commit messages and
+    branch names come from the LLM, and quotes, backticks or $(...) in them must
+    stay plain text. Local git ops never need credentials, so they default to
+    ``_local_git_env()`` and run sandboxed: even if something in the repo makes
+    git execute a program, it is confined and has no secrets to leak.
+    """
+    from utils import sandbox
     try:
-        return subprocess.run(
-            cmd, capture_output=True, text=True, cwd=cwd, env=env,
-            timeout=_GIT_TIMEOUT,
+        return sandbox.run(
+            cmd, cwd=cwd or os.getcwd(),
+            timeout=_GIT_TIMEOUT, env=env if env is not None else _local_git_env(),
+            trusted=True,
         )
     except subprocess.TimeoutExpired as e:
         # Preserve the CompletedProcess contract so callers that inspect
@@ -134,15 +143,16 @@ def _generate_commit_message(task_id: str, description: str, diff: str) -> str:
 
 
 def commit_changes(task_id, workspace, branch_name=None, task_description: str = ""):
-    env = _git_env()
+    env = _local_git_env()
     _run(["git", "add", "-A"], cwd=workspace, env=env)
 
-    diff = _run(["git", "diff", "--cached"], cwd=workspace, env=env)
+    diff = _run(["git", "diff", "--cached", "--no-ext-diff", "--no-textconv"], cwd=workspace, env=env)
     if not diff.stdout.strip():
         logger.info(f"No changes to commit for {task_id}")
         return
 
     msg = _generate_commit_message(task_id, task_description, diff.stdout)
+    # argv form: the message is LLM-written and must never reach a shell.
     result = _run(["git", "commit", "-m", msg], cwd=workspace, env=env)
     if result.returncode != 0:
         logger.error(f"Git commit failed for {task_id}: {result.stderr}")
@@ -150,8 +160,47 @@ def commit_changes(task_id, workspace, branch_name=None, task_description: str =
         logger.info(f"Committed changes for {task_id}: {msg}")
 
 
+_DEFAULT_GITIGNORE = (
+    ".venv/\nvenv/\n__pycache__/\n*.pyc\n.pytest_cache/\nnode_modules/\n"
+    ".DS_Store\n"
+)
+
+
+def ensure_workspace_repo(workspace) -> str | None:
+    """Make an internal task workspace its own git repository.
+
+    Internal workspaces live under the orchestrator's own checkout. Without a
+    repo of their own, git walked up into *that* repo, where ``workspace/`` is
+    ignored, so agent work was never committed ("No changes to commit"); and
+    ``git add -A`` would have staged the user's own uncommitted project changes.
+
+    Creates the repo (default branch ``main``) with a ``.gitignore`` and a
+    baseline commit when ``workspace/.git`` is missing. Returns HEAD, or None
+    if git failed.
+    """
+    env = _local_git_env()
+    if not os.path.exists(os.path.join(workspace, ".git")):
+        init = _run(["git", "init", "-q", "-b", "main"], cwd=workspace, env=env)
+        if init.returncode != 0:
+            logger.warning(f"git init failed in {workspace}: {init.stderr or init.stdout}")
+            return None
+        gi = os.path.join(workspace, ".gitignore")
+        if not os.path.exists(gi):
+            with open(gi, "w") as f:
+                f.write(_DEFAULT_GITIGNORE)
+        _run(["git", "add", "-A"], cwd=workspace, env=env)
+        base = _run(["git", "commit", "-q", "--allow-empty", "-m", "workspace baseline"],
+                    cwd=workspace, env=env)
+        if base.returncode != 0:
+            logger.warning(f"baseline commit failed in {workspace}: {base.stderr or base.stdout}")
+            return None
+        logger.info(f"Initialised task repository in {workspace}")
+    head = _run(["git", "rev-parse", "HEAD"], cwd=workspace, env=env)
+    return head.stdout.strip() if head.returncode == 0 else None
+
+
 def capture_repo_state(workspace) -> tuple[str | None, str | None]:
-    env = _git_env()
+    env = _local_git_env()
     branch = _run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=workspace, env=env)
     commit = _run(["git", "rev-parse", "HEAD"], cwd=workspace, env=env)
     return (
@@ -161,7 +210,7 @@ def capture_repo_state(workspace) -> tuple[str | None, str | None]:
 
 
 def branch_exists(workspace, name) -> bool:
-    env = _git_env()
+    env = _local_git_env()
     res = _run(["git", "rev-parse", "--verify", "--quiet", name], cwd=workspace, env=env)
     return res.returncode == 0
 
@@ -178,7 +227,7 @@ def _find_stash_ref(workspace, label, env) -> str | None:
 
 
 def unstash_preexisting_changes(workspace, task_id) -> bool:
-    env = _git_env()
+    env = _local_git_env()
     label = f"agent-preexisting-{task_id}"
     ref = _find_stash_ref(workspace, label, env)
     if ref is None:
@@ -199,7 +248,7 @@ def unstash_preexisting_changes(workspace, task_id) -> bool:
 
 
 def stash_preexisting_changes(workspace, task_id) -> str | None:
-    env = _git_env()
+    env = _local_git_env()
     status = _run(["git", "status", "--porcelain"], cwd=workspace, env=env)
     if status.returncode != 0:
         return None
@@ -245,7 +294,7 @@ def stash_preexisting_changes(workspace, task_id) -> str | None:
 
 
 def create_agent_branch(workspace, base_name) -> str:
-    env = _git_env()
+    env = _local_git_env()
     name = base_name
     suffix = 2
     while branch_exists(workspace, name):
@@ -261,7 +310,7 @@ def create_agent_branch(workspace, base_name) -> str:
 
 
 def stash_and_reset(workspace, original_commit, retry_count):
-    env = _git_env()
+    env = _local_git_env()
     label = f"agent-retry-{retry_count}"
     stash = _run(
         ["git", "stash", "push", "--include-untracked", "-m", label],

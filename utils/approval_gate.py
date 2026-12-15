@@ -83,6 +83,19 @@ def request_approval(task_id: str, agent: str, violation: RiskViolation, db,
         },
     )
 
+    from config import APPROVAL_FAIL_FAST_UNATTENDED
+    if APPROVAL_FAIL_FAST_UNATTENDED and not _approver_reachable():
+        # Nobody can answer: waiting would only freeze the stage for the full
+        # timeout and then deny. Deny now so the agent can adapt.
+        logger.warning(
+            "[%s] Approval needed but no approver is reachable (no chat UI "
+            "connected) — denying immediately: %s",
+            task_id, violation.command,
+        )
+        db.update_approval_status(approval_id, "no_approver")
+        _log_decision(db, task_id, agent, violation, False)
+        return False
+
     event = threading.Event()
     with _lock:
         _pending[approval_id] = event
@@ -137,6 +150,17 @@ def _resolve_policy(db, action_type: str, agent: str, command: str) -> ApprovalP
         return ApprovalPolicy(raw)
     except Exception:
         return ApprovalPolicy.require_human
+
+
+def _approver_reachable() -> bool:
+    """True if a human could plausibly answer within the timeout."""
+    try:
+        from chat.server import ws_manager
+        if ws_manager.has_connections():
+            return True
+    except Exception:
+        pass
+    return False
 
 
 def _warn_if_no_clients(task_id: str, approval_id: int) -> None:
