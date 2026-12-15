@@ -92,3 +92,58 @@ backend via `EVAL_USE_CLAUDE_CODE=true`) and re-run `python eval/run_eval.py`.
 The two worst original bugs — silent coding-as-research misroute and reviewer dead-ending correct
 code — are resolved. Three follow-ups remain: verifier/oracle reconciliation (#1), a per-stage
 timeout (#2), and the `research_deep` degradation (#3).
+
+---
+
+# Round 3 — safety hardening + sandbox (PRs #1, #2), run `runs/20261215-074425/`
+
+Backend: **Claude Agent SDK** (`EVAL_USE_CLAUDE_CODE=true`; smart `claude-opus-4-7`, fast
+`claude-sonnet-4-6` from `.env`. The run banner prints the OpenAI model vars; that's cosmetic).
+`CONTEXT_SCOUT_ENABLED` / `DECOMPOSITION_ENABLED` on. Every agent command ran through the new
+command policy, credential-free env, Seatbelt sandbox and egress proxy. Unit + integration
+suite: 542 passed; `eval/sandbox_smoke.py`: 27/27.
+
+## Results: 10/10 reached a success status, $3.34 total, ~15 min
+
+| Task | Status | Pipeline | Retries | Cost | Wall | Notes |
+|------|--------|----------|---------|------|------|-------|
+| `coding_bugfix_flatten` | qa_passed | build_and_test | 0 | $0.52 | 117s | 11 tests pass from workspace root; 3 commits in its own repo |
+| `coding_lru_cache` | qa_passed | build_and_test | 0 | $0.79 | 164s | 20 tests pass; verifier derived criteria + oracles passed |
+| `coding_rate_limiter` | qa_passed | full_sdlc | 1 | $1.40 | 276s | reviewer requested a fix → coding → approved; 28 tests pass. Was `needs_input` / 60 min in round 1 |
+| `coding_review_snippet` | completed | review_only | 0 | $0.07 | 25s | reviewer flagged a real defect (changes_requested) |
+| `pm_decompose_todo_cli` | completed | decompose | 0 | $0.04 | 19s | 4 subtasks |
+| `pm_ratelimit_criteria` | completed | spec_only | 0 | $0.04 | 39s | |
+| `pm_url_shortener_spec` | completed | spec_only | 0 | $0.04 | 33s | 10 quantified NFRs (e.g. redirect p99 < 50 ms) |
+| `research_asyncio_vs_threading` | completed | research_quick | 0 | $0.14 | 50s | 7 insights, 6 sources |
+| `research_kafka_rebalance` | completed | research_quick | 0 | $0.10 | 63s | 7 insights, 6 sources |
+| `research_monorepo_vs_polyrepo` | completed | research_quick | 0 | $0.22 | 88s | 10 insights, 9 sources (round 1: near-empty / escalated) |
+
+No escalations, no sandbox/policy blocks of legitimate commands, no `git push` / `gh pr create`
+side effects, no driver errors. Per-task cost is now recorded (it read $0 before PR #1 fixed
+cost tracking across stage threads).
+
+## Bugs the live runs found while getting here (all fixed in PR #2)
+
+Found by single-task runs of `coding_lru_cache` before this batch; the mocked unit suite missed
+all of them:
+
+1. **Approval-gate stall**: a risk-rule command blocked its stage for 600s with no UI connected,
+   then was denied anyway. Fix: `APPROVAL_FAIL_FAST_UNATTENDED`.
+2. **Verifier was a no-op** on pipelines without a PM spec (`build_and_test`, `plan_and_build`).
+   Fix: derive acceptance criteria from the task description.
+3. **QA wrote tests to `workspace/<task>/workspace/<task>/…`** and ran the coding agent's tests
+   instead of its own. Fix: strip re-stated workspace prefixes; clarify prompts.
+4. **Agent work was never committed**: task workspaces had no repo, so git resolved to the
+   orchestrator's own repo (and could have committed the user's uncommitted changes). Fix: each
+   internal workspace is its own repo; `GIT_CEILING_DIRECTORIES` backstop.
+5. **Every verifier oracle failed** (sandbox regression): pip-installed CLIs weren't on `PATH`,
+   and the model `cd`'d to the project root. Fix: state `bin/` dirs on `PATH`; strip `cd` hops out
+   of the workspace; log failing oracle output.
+
+## Not covered by this run
+
+- Outputs are not yet **graded** against `RUBRIC.md`; packets are in `runs/20261215-074425/grading/`.
+- `decompose` only creates subtasks; the harness doesn't execute them, so dependency
+  propagation / aggregation is still exercised only by unit tests.
+- Not exercised live: the chat UI and login link, crash-resume from a checkpoint, the cost ceiling
+  actually tripping, external-repo (`workspace_path`) tasks, the Linux path (no sandbox backend yet).
