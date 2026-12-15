@@ -49,14 +49,23 @@ def parse_github_remote(url: str) -> tuple[str, str] | None:
     return (m.group("owner"), m.group("repo")) if m else None
 
 
-def _pr_title(task: dict) -> str:
-    lines = [
-        ln.strip() for ln in (task.get("description") or "").splitlines()
-        if ln.strip() and not re.match(r"(?i)^(pipeline type|deliver)\s*:", ln.strip())
-    ]
+_DIRECTIVE = re.compile(r"(?i)^\s*(pipeline type|deliver)\s*:")
+
+
+def _task_text(task: dict) -> str:
+    """The task description without control lines (Pipeline type:, Deliver:)."""
+    return "\n".join(ln for ln in (task.get("description") or "").splitlines()
+                     if not _DIRECTIVE.match(ln)).strip()
+
+
+def _pr_title(task: dict, limit: int = 72) -> str:
+    lines = [ln.strip() for ln in _task_text(task).splitlines() if ln.strip()]
     title = lines[0] if lines else f"Agent task {task.get('task_id')}"
-    title = re.split(r"(?<=[.!?])\s", title, maxsplit=1)[0]
-    return title[:72].rstrip(".")
+    title = re.split(r"(?<=[.!?])\s", title, maxsplit=1)[0].rstrip(".")
+    if len(title) <= limit:
+        return title
+    cut = title[:limit - 1].rsplit(" ", 1)[0].rstrip(",;:")
+    return cut + "…"
 
 
 class DeliveryAgent:
@@ -193,7 +202,7 @@ class DeliveryAgent:
                 prs = []
             if prs:
                 return prs[0]["url"], int(prs[0]["number"]), None
-        body = self._pr_body(task, workspace, qa, ver)
+        body = self._pr_body(task, workspace, qa, ver, base_branch=base)
         with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False) as f:
             f.write(body)
             body_file = f.name
@@ -209,14 +218,21 @@ class DeliveryAgent:
         m = re.search(r"/pull/(\d+)", url)
         return url, int(m.group(1)) if m else 0, None
 
-    def _pr_body(self, task, workspace, qa, ver) -> str:
+    def _pr_body(self, task, workspace, qa, ver, base_branch: str = "main") -> str:
         from config import NOTIFY_SENDER_NAME
-        base = task.get("original_commit")
-        log = self._git_local(
-            ["log", "--no-decorate", "--format=- %s", f"{base}..HEAD"] if base
-            else ["log", "--no-decorate", "--format=- %s", "-20"], workspace,
-        ).stdout.strip()
-        parts = ["## Task", (task.get("description") or "").strip()[:3000], "",
+        # Only what this branch adds: since the recorded starting commit, else
+        # relative to the PR's target branch (never just "the last N commits",
+        # which would list the base branch's own history).
+        log = None
+        for rev in (task.get("original_commit"), f"origin/{base_branch}"):
+            if not rev:
+                continue
+            r = self._git_local(["log", "--no-decorate", "--format=- %s", f"{rev}..HEAD"],
+                                workspace)
+            if r.returncode == 0:
+                log = r.stdout.strip()
+                break
+        parts = ["## Task", _task_text(task)[:3000], "",
                  "## Changes", log or "- (see commits)", "", "## Verification"]
         if qa:
             parts.append(f"- QA: **{qa.get('overall_status', '?')}** — {str(qa.get('summary', ''))[:400]}")

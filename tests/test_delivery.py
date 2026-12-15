@@ -116,6 +116,31 @@ def test_parse_github_remote(url, expected):
     assert parse_github_remote(url) == expected
 
 
+def test_pr_title_truncates_on_a_word_boundary():
+    t = {"task_id": "t", "description":
+         "Add a `multiply(a, b)` function to calc.py that returns the product, with "
+         "pytest tests covering positive numbers, zero and negative numbers."}
+    title = _pr_title(t)
+    assert len(title) <= 72 and title.endswith("…")
+    assert title == "Add a `multiply(a, b)` function to calc.py that returns the product…"
+
+
+def test_pr_body_omits_directive_lines(repo):
+    gh = FakeGH(checks=[[{"name": "ci", "bucket": "pass"}]])
+    _agent(gh).run(repo["task"])
+    task_section = gh.body.split("## Changes")[0]
+    assert "Deliver: pr" not in task_section and "Implement an LRU cache" in task_section
+
+
+def test_changes_without_original_commit_exclude_base_history(repo):
+    """No recorded start commit: list commits relative to the target branch."""
+    _git(repo["ws"], "update-ref", "refs/remotes/origin/main", "main")
+    task = dict(repo["task"]); task.pop("original_commit")
+    body = DeliveryAgent()._pr_body(task, str(repo["ws"]), None, None, base_branch="main")
+    changes = body.split("## Changes")[1].split("## Verification")[0]
+    assert "feat: add LRU cache" in changes and "base" not in changes
+
+
 def test_pr_title_skips_directive_lines():
     t = {"task_id": "t", "description": "Pipeline type: build_and_test\nDeliver: pr\n"
                                          "Implement an LRU cache. With tests."}
