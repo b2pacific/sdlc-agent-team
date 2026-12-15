@@ -1,0 +1,5 @@
+{
+  "id": "inventory_feature",
+  "difficulty": "medium",
+  "description": "The inventory package (inventory/models.py, inventory/store.py) has an in-memory Store. Add to Store:\n- remove(sku) removes the item and returns it; an unknown sku raises KeyError.\n- low_stock(threshold) returns the items whose quantity is strictly below threshold, sorted by sku.\n- total_value() returns the sum of quantity * price over all items, rounded to 2 decimal places (0.0 when empty).\nExisting behaviour and the existing tests in tests/ must keep working. Add tests for the new methods."
+}

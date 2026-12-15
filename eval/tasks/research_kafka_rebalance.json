@@ -1,0 +1,8 @@
+{
+  "task_id": "eval_research_kafka_rebalance",
+  "workflow": "research",
+  "difficulty": "hard",
+  "expect_pipeline": null,
+  "description": "Explain how Kafka consumer group rebalancing works: what triggers a rebalance, the roles of the group coordinator and partition assignor, the eager vs cooperative (incremental) rebalance protocols, and the main operational failure modes and pitfalls (stop-the-world pauses, rebalance storms, session/poll timeouts). Cite sources.",
+  "status": "pending"
+}

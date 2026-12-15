@@ -1,0 +1,5 @@
+{
+  "id": "lru_cache",
+  "difficulty": "easy",
+  "description": "Create lru_cache.py with a class LRUCache(capacity: int).\n- get(key) returns the stored value, or None if the key is missing (a miss must not create an entry).\n- put(key, value) inserts or overwrites.\n- get and put both mark the key as most recently used.\n- When an insert makes the cache exceed capacity, evict the least recently used key.\n- capacity=0 is allowed and stores nothing; a negative capacity raises ValueError.\n- len(cache) returns the number of stored keys.\nget and put must be O(1). Include pytest tests."
+}
