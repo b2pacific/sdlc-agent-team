@@ -267,6 +267,8 @@ Opt in per task with `"deliver": true` in the task JSON (stored as task metadata
 4. Reuses an open PR for the branch, else `gh pr create --draft` with a body listing the task, commits, QA/verifier verdicts and every decision made without a human.
 5. Polls `gh pr checks` until done (`DELIVERY_CI_TIMEOUT_SEC`; no checks within `DELIVERY_NO_CI_GRACE_SEC` = no CI). On failure, `gh run view --log-failed` tails become the coding agent's `last_error` (`delivery_ci_failed` predicate); fix commits are pushed to the same PR on the next pass.
 
+Live test against real GitHub: `python eval/delivery_live.py` uses the private fixture repo `b2pacific/sdlc-agent-delivery-test` (no CI; never push to its `main`); details in `eval/RUNBOOK.md` §9.
+
 GitHub calls use the `gh` CLI with `GIT_IDENTITY` (your own login for `user`, the bot token for `bot`). The output JSON carries the delivery result (PR URL, CI status) plus the verifier/QA verdict. Verifier oracle files are deleted after running (and may never overwrite an existing file), so they are never pushed.
 
 ## Task workspaces

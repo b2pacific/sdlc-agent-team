@@ -185,3 +185,50 @@ python eval/run_eval.py                          # full batch once smoke test pa
 The tasks themselves live in `eval/tasks/*.json` (add/edit to extend coverage — each is a normal
 task JSON with `task_id`, `description`, optional `workflow`/`difficulty`/`expect_pipeline`, and
 an optional `Pipeline type: <name>` line in the description to pin routing).
+
+---
+
+## 9. Live delivery test repository
+
+A dedicated **private** GitHub repository for testing the `deliver` stage (Phase 3:
+push → draft PR → CI watch) against real GitHub. Keep it; it is a shared test fixture.
+
+| | |
+|---|---|
+| Repository | [`b2pacific/sdlc-agent-delivery-test`](https://github.com/b2pacific/sdlc-agent-delivery-test) (private) |
+| Default branch | `main` |
+| Baseline on `main` | one commit, "Initial calculator": `calc.py` (`add(a, b)`), `test_calc.py`, `README.md`, `.gitignore` |
+| CI | none (no workflows), so delivery reports `ci_status="none"` |
+| Access | the `b2pacific` account via `gh` keyring login (`GIT_IDENTITY=user`) |
+| Created | 2026-12-15 |
+
+**Rules for using it**
+- Never push to `main` or rewrite its history: tests rely on the baseline.
+- Test runs create their own `feature/deliv_live_<timestamp>` branch and draft PR, and
+  clean them up afterwards. PR #1 (`feature/deliv_multiply`) is the first live delivery,
+  kept as a reference example.
+- To test the CI-failure loop later, add a workflow **on a branch**, not on `main`, or
+  create a separate repo, so the no-CI baseline stays intact.
+
+**Run the live test** (about $1 of LLM credit, about 3–4 minutes):
+
+```bash
+python eval/delivery_live.py          # 12 checks; exit 1 on any failure; cleans up
+python eval/delivery_live.py --keep   # leave the PR open to inspect
+DELIVERY_TEST_REPO=owner/name python eval/delivery_live.py   # another repo
+```
+
+It clones the repo fresh into a temp dir and runs a real `build_and_test` task with
+`Deliver: pr` through the full pipeline. It then checks on GitHub (not via the agent's
+own report):
+- the result is `qa_passed` + verified;
+- the PR is an open draft against `main`, from the agent branch;
+- the PR has no verifier oracle files, a clean title, and no control lines in its body;
+- `main` is untouched.
+
+It also checks that a re-run reuses the same PR and that delivering from `main` is
+refused.
+
+**Gotcha:** in `GIT_IDENTITY=user` mode, `gh` must use the keyring login. A
+`GITHUB_TOKEN` in `.env` overrides it, and a stale one makes every call fail with HTTP
+401. The delivery agent and this script both strip it (`GitHubClient._build_gh_env`).
