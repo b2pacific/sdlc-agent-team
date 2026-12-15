@@ -190,7 +190,7 @@ class TestDeliveryAgent:
             verifier_summary={"verdict": "verified", "summary": "ok"})
         assert res.status == "delivered" and res.ci_status == "passed"
         assert res.pr_url.endswith("/pull/7") and res.pr_number == 7
-        assert _git(repo["bare"], "log", "--format=%s", "-1", "feat/lru") == "feat: add LRU cache"
+        assert _git(repo["bare"], "--git-dir=.", "log", "--format=%s", "-1", "feat/lru") == "feat: add LRU cache"
         assert "## Decisions made without a human" in gh.body
         assert "treat capacity=0 as no-op" in gh.body and "**passed**" in gh.body
         assert "will not be merged automatically" in gh.body
@@ -266,7 +266,7 @@ class TestDeliveryAgent:
         (repo["ws"] / "extra.py").write_text("x = 1\n")
         res = _agent(FakeGH(checks=[[{"name": "ci", "bucket": "pass"}]])).run(repo["task"])
         assert res.status == "delivered" and res.warnings
-        assert _git(repo["bare"], "log", "--format=%s", "-1", "feat/lru") == "chore: pending"
+        assert _git(repo["bare"], "--git-dir=.", "log", "--format=%s", "-1", "feat/lru") == "chore: pending"
 
     def test_real_push_argv_has_no_force(self, monkeypatch, tmp_path):
         seen = {}

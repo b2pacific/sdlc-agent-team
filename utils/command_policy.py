@@ -132,6 +132,8 @@ def _resolve(target: str, workspace: str) -> str:
     # Expand ~ and $VARS the way the shell would (against the real env, which
     # still has HOME etc.). An unknown $VAR is left as-is and resolves inside
     # the workspace, which is what the shell would do for an empty prefix too.
+    # Windows normally has no HOME variable, so treat it as ~ everywhere.
+    target = re.sub(r"^\$(HOME\b|\{HOME\})", "~", target)
     target = os.path.expanduser(os.path.expandvars(target))
     if not os.path.isabs(target):
         target = os.path.join(workspace or os.getcwd(), target)
