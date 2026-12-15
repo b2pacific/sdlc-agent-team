@@ -30,9 +30,9 @@ os.environ["AUTONOMY_LEVEL"] = "supervised"
 # real macOS notifications (tasks "t1", "rz", "esc", ...) on every run.
 os.environ["NOTIFY_DESKTOP"] = "false"
 
-# No sandbox backend off macOS yet: the product refuses agent commands there by
+# No sandbox backend on Linux yet: the product refuses agent commands there by
 # default, but the suite's own fixed commands must still run.
-if sys.platform != "darwin":
+if sys.platform not in ("darwin", "win32"):
     os.environ["SANDBOX_REQUIRED"] = "false"
 
 # Sandbox install state (pip --user etc.) for commands the tests run must not

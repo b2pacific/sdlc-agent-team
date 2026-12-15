@@ -90,12 +90,12 @@ class TestRunShellNormalisation:
 
 class TestRunShellTimeout:
     def test_timeout_returns_failed_result(self, tmp_path):
-        result = run_shell("sleep 10", cwd=str(tmp_path), timeout=1)
+        result = run_shell('python -c "import time; time.sleep(10)"', cwd=str(tmp_path), timeout=1)
         assert result.timed_out is True
         assert result.returncode == -1
         assert not result.ok
 
     def test_timeout_stderr_mentions_seconds(self, tmp_path):
-        result = run_shell("sleep 10", cwd=str(tmp_path), timeout=1)
+        result = run_shell('python -c "import time; time.sleep(10)"', cwd=str(tmp_path), timeout=1)
         assert "1s" in result.stderr or "timed out" in result.stderr.lower()
 

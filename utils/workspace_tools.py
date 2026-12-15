@@ -28,6 +28,13 @@ from utils.tool_runner import tool_runner, _is_module_cache_path
 
 logger = logging.getLogger(__name__)
 
+# The descriptions below name Unix tools, which cmd.exe doesn't have.
+_SHELL_NOTE = (
+    " This is Windows cmd.exe: use dir, type, findstr, copy, move, del, mkdir instead of "
+    "ls, cat, grep, cp, mv, rm, mkdir -p; quote with double quotes only; run venv programs "
+    "as .venv\\Scripts\\python. No bash."
+) if os.name == "nt" else ""
+
 WORKSPACE_TOOL_DEFINITIONS = [
     {
         "type": "function",
@@ -65,7 +72,7 @@ WORKSPACE_TOOL_DEFINITIONS = [
                 "properties": {
                     "command": {
                         "type": "string",
-                        "description": "Shell command to run with cwd=workspace.",
+                        "description": "Shell command to run with cwd=workspace." + _SHELL_NOTE,
                     },
                 },
                 "required": ["command"],
@@ -114,7 +121,7 @@ WORKSPACE_TOOL_DEFINITIONS = [
                 "properties": {
                     "command": {
                         "type": "string",
-                        "description": "Shell command to run with cwd=workspace.",
+                        "description": "Shell command to run with cwd=workspace." + _SHELL_NOTE,
                     },
                 },
                 "required": ["command"],

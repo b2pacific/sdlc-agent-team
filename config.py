@@ -430,6 +430,7 @@ SANDBOX_MODE = os.getenv("SANDBOX_MODE", "false").lower() == "true"
 # ---------------------------------------------------------------------------
 # auto     — use the best backend for this OS (macOS: seatbelt); none → see REQUIRED
 # seatbelt — macOS sandbox-exec
+# appcontainer — Windows AppContainer (auto picks it there)
 # off      — no OS isolation (policy + scrubbed env still apply)
 COMMAND_SANDBOX = (os.getenv("COMMAND_SANDBOX") or "auto").strip().lower()
 # When true and no sandbox backend is available, agent commands are refused
@@ -472,6 +473,14 @@ SANDBOX_DENY_READ_EXTRA = [
 SANDBOX_STATE_DIR = os.path.abspath(os.path.expanduser(
     os.getenv("SANDBOX_STATE_DIR") or os.path.join(WORKSPACE_DIR, "_sandbox")
 ))
+# Windows: extra toolchain folders (a JDK, Rust, ...) to make readable inside the
+# sandbox; Python, Node and Go are found automatically. Copies of toolchains whose
+# permissions we can't change (Program Files) are kept in SANDBOX_TOOLS_CACHE.
+SANDBOX_TOOL_DIRS = [
+    os.path.expanduser(p.strip()) for p in os.getenv("SANDBOX_TOOL_DIRS", "").split(",")
+    if p.strip()
+]
+SANDBOX_TOOLS_CACHE = os.path.join(WORKSPACE_DIR, "_sandbox_tools")
 SANDBOX_ALLOW_WRITE_EXTRA = [
     os.path.expanduser(p.strip()) for p in os.getenv("SANDBOX_ALLOW_WRITE_EXTRA", "").split(",")
     if p.strip()

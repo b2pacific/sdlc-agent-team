@@ -58,6 +58,7 @@ class TestStatus:
         monkeypatch.setattr(config, "COMMAND_SANDBOX", "auto")
         monkeypatch.setattr(config, "SANDBOX_REQUIRED", True)
         monkeypatch.setattr(sandbox, "_probe_seatbelt", lambda: (False, "nope"))
+        monkeypatch.setattr(sandbox, "_probe_appcontainer", lambda: (False, "nope"))
         st = sandbox.status()
         assert st.refuse and not st.active
         r = sandbox.run("echo ran > marker", cwd=str(tmp_path))
@@ -69,6 +70,7 @@ class TestStatus:
         monkeypatch.setattr(config, "COMMAND_SANDBOX", "auto")
         monkeypatch.setattr(config, "SANDBOX_REQUIRED", True)
         monkeypatch.setattr(sandbox, "_probe_seatbelt", lambda: (False, "nope"))
+        monkeypatch.setattr(sandbox, "_probe_appcontainer", lambda: (False, "nope"))
         r = sandbox.run("echo ok", cwd=str(tmp_path), trusted=True)
         assert r.returncode == 0 and r.stdout.strip() == "ok"
 
@@ -77,6 +79,7 @@ class TestStatus:
         monkeypatch.setattr(config, "COMMAND_SANDBOX", "auto")
         monkeypatch.setattr(config, "SANDBOX_REQUIRED", False)
         monkeypatch.setattr(sandbox, "_probe_seatbelt", lambda: (False, "nope"))
+        monkeypatch.setattr(sandbox, "_probe_appcontainer", lambda: (False, "nope"))
         assert sandbox.run("echo ok", cwd=str(tmp_path)).stdout.strip() == "ok"
 
     def test_unknown_backend_fails_closed(self, monkeypatch, fresh_status):
@@ -436,7 +439,9 @@ class TestTaskWorkspaceRepo:
         (ws / "lru.py").write_text("code\n")
         git_manager.commit_changes("t1", str(ws))   # must not commit into proj
         r = sandbox.run("git status --porcelain", cwd=str(ws))
-        assert r.returncode != 0 and "not a git repository" in r.stderr.lower()
+        # On Windows the parent isn't even visible: "failed to stat '..'".
+        assert r.returncode != 0 and ("not a git repository" in r.stderr.lower()
+                                      or "failed to stat" in r.stderr.lower())
         self._parent_untouched(proj, head)
 
 

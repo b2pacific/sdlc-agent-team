@@ -12,6 +12,9 @@ unit suite missed. Needs network access to the package registries.
 
     python eval/sandbox_smoke.py      # from the repo root; exit 1 on any FAIL
 
+The commands are written for a Unix shell, so on Windows run
+tests/test_win_sandbox.py instead.
+
 Language sections whose toolchain isn't installed are skipped.
 """
 import json

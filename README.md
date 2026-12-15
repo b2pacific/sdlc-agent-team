@@ -48,9 +48,12 @@ secret is generated into `.chat_secret`; `main.py` prints a one-click login link
 The server listens on `127.0.0.1` by default. To reach it from another machine, set
 `CHAT_HOST=0.0.0.0` and list its address in `CHAT_ALLOWED_ORIGINS`.
 
-Agent shell commands run in an OS sandbox on macOS. Windows and Linux have none yet, so
-there they are refused until you set `SANDBOX_REQUIRED=false` in `.env`, which runs them
-directly on your machine (approvals and credential stripping still apply).
+Agent shell commands run in an OS sandbox on macOS (Seatbelt) and Windows (AppContainer,
+no admin rights needed). The first start on Windows takes a minute or two while your
+Python, Node and Go installs are made readable inside the sandbox; list other toolchains in
+`SANDBOX_TOOL_DIRS`. Linux has no sandbox yet, so there commands are refused until you set
+`SANDBOX_REQUIRED=false` in `.env`, which runs them directly on your machine (approvals and
+credential stripping still apply).
 
 LLM calls go through the OpenAI API, or through the Claude Agent SDK when
 `USE_CLAUDE_CODE=true`. See `.env.example` for every setting. Gmail and Calendar access is
