@@ -104,6 +104,8 @@ def decide(task: dict, question: str, context: str = "", stage: str = "") -> Dec
             rationale=str(parsed.get("rationale", "") or ""),
         )
     except Exception as e:  # noqa: BLE001 — a broken decider must fail safe
+        if type(e).__name__ == "LlmUsageLimitError":
+            raise  # infrastructure, not a question for a human
         logger.warning("[%s] decider failed (%s) — deferring to a human",
                        task.get("task_id"), e)
         return Decision("human", "implementation", rationale=f"decider error: {e}")

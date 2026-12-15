@@ -3,6 +3,7 @@ import concurrent.futures
 import contextvars
 import glob as globmod
 import threading
+import time as _stage_clock
 import json
 import logging
 import os
@@ -12,7 +13,7 @@ from config import (
     OUTPUTS_DIR, WORKSPACE_DIR, RETRY_ALERT_THRESHOLD, TASK_COST_CEILING_USD,
     STAGE_WALLCLOCK_BUDGET_SEC, STAGE_WALLCLOCK_BUDGET_OVERRIDES,
 )
-from utils import task_inbox
+from utils import task_inbox, usage_pause
 from utils.llm_client import reset_task_cost, get_task_cost
 from utils.result_types import (
     PipelineDefinition,
@@ -252,9 +253,13 @@ class PipelineExecutor:
 
             self._preflight_citation_check(agent_name, task_id)
 
+            self._stage_started = _stage_clock.time()
             try:
                 result = self._call_with_budget(agent_name, inputs, task_id, reg)
             except Exception as exc:
+                if usage_pause.tripped_since(self._stage_started):
+                    self._requeue_for_usage_limit(task_id, agent_name)
+                    return
                 # Any unhandled agent exception (LlmIdleTimeoutError,
                 # LlmTimeoutError, etc.) used to bypass the entire retry
                 # path and crash to the orchestrator's catch-all. Now we
@@ -336,6 +341,12 @@ class PipelineExecutor:
                 if self._escalate_or_fail(task_id, agent_name, err_msg):
                     return
                 self._write_crash_output(task_id, agent_name, exc)
+                return
+
+            if usage_pause.tripped_since(self._stage_started):
+                # The agent may have swallowed the error and returned a degraded
+                # result; don't record, judge or act on it. Resume after reset.
+                self._requeue_for_usage_limit(task_id, agent_name)
                 return
 
             expected_type = reg.output_type if reg else None
@@ -749,6 +760,9 @@ class PipelineExecutor:
         terminal failure.
         """
         from utils import escalation
+        if usage_pause.is_paused() or usage_pause.tripped_since(getattr(self, "_stage_started", 1e18)):
+            self._requeue_for_usage_limit(task_id, agent_name)
+            return True
         fail_status = "qa_exhausted" if agent_name in ("qa", "debugger") else "failed"
         outcome, clar_id = "failed", None
         try:
@@ -760,6 +774,9 @@ class PipelineExecutor:
             )
         except Exception as e:
             logger.warning(f"[{task_id}] escalation raised: {e}")
+            if usage_pause.is_paused():
+                self._requeue_for_usage_limit(task_id, agent_name)
+                return True
         if outcome == "resolved":
             self._notify(task_id, "auto_resolved", extra={
                 "message": f"🤖 {agent_name} was stuck — the tech lead decided how "
@@ -782,6 +799,31 @@ class PipelineExecutor:
         self._write_status_output(task_id, fail_status, agent_name, error_context)
         self._notify(task_id, fail_status)
         return False
+
+    def _requeue_for_usage_limit(self, task_id: str, agent_name: str) -> None:
+        """Park the task as pending, to resume at this stage after the reset.
+
+        Not a failure: no escalation, no human notification, no retry spent.
+        The orchestrator dispatches nothing while utils.usage_pause is paused.
+        """
+        from datetime import datetime
+        until = usage_pause.paused_until()
+        when = datetime.fromtimestamp(until).astimezone().isoformat(timespec="minutes") if until else "?"
+        logger.warning(
+            f"[{task_id}] LLM usage limit during '{agent_name}' — re-queued to "
+            f"resume at '{agent_name}' after {when}"
+        )
+        self._db.update_task_fields(task_id, status="pending", dispatched_at=None,
+                                    resume_from=agent_name)
+        self._write_status_output(
+            task_id, "pending", agent_name,
+            f"Paused: the LLM usage limit was reached during '{agent_name}'. "
+            f"The task resumes there automatically after {when}.",
+        )
+        self._notify(task_id, "paused_usage_limit", extra={
+            "message": f"⏸ Usage limit reached — resuming at {agent_name} after {when}",
+            "agent": agent_name, "resume_after": when,
+        })
 
     def _decisions(self, task_id: str) -> list:
         try:

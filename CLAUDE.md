@@ -248,6 +248,7 @@ The planner generates plans using these step types, executed sequentially by the
 | `AUTONOMY_LEVEL` | `autonomous` | `supervised` (humans answer everything), `autonomous` (tech-lead decider answers what a human doesn't own), `unattended` (also times out human-owned questions) |
 | `MAX_AUTONOMOUS_DECISIONS` | `3` | Escalations the decider may resolve per task before a human is required |
 | `NEEDS_INPUT_TIMEOUT_HOURS` | `24` | `unattended` only: fail a task parked in `needs_input` this long, with a report |
+| `USAGE_LIMIT_FALLBACK_PAUSE_MIN` | `30` | Pause length when a usage-limit message has no parseable reset time |
 | `NOTIFY_DESKTOP` | `true` | macOS desktop notification when a task needs a human |
 | `APPROVAL_FAIL_FAST_UNATTENDED` | `true` | When an approval needs a human but none is reachable (no chat UI connected, no Slack notify), deny immediately (`no_approver`) instead of blocking the stage for `APPROVAL_TIMEOUT_SECONDS` |
 | `KNOWLEDGE_CHUNK_SIZE` | `800` | Words per knowledge chunk |
@@ -256,6 +257,10 @@ The planner generates plans using these step types, executed sequentially by the
 | `KNOWLEDGE_EMBEDDING_MODEL` | `text-embedding-3-small` | OpenAI embedding model used by the knowledge agent |
 | `MONITOR_CHECK_INTERVAL` | `300` | Seconds between monitor sweep runs in the orchestrator loop |
 | `BRIEFING_LOOKBACK_HOURS` | `24` | Hours of task history included in a daily briefing |
+
+## Benchmark vs Claude Code (`eval/bench_vs_claude_code.py`)
+
+Head-to-head yardstick for "better than Claude Code". Each task in `eval/bench/tasks/<id>/` (`task.json` spec, optional `seed/` repo, `hidden/` acceptance tests, `reference/` solution) is solved by the **team** (full orchestrator, user config) and by **plain Claude Code** (`claude -p` headless, its own bash sandbox, the same network allowlist, the team's smart model, a budget cap), from the same starting point. Both are scored by hidden tests neither system sees (copied in afterwards, run in the command sandbox), plus cost, wall time and human interventions. `tests/test_bench_tasks.py` checks every task's hidden tests pass on its reference and fail on its starting point. Runs land in `eval/bench/runs/<ts>/REPORT.md`. **Both systems spend the same Claude subscription quota as an interactive session.**
 
 ## Delivery (Phase 3)
 
@@ -396,6 +401,9 @@ Keyless DuckDuckGo backend (pluggable via `WEB_SEARCH_PROVIDER`) so agents can D
 - **Context scout** (`agents/context_scout/agent.py`): a pre-flight stage prepended to the code/investigation pipelines that composes the governor + web search + repo discovery into "gather everything before starting". Emits a `ContextBundle` (injected into pm/coding prompts via `utils/context_recall.py`) and sets `workspace_path` on a confident single-repo locate. Never blocks the pipeline.
 - **Decomposition** (`agents/decomposer/agent.py`): the `decompose` pipeline splits one big task into a dependency DAG of sub-tasks (each carrying a `Pipeline type:` hint) plus an optional aggregation task, materialised via `db.create_task` with `depends_on` edges and `parent_task_id`/`depth` metadata (mirrors `_spawn_comparison_tasks`). A depth backstop in `route_task` plus a fan-out cap prevent runaway recursion/fan-out.
 
+
+### Usage-limit pause (`utils/usage_pause.py`)
+A subscription usage limit ("You've hit your 5-hour limit · resets 11pm …") arrives as ordinary assistant text. `llm_client.check_result_text` recognises it (short messages only), raises `LlmUsageLimitError` and **trips a global pause** until the stated reset (+2 min; `USAGE_LIMIT_FALLBACK_PAUSE_MIN` when unparseable). While paused the orchestrator dispatches nothing; any stage during which the pause tripped is re-queued as `pending` with `resume_from=<stage>` (even if the agent swallowed the error and returned a degraded result) — never failed, escalated, retried or notified. The router won't persist a keyword-fallback route while paused, and the decider never defers an infrastructure error to a human.
 
 ### 5. Tech-lead decider — the team answers its own questions (`AUTONOMY_LEVEL`)
 - **Escalations** (`utils/escalation.resolve_or_escalate`): when a stage exhausts its retry budget, the tech-lead decider (`utils/decider.py`, smart tier) is asked first. If the question is an implementation choice it answers, the answer is posted to the task inbox as an authoritative note, the decision is recorded, and the task is re-queued to **resume itself** (`resume_from` as before). Only human-owned questions park the task in `needs_input`: **credentials**, **irreversible** / externally visible actions, **scope** changes, **budget**. A code guardrail forces those categories to a human whatever the model says. `MAX_AUTONOMOUS_DECISIONS` per task bounds decide → resume → fail loops; the cost-ceiling escalation is always human-only.
