@@ -3,6 +3,7 @@ import logging
 import re
 from config import (
     ROUTER_MODEL, MAX_REPLAN_ATTEMPTS, MAX_DEBUG_ATTEMPTS, VERIFIER_MAX_RETRIES,
+    DELIVERY_MAX_CI_FIXES,
     CONTEXT_SCOUT_ENABLED, DECOMPOSITION_ENABLED, MAX_DECOMPOSITION_DEPTH,
 )
 from utils.llm_client import call_llm
@@ -49,6 +50,20 @@ AGENT_ROLES = {
 # Pipeline templates
 # ---------------------------------------------------------------------------
 
+def _deliver_stage() -> PipelineStage:
+    """Phase 3: push + draft PR + CI watch. Opt-in per task (skip_if); a CI
+    failure goes back to coding (no workspace wipe), bounded by
+    DELIVERY_MAX_CI_FIXES."""
+    return PipelineStage(
+        agent="deliver",
+        skip_if="delivery_not_requested",
+        failure_predicate="delivery_ci_failed",
+        on_failure="coding",
+        max_retries=DELIVERY_MAX_CI_FIXES,
+        preserve_outputs=["test_designer"],
+    )
+
+
 PIPELINE_TEMPLATES: dict[str, PipelineDefinition] = {
     "full_sdlc": PipelineDefinition(
         pipeline_type="full_sdlc",
@@ -88,6 +103,7 @@ PIPELINE_TEMPLATES: dict[str, PipelineDefinition] = {
                 max_retries=VERIFIER_MAX_RETRIES,
                 preserve_outputs=["test_designer", "qa"],
             ),
+            _deliver_stage(),
         ],
         terminal_status="qa_passed",
         requires=["external_read", "workspace_read", "workspace_write", "shell_exec"],
@@ -213,6 +229,7 @@ PIPELINE_TEMPLATES: dict[str, PipelineDefinition] = {
                 max_retries=VERIFIER_MAX_RETRIES,
                 preserve_outputs=["test_designer", "qa"],
             ),
+            _deliver_stage(),
         ],
         terminal_status="qa_passed",
         requires=["external_read", "workspace_read", "workspace_write", "shell_exec"],

@@ -250,4 +250,5 @@ class TestPersistedPipelineRoundTrip:
         persisted = db.get_pipeline("pp")
         rebuilt = PipelineDefinition.model_validate_json(persisted["stages_json"])
         assert [s.agent for s in rebuilt.stages] == [s.agent for s in tmpl.stages]
-        assert rebuilt.stages[-1].agent == "verifier"
+        assert rebuilt.stages[-1].agent == "deliver"           # opt-in delivery (Phase 3)
+        assert rebuilt.stages[-2].agent == "verifier"

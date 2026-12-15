@@ -59,6 +59,31 @@ def qa_unnecessary_for_docs_only(plan_steps, build_result, task) -> bool:
     return True
 
 
+def delivery_requested(task) -> bool:
+    """Opt-in: task metadata {"deliver": true}, a "Deliver: pr" line, or DELIVERY_DEFAULT."""
+    import json
+    import re
+    from config import DELIVERY_DEFAULT
+    if not isinstance(task, dict):
+        return DELIVERY_DEFAULT
+    meta = task.get("metadata_json")
+    if isinstance(meta, str) and meta:
+        try:
+            meta = json.loads(meta)
+        except ValueError:
+            meta = {}
+    if isinstance(meta, dict) and "deliver" in meta:
+        return bool(meta["deliver"])
+    if re.search(r"(?im)^\s*deliver\s*:\s*(pr|yes|true)\s*$", task.get("description") or ""):
+        return True
+    return DELIVERY_DEFAULT
+
+
+def delivery_not_requested(plan_steps, build_result, task) -> bool:
+    return not delivery_requested(task)
+
+
 SKIP_PREDICATES: dict[str, Callable] = {
     "qa_unnecessary_for_docs_only": qa_unnecessary_for_docs_only,
+    "delivery_not_requested": delivery_not_requested,
 }
