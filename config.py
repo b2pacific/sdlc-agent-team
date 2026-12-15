@@ -378,6 +378,28 @@ CHAT_ALLOWED_ORIGINS = [
     if o.strip()
 ]
 
+# ---------------------------------------------------------------------------
+# Autonomy (Phase 2) — who answers the team's questions
+# ---------------------------------------------------------------------------
+# supervised  — every escalation / ask_user goes to a human (previous behaviour)
+# autonomous  — a "tech lead" decider answers what a human doesn't own (an
+#               implementation choice, a reasonable assumption) and the task
+#               resumes; credentials, irreversible external actions, scope
+#               changes and budget still go to a human, who is notified
+# unattended  — as autonomous, and a question a human owns times out after
+#               NEEDS_INPUT_TIMEOUT_HOURS into a failure report instead of
+#               waiting forever
+AUTONOMY_LEVEL = (os.getenv("AUTONOMY_LEVEL") or "autonomous").strip().lower()
+# Escalations the decider may resolve for one task before a human is required
+# (bounds decide → resume → fail → decide loops).
+MAX_AUTONOMOUS_DECISIONS = int(os.getenv("MAX_AUTONOMOUS_DECISIONS") or "3")
+NEEDS_INPUT_TIMEOUT_HOURS = float(os.getenv("NEEDS_INPUT_TIMEOUT_HOURS") or "24")
+# macOS desktop notification when a task needs a human (in addition to the chat UI).
+NOTIFY_DESKTOP = (os.getenv("NOTIFY_DESKTOP") or "true").lower() == "true"
+# Shown as the notification title so you can tell who is notifying you
+# (macOS labels osascript notifications with "Script Editor" regardless).
+NOTIFY_SENDER_NAME = os.getenv("NOTIFY_SENDER_NAME") or "SDLC Agent Team"
+
 # Sandbox mode — when True, write-tools return mock results instead of real API calls
 SANDBOX_MODE = os.getenv("SANDBOX_MODE", "false").lower() == "true"
 

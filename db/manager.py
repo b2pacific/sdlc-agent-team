@@ -1275,7 +1275,7 @@ class DatabaseManager:
     # -------------------------------------------------------------------------
 
     _VALID_INBOX_KINDS = ("note", "context", "cancel")
-    _VALID_INBOX_SOURCES = ("user", "chat_agent")
+    _VALID_INBOX_SOURCES = ("user", "chat_agent", "decider")
 
     def add_inbox_message(self, task_id: str, kind: str, content: str,
                           source: str = "user", priority: int = 0) -> int:

@@ -165,6 +165,7 @@ class Orchestrator:
                 _sweep_counter += 1
                 if _sweep_counter % 12 == 0:   # every ~60s at 5s interval
                     self._sweep_orphaned_tasks()
+                    self._expire_unanswered_escalations()
                 time.sleep(TASK_PICKUP_INTERVAL)
         except KeyboardInterrupt:
             logger.info("Orchestrator shutting down...")
@@ -363,6 +364,62 @@ class Orchestrator:
             self.db.reset_stale_tasks(
                 wipe_workspace_fn=self._wipe_workspace, task_ids=dead,
             )
+
+    def _expire_unanswered_escalations(self):
+        """Unattended mode: a human-owned question can't wait forever.
+
+        After NEEDS_INPUT_TIMEOUT_HOURS a task parked in ``needs_input`` is
+        failed with a report naming the unanswered question (and its
+        dependents fail via dependency propagation), so an unattended batch
+        finishes instead of stalling. Other levels keep waiting.
+        """
+        from config import NEEDS_INPUT_TIMEOUT_HOURS
+        from datetime import datetime, timedelta, timezone
+        from utils import decider, notify
+        if decider.autonomy_level() != "unattended" or NEEDS_INPUT_TIMEOUT_HOURS <= 0:
+            return
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=NEEDS_INPUT_TIMEOUT_HOURS)
+        for task in self.db.get_tasks_by_status("needs_input"):
+            try:
+                parked = datetime.fromisoformat(task.get("updated_at") or "")
+            except ValueError:
+                continue
+            if parked.tzinfo is None:
+                parked = parked.replace(tzinfo=timezone.utc)
+            if parked > cutoff:
+                continue
+            task_id = task["task_id"]
+            try:
+                ctx = json.loads(task.get("escalation_context") or "{}")
+            except json.JSONDecodeError:
+                ctx = {}
+            question = ctx.get("question", "(unknown question)")
+            error = (f"needs_input timed out after {NEEDS_INPUT_TIMEOUT_HOURS:g}h "
+                     f"with no human answer. Open question: {question}")
+            logger.warning(f"[{task_id}] {error}")
+            self.db.update_task_fields(task_id, status="failed", last_error=error,
+                                       resume_from=None)
+            for appr in self.db.get_pending_clarifications():
+                if appr.get("task_id") == task_id:
+                    self.db.update_approval_status(appr["id"], "expired")
+            from config import OUTPUTS_DIR
+            try:
+                os.makedirs(OUTPUTS_DIR, exist_ok=True)
+                with open(os.path.join(OUTPUTS_DIR, f"{task_id}.json"), "w") as f:
+                    json.dump({
+                        "task_id": task_id, "status": "failed", "error": error,
+                        "open_question": question,
+                        "stuck_stage": ctx.get("stuck_stage"),
+                        "autonomous_decisions": decider.decisions_for(self.db, task_id),
+                    }, f, indent=2)
+            except OSError as e:
+                logger.warning(f"[{task_id}] could not write output: {e}")
+            notify.human_needed(task_id, question, reason="timed out waiting for you")
+            if self._on_task_status_change:
+                try:
+                    self._on_task_status_change(task_id, "failed", {"message": error})
+                except Exception as cb_err:
+                    logger.debug(f"on_status_change callback failed for {task_id}: {cb_err}")
 
     def _run_pipeline(self, task_id: str):
         logger.info(f"Pipeline start: {task_id}")

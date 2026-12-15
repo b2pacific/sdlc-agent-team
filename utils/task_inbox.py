@@ -27,7 +27,7 @@ class InboxMessage:
     task_id: str
     kind: str          # 'note' | 'context' | 'cancel'
     content: str
-    source: str        # 'user' | 'chat_agent'
+    source: str        # 'user' | 'chat_agent' | 'decider'
     priority: int
     created_at: str
 

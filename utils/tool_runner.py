@@ -461,9 +461,10 @@ TOOL_REGISTRY: dict[str, dict] = {
         "function": {
             "name": "ask_user",
             "description": (
-                "Ask the user a clarifying question and pause until they answer. "
-                "This is a LAST RESORT — the pipeline pauses and interrupts a human, "
-                "so use it sparingly. Before calling it you MUST have already tried to "
+                "Ask a clarifying question. It is answered by the team's tech lead "
+                "when it is an implementation choice, and by the human owner only "
+                "when it is human-owned; if no human is available you are told to "
+                "proceed conservatively. This is a LAST RESORT, so use it sparingly. Before calling it you MUST have already tried to "
                 "answer the question yourself from available context: local files/repos "
                 "(read_local_file, list_local_dir, workspace tools), GitHub "
                 "(fetch_github_issue/pr, search_github_repos), and the public web "
@@ -471,7 +472,7 @@ TOOL_REGISTRY: dict[str, dict] = {
                 "genuinely owns and you cannot discover: product/scope decisions "
                 "(\"did you mean X or Y\"), credentials or private access, or approval "
                 "for an irreversible/destructive action. Do NOT ask for facts, docs, or "
-                "code you could look up. Returns the user's answer in the 'answer' field."
+                "code you could look up. Returns the answer in 'answer' and who gave it in 'answered_by'."
             ),
             "parameters": {
                 "type": "object",
@@ -1081,23 +1082,59 @@ class ToolRunner:
         return {"path": dest, "cloned": True, "source": "github", "repo": resolved}
 
     def _ask_user(self, args: dict) -> dict:
+        """Answer an agent's question: tech lead first, a human only if needed.
+
+        Used to look for task/DB context only in ``current_task_local_tools``,
+        which is set just for stages using local MCP servers, so almost every
+        call silently returned the default. It now uses the stage context every
+        pipeline stage has, and follows AUTONOMY_LEVEL:
+
+        - supervised: ask the human (blocking) when one is reachable;
+        - autonomous / unattended: the tech-lead decider answers unless the
+          question is human-owned; a human-owned question goes to a reachable
+          human, otherwise the agent is told to proceed conservatively.
+        """
         from utils.llm_client import current_agent, current_task_local_tools
         from utils.clarification_gate import request_clarification
+        from utils.stage_context import get_stage
+        from utils import decider
 
+        stage = get_stage()
         local = current_task_local_tools.get() or {}
-        task_id = local.get("task_id", "unknown")
-        agent = current_agent.get() or "agent"
-        db = local.get("db")
-
-        if db is None:
-            return {"answer": args.get("default", ""), "error": "no_db_context"}
+        task_id = (stage.task_id if stage else "") or local.get("task_id", "unknown")
+        agent = (stage.agent if stage else "") or current_agent.get() or "agent"
+        db = (stage.db if stage else None) or local.get("db")
 
         question = args.get("question", "")
         choices = args.get("choices", [])
         default = args.get("default", None)
 
+        if db is None:
+            return {"answer": default or "", "error": "no_db_context"}
+
+        level = decider.autonomy_level()
+        if level != "supervised":
+            task = db.get_task(task_id) or {"task_id": task_id}
+            d = decider.decide(task, question, f"choices offered: {choices}", stage=agent)
+            decider.record(db, task_id, kind="ask_user", stage=agent,
+                           question=question, decision=d)
+            if d.answered:
+                return {"answer": d.answer, "answered_by": "tech_lead",
+                        "assumption": d.assumption,
+                        "note": "Decided autonomously; state this assumption in your summary."}
+
+        from utils.approval_gate import _approver_reachable
+        if not _approver_reachable():
+            return {
+                "answer": default or "",
+                "answered_by": "nobody",
+                "note": ("No human is available right now. Do NOT take the action "
+                         "this question was about. Proceed with the most "
+                         "conservative reasonable assumption and state it in your "
+                         "final summary."),
+            }
         answer = request_clarification(task_id, agent, question, choices, default, db)
-        return {"answer": answer if answer is not None else ""}
+        return {"answer": answer if answer is not None else "", "answered_by": "human"}
 
 
 # Module-level singleton — agents import this directly

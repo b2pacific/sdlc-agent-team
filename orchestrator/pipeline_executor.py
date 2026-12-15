@@ -56,6 +56,38 @@ class PipelineExecutor:
         self._recorder = ResultRecorder(db)
 
     def execute(self, task_id: str, resume_from: str | None = None):
+        """Run the pipeline, persisting cumulative LLM spend across resumes.
+
+        Spend used to reset on every (re)run, so a task resumed after an
+        escalation — now routinely, by the tech-lead decider — could exceed its
+        cost ceiling many times over. ``cost_usd_total`` accumulates across
+        runs; the ceiling applies to spend since ``cost_baseline_usd``, which a
+        human answer resets (see escalation.resume_escalated_task).
+        """
+        meta = {}
+        try:
+            meta = self._db.get_task_metadata(task_id) or {}
+        except Exception:
+            pass
+        self._cost_prior = float(meta.get("cost_usd_total", 0.0) or 0.0)
+        self._cost_baseline = float(meta.get("cost_baseline_usd", 0.0) or 0.0)
+        try:
+            return self._execute(task_id, resume_from)
+        finally:
+            self._persist_cost(task_id)
+
+    def _spent_total(self) -> float:
+        return getattr(self, "_cost_prior", 0.0) + (get_task_cost().get("cost_usd", 0.0) or 0.0)
+
+    def _persist_cost(self, task_id: str) -> None:
+        try:
+            meta = self._db.get_task_metadata(task_id) or {}
+            meta["cost_usd_total"] = round(self._spent_total(), 6)
+            self._db.set_task_metadata(task_id, meta)
+        except Exception as e:
+            logger.debug(f"[{task_id}] could not persist cost: {e}")
+
+    def _execute(self, task_id: str, resume_from: str | None = None):
         stages = self._pipeline.stages
         ctx = PipelineContext()
         reflection_triggered = False
@@ -180,7 +212,7 @@ class PipelineExecutor:
             # silently. Only bites on backends that report cost (SDK path);
             # on the raw OpenAI path cost stays 0 and the A1 turn cap bounds it.
             if TASK_COST_CEILING_USD > 0:
-                spent = get_task_cost().get("cost_usd", 0.0) or 0.0
+                spent = self._spent_total() - getattr(self, "_cost_baseline", 0.0)
                 if spent >= TASK_COST_CEILING_USD:
                     logger.warning(
                         f"[{task_id}] cost ceiling ${TASK_COST_CEILING_USD:.2f} "
@@ -200,6 +232,7 @@ class PipelineExecutor:
                         f"Task reached its cost ceiling: spent ${spent:.2f} of the "
                         f"${TASK_COST_CEILING_USD:.2f} limit before the '{agent_name}' "
                         f"stage. Approve continuing, raise the limit, or narrow scope.",
+                        human_only=True,
                     )
                     return
 
@@ -695,26 +728,36 @@ class PipelineExecutor:
             # Do NOT join a timed-out worker (that would re-introduce the hang).
             pool.shutdown(wait=False)
 
-    def _escalate_or_fail(self, task_id, agent_name, error_context) -> bool:
-        """Terminal exhaustion → crisp, resumable escalation when possible.
+    def _escalate_or_fail(self, task_id, agent_name, error_context,
+                          human_only: bool = False) -> bool:
+        """Terminal exhaustion → decide autonomously, else escalate, else fail.
 
-        Parks the task in ``needs_input`` with a specific human ask (WS4) instead
-        of dead-ending at ``failed`` / ``qa_exhausted``. Returns True if parked
-        (caller should just return), False if it fell back to a bare terminal
-        failure status (e.g. escalation LLM + record both failed).
+        Phase 2: the tech-lead decider first tries to answer (task re-queued to
+        resume — no human involved). Only a human-owned question, or one past
+        the per-task decision budget, parks the task in ``needs_input`` (and
+        notifies the human). Returns True unless it fell back to a bare
+        terminal failure.
         """
         from utils import escalation
         fail_status = "qa_exhausted" if agent_name in ("qa", "debugger") else "failed"
-        clar_id = None
+        outcome, clar_id = "failed", None
         try:
-            clar_id = escalation.escalate(
+            outcome, clar_id = escalation.resolve_or_escalate(
                 task_id, agent_name, error_context or "", self._db,
                 stuck_stage=agent_name,
                 first_stage=self._pipeline.stages[0].agent,
+                human_only=human_only,
             )
         except Exception as e:
             logger.warning(f"[{task_id}] escalation raised: {e}")
-        if clar_id is not None:
+        if outcome == "resolved":
+            self._notify(task_id, "auto_resolved", extra={
+                "message": f"🤖 {agent_name} was stuck — the tech lead decided how "
+                           f"to proceed; resuming automatically",
+                "agent": agent_name,
+            })
+            return True
+        if outcome == "parked":
             # Authoritative output artifact for THIS run — otherwise a prior
             # run's outputs/{task_id}.json (e.g. a stale 'completed') is left in
             # place and misreported as the current outcome.
@@ -729,6 +772,13 @@ class PipelineExecutor:
         self._write_status_output(task_id, fail_status, agent_name, error_context)
         self._notify(task_id, fail_status)
         return False
+
+    def _decisions(self, task_id: str) -> list:
+        try:
+            from utils import decider
+            return decider.decisions_for(self._db, task_id)
+        except Exception:
+            return []
 
     def _write_status_output(self, task_id, status, agent_name, error_context):
         """Write an authoritative outputs/{task_id}.json for a paused/failed run.
@@ -747,6 +797,8 @@ class PipelineExecutor:
                     "status": status,
                     "stuck_stage": agent_name,
                     "error": (error_context or "")[:2000],
+                    "autonomous_decisions": self._decisions(task_id),
+                    "cost_usd_total": round(self._spent_total(), 4),
                 }, f, indent=2)
         except Exception as write_err:
             logger.warning(f"Failed to write status output for {task_id}: {write_err}")
@@ -846,6 +898,10 @@ class PipelineExecutor:
             output["pipeline_warnings"] = pipeline_warnings
         if steering_applied:
             output["steering_notes_applied"] = steering_applied
+        decisions = self._decisions(task_id)
+        if decisions:
+            output["autonomous_decisions"] = decisions
+        output["cost_usd_total"] = round(self._spent_total(), 4)
 
         with open(output_path, "w") as f:
             json.dump(output, f, indent=2)

@@ -23,6 +23,12 @@ import tempfile
 # Must run at import time (before test modules import config), not in a fixture.
 os.environ["CONTEXT_SCOUT_ENABLED"] = "false"
 os.environ["DECOMPOSITION_ENABLED"] = "false"
+# Escalations must not reach the real tech-lead decider (an LLM call) from the
+# suite. Tests of autonomous behaviour set the level explicitly and mock it.
+os.environ["AUTONOMY_LEVEL"] = "supervised"
+# Never deliver real notifications from the suite. Escalation tests used to pop
+# real macOS notifications (tasks "t1", "rz", "esc", ...) on every run.
+os.environ["NOTIFY_DESKTOP"] = "false"
 
 # No sandbox backend off macOS yet: the product refuses agent commands there by
 # default, but the suite's own fixed commands must still run.

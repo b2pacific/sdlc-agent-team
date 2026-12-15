@@ -48,6 +48,9 @@ AGENT_TIERS: dict[str, str] = {
     "knowledge":           "fast",
     "monitor":             "fast",
     "escalation":          "fast",
+    # Tech-lead decider: answers the team's own escalations / questions —
+    # judgment-heavy, so smart tier.
+    "decider":             "smart",
     "research":            "fast",
     "research_investigator": "smart",
     "research_synthesizer":  "smart",
