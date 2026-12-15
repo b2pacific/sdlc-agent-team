@@ -179,6 +179,11 @@ def run_claude_code(task: dict, ws: str, run_dir: str, model: str, budget: float
     except ValueError:
         return {"status": "error", "cost_usd": 0.0, "human_needed": False,
                 "error": (r.stderr or out)[-500:]}
+    from utils import usage_pause
+    if usage_pause.looks_like_usage_limit(d.get("result") or ""):
+        usage_pause.trip(d["result"])
+        return {"status": "usage_limit", "cost_usd": float(d.get("total_cost_usd") or 0.0),
+                "human_needed": False, "error": d["result"][:200]}
     return {
         "status": "error" if d.get("is_error") else "completed",
         "cost_usd": float(d.get("total_cost_usd") or 0.0),
@@ -188,10 +193,19 @@ def run_claude_code(task: dict, ws: str, run_dir: str, model: str, budget: float
     }
 
 
+def _wait_for_reset() -> None:
+    from utils import usage_pause
+    until = usage_pause.paused_until()
+    print(f"[bench] usage limit: waiting until "
+          f"{time.strftime('%H:%M', time.localtime(until))} before continuing", flush=True)
+    while usage_pause.is_paused():
+        time.sleep(min(60, max(1, until - time.time())))
+
+
 # --------------------------------------------------------------------------- report
 def _report(results: list[dict], run_dir: str, model: str) -> str:
     def agg(system):
-        rs = [r for r in results if r["system"] == system]
+        rs = [r for r in results if r["system"] == system and not r.get("invalid")]
         if not rs:
             return None
         return {
@@ -219,7 +233,8 @@ def _report(results: list[dict], run_dir: str, model: str) -> str:
               "|---|---|---|---|---|---|---|"]
     for r in results:
         s = r["score"]
-        mark = "✅" if s["passed"] == r["expected"] else "❌"
+        mark = "⚠️ invalid (usage limit)" if r.get("invalid") else (
+            "✅" if s["passed"] == r["expected"] else "❌")
         lines.append(
             f"| {r['task']} | {r['difficulty']} | {r['system']} | {mark} {s['passed']}/{r['expected']} "
             f"| {r['meta']['status']} | ${r['meta']['cost_usd']:.2f} | {r['wall_s']:.0f}s |")
@@ -238,6 +253,8 @@ def main() -> int:
     ap.add_argument("--systems", default="team,claude_code")
     ap.add_argument("--cc-budget", type=float, default=3.0, help="Claude Code $ cap per task")
     ap.add_argument("--cc-timeout", type=int, default=1800)
+    ap.add_argument("--limit-retries", type=int, default=1,
+                    help="re-runs of a task after waiting out a usage limit")
     args = ap.parse_args()
 
     import config
@@ -252,20 +269,36 @@ def main() -> int:
     for task in tasks:
         expected = expected_total(task["id"])
         for system in systems:
-            ws = _fresh_workspace(task["id"], os.path.join(run_dir, task["id"], system))
-            print(f"[bench] {task['id']} / {system} …", flush=True)
-            t0 = time.time()
-            try:
-                meta = (run_team(task, ws, run_dir) if system == "team" else
-                        run_claude_code(task, ws, run_dir, model, args.cc_budget, args.cc_timeout))
-            except Exception as e:  # noqa: BLE001 — a crash is a scored failure
-                meta = {"status": "crashed", "cost_usd": 0.0, "error": repr(e)[:500]}
-            wall = time.time() - t0
+            for attempt in range(1, args.limit_retries + 2):
+                from utils import usage_pause
+                if usage_pause.is_paused():
+                    _wait_for_reset()
+                wsdir = os.path.join(run_dir, task["id"], system + (f"_try{attempt}" if attempt > 1 else ""))
+                ws = _fresh_workspace(task["id"], wsdir)
+                print(f"[bench] {task['id']} / {system} …", flush=True)
+                t0 = time.time()
+                started = time.time()
+                try:
+                    meta = (run_team(task, ws, run_dir) if system == "team" else
+                            run_claude_code(task, ws, run_dir, model, args.cc_budget, args.cc_timeout))
+                except Exception as e:  # noqa: BLE001 — a crash is a scored failure
+                    meta = {"status": "crashed", "cost_usd": 0.0, "error": repr(e)[:500]}
+                wall = time.time() - t0
+                # The account's usage limit is infrastructure, not a result:
+                # wait for the reset and run this task/system again.
+                if usage_pause.tripped_since(started) or meta.get("status") == "usage_limit":
+                    meta["status"] = "usage_limit"
+                    if attempt <= args.limit_retries:
+                        print(f"[bench] {task['id']} / {system}: hit the usage limit — "
+                              f"will retry after reset", flush=True)
+                        continue
+                break
             score = run_hidden_tests(ws, os.path.join(TASKS_DIR, task["id"], "hidden"))
             score["total"] = max(score["total"], expected)
             results.append({"task": task["id"], "difficulty": task["difficulty"],
                             "system": system, "expected": expected, "score": score,
-                            "meta": meta, "wall_s": round(wall, 1)})
+                            "meta": meta, "wall_s": round(wall, 1),
+                            "invalid": meta.get("status") == "usage_limit"})
             print(f"[bench] {task['id']} / {system}: {score['passed']}/{expected} hidden tests, "
                   f"${meta.get('cost_usd', 0):.2f}, {wall:.0f}s, status={meta.get('status')}",
                   flush=True)
