@@ -55,18 +55,23 @@ Respond with STRICT JSON only:
 {"question": "<one specific ask, <=2 sentences>", "resume_hint": "stuck_stage|requirements"}"""
 
 
-def escalate(task_id: str, agent: str, failure_context: str, db,
-             stuck_stage: str, first_stage: str) -> int | None:
-    """Park *task_id* in ``needs_input`` with a crisp human ask. Non-blocking.
+def resolve_or_escalate(task_id: str, agent: str, failure_context: str, db,
+                        stuck_stage: str, first_stage: str,
+                        human_only: bool = False) -> tuple[str, int | None]:
+    """Phase 2 entry point for a stage that exhausted its retry budget.
 
-    Returns the clarification approval id, or None if escalation could not be
-    created (caller should fall back to a bare terminal failure).
+    Returns ``("resolved", None)`` when the tech-lead decider answered and the
+    task was re-queued to resume, ``("parked", clarification_id)`` when a human
+    is needed (task in ``needs_input``, human notified), or ``("failed", None)``
+    when neither worked (caller falls back to a terminal failure).
 
-    - ``stuck_stage``: the stage that exhausted its budget (implementation-level
-      resume target).
-    - ``first_stage``: the pipeline's first stage (requirements-level resume
-      target).
+    ``human_only`` skips the decider (e.g. the cost ceiling: spending more is
+    always the human's call).
     """
+    from config import MAX_AUTONOMOUS_DECISIONS
+    from utils import decider
+
+    level = decider.autonomy_level()
     try:
         question, resume_hint = _compose_ask(task_id, agent, failure_context, db)
     except Exception as e:
@@ -77,6 +82,79 @@ def escalate(task_id: str, agent: str, failure_context: str, db,
             f"What should the team do to get unblocked?"
         )
         resume_hint = "stuck_stage"
+
+    if level != "supervised" and not human_only:
+        used = decider.escalations_resolved(db, task_id)
+        if used < MAX_AUTONOMOUS_DECISIONS:
+            task = db.get_task(task_id) or {"task_id": task_id}
+            d = decider.decide(task, question, failure_context, stage=agent)
+            decider.record(db, task_id, kind="escalation", stage=agent,
+                           question=question, decision=d)
+            if d.answered:
+                resume_from = first_stage if resume_hint == "requirements" else stuck_stage
+                task_inbox.post_note(task_id, decider.format_for_team(d),
+                                     source="decider", db=db)
+                db.update_task_fields(
+                    task_id, status="pending", dispatched_at=None,
+                    resume_from=resume_from,
+                    escalation_context=json.dumps({
+                        "agent": agent, "stuck_stage": stuck_stage,
+                        "question": question, "auto_resolved": True,
+                        "answer": d.answer[:1000],
+                    }),
+                )
+                logger.info(
+                    "[%s] escalation at '%s' resolved autonomously (%d/%d) → "
+                    "resume_from=%s: %s", task_id, agent, used + 1,
+                    MAX_AUTONOMOUS_DECISIONS, resume_from, d.answer[:160],
+                )
+                return "resolved", None
+            logger.info("[%s] decider deferred to a human (%s): %s",
+                        task_id, d.category, d.rationale[:160])
+        else:
+            logger.info(
+                "[%s] autonomous decision budget used (%d/%d) — a human is needed",
+                task_id, used, MAX_AUTONOMOUS_DECISIONS,
+            )
+
+    clar_id = escalate(task_id, agent, failure_context, db, stuck_stage, first_stage,
+                       _precomposed=(question, resume_hint))
+    if clar_id is None:
+        return "failed", None
+    try:
+        from utils import notify
+        notify.human_needed(task_id, question)
+    except Exception as e:  # noqa: BLE001
+        logger.debug("[%s] notify failed: %s", task_id, e)
+    return "parked", clar_id
+
+
+def escalate(task_id: str, agent: str, failure_context: str, db,
+             stuck_stage: str, first_stage: str,
+             _precomposed: tuple[str, str] | None = None) -> int | None:
+    """Park *task_id* in ``needs_input`` with a crisp human ask. Non-blocking.
+
+    Returns the clarification approval id, or None if escalation could not be
+    created (caller should fall back to a bare terminal failure).
+
+    - ``stuck_stage``: the stage that exhausted its budget (implementation-level
+      resume target).
+    - ``first_stage``: the pipeline's first stage (requirements-level resume
+      target).
+    """
+    if _precomposed is not None:
+        question, resume_hint = _precomposed
+    else:
+        try:
+            question, resume_hint = _compose_ask(task_id, agent, failure_context, db)
+        except Exception as e:
+            logger.warning("[%s] escalation LLM failed (%s) — using generic ask", task_id, e)
+            question = (
+                f"The '{agent}' stage exhausted its retry budget and is stuck. "
+                f"Last error: {(failure_context or 'unknown')[:300]}. "
+                f"What should the team do to get unblocked?"
+            )
+            resume_hint = "stuck_stage"
 
     resume_from = first_stage if resume_hint == "requirements" else stuck_stage
 
@@ -136,6 +214,14 @@ def resume_escalated_task(task_id: str, answer: str, db) -> bool:
         logger.warning("[%s] inbox post failed on resume (%s) — using feedback", task_id, e)
         db.update_task_fields(task_id, review_feedback=f"Human answer: {answer}")
 
+    # A human answering is an explicit go-ahead: restart the cost-ceiling
+    # window from what has been spent so far.
+    try:
+        meta = db.get_task_metadata(task_id) or {}
+        meta["cost_baseline_usd"] = float(meta.get("cost_usd_total", 0.0) or 0.0)
+        db.set_task_metadata(task_id, meta)
+    except Exception as e:  # noqa: BLE001
+        logger.debug("[%s] could not reset cost window: %s", task_id, e)
     db.update_task_fields(task_id, status="pending", dispatched_at=None)
     logger.info("[%s] escalation answered → re-queued (pending)", task_id)
     return True

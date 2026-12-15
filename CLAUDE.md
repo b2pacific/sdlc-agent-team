@@ -240,6 +240,10 @@ The planner generates plans using these step types, executed sequentially by the
 | `SANDBOX_ALLOWED_DOMAINS` / `SANDBOX_EXTRA_DOMAINS` | registries + GitHub | Domains sandboxed commands may reach (subdomains included); `EXTRA` appends to the default list |
 | `SANDBOX_DENY_READ_EXTRA` / `SANDBOX_ALLOW_WRITE_EXTRA` | `""` | Extra comma-separated paths to hide from / make writable for sandboxed commands |
 | `SANDBOX_STATE_DIR` | `workspace/_sandbox` | Per-workspace redirected install dirs; removed when a task workspace is wiped |
+| `AUTONOMY_LEVEL` | `autonomous` | `supervised` (humans answer everything), `autonomous` (tech-lead decider answers what a human doesn't own), `unattended` (also times out human-owned questions) |
+| `MAX_AUTONOMOUS_DECISIONS` | `3` | Escalations the decider may resolve per task before a human is required |
+| `NEEDS_INPUT_TIMEOUT_HOURS` | `24` | `unattended` only: fail a task parked in `needs_input` this long, with a report |
+| `NOTIFY_DESKTOP` | `true` | macOS desktop notification when a task needs a human |
 | `APPROVAL_FAIL_FAST_UNATTENDED` | `true` | When an approval needs a human but none is reachable (no chat UI connected, no Slack notify), deny immediately (`no_approver`) instead of blocking the stage for `APPROVAL_TIMEOUT_SECONDS` |
 | `KNOWLEDGE_CHUNK_SIZE` | `800` | Words per knowledge chunk |
 | `KNOWLEDGE_CHUNK_OVERLAP` | `100` | Overlapping words between adjacent chunks |
@@ -356,7 +360,7 @@ When a stage exhausts its retry budget, `escalation.escalate()` uses a small LLM
 
 ## Autonomy
 
-Four capabilities let the team run a single task end-to-end — gathering its own context and asking the human only when a decision genuinely requires one. The first is always on; the last two are opt-in.
+Five capabilities let the team run a single task end-to-end — gathering its own context and asking the human only when a decision genuinely requires one. The first is always on; the last two are opt-in.
 
 ### 1. Governor (always on) — the safety floor
 - **Tool-loop cap**: the raw OpenAI `run_with_tools` loop is bounded by a per-tier `MAX_TOOL_TURNS_*`; on cap-hit it drops tools and forces a final answer (the SDK path already enforces its own `max_turns`).
@@ -372,6 +376,16 @@ Keyless DuckDuckGo backend (pluggable via `WEB_SEARCH_PROVIDER`) so agents can D
 ### 4. Context scout (opt-in — `CONTEXT_SCOUT_ENABLED`) & auto-decomposition (opt-in — `DECOMPOSITION_ENABLED`)
 - **Context scout** (`agents/context_scout/agent.py`): a pre-flight stage prepended to the code/investigation pipelines that composes the governor + web search + repo discovery into "gather everything before starting". Emits a `ContextBundle` (injected into pm/coding prompts via `utils/context_recall.py`) and sets `workspace_path` on a confident single-repo locate. Never blocks the pipeline.
 - **Decomposition** (`agents/decomposer/agent.py`): the `decompose` pipeline splits one big task into a dependency DAG of sub-tasks (each carrying a `Pipeline type:` hint) plus an optional aggregation task, materialised via `db.create_task` with `depends_on` edges and `parent_task_id`/`depth` metadata (mirrors `_spawn_comparison_tasks`). A depth backstop in `route_task` plus a fan-out cap prevent runaway recursion/fan-out.
+
+
+### 5. Tech-lead decider — the team answers its own questions (`AUTONOMY_LEVEL`)
+- **Escalations** (`utils/escalation.resolve_or_escalate`): when a stage exhausts its retry budget, the tech-lead decider (`utils/decider.py`, smart tier) is asked first. If the question is an implementation choice it answers, the answer is posted to the task inbox as an authoritative note, the decision is recorded, and the task is re-queued to **resume itself** (`resume_from` as before). Only human-owned questions park the task in `needs_input`: **credentials**, **irreversible** / externally visible actions, **scope** changes, **budget**. A code guardrail forces those categories to a human whatever the model says. `MAX_AUTONOMOUS_DECISIONS` per task bounds decide → resume → fail loops; the cost-ceiling escalation is always human-only.
+- **`ask_user`** now uses the stage context (it used to return its default almost everywhere) and goes through the decider; a human-owned question goes to a reachable human (`approval_gate._approver_reachable`), otherwise the agent is told not to take the action and to proceed conservatively. Never blocks with nobody to answer.
+- **Decision ledger**: every decision (`autonomous_decisions` in task metadata) appears in `outputs/<task>.json` with its assumption and rationale, for human review.
+- **Cost across resumes**: `cost_usd_total` accumulates over runs; the ceiling applies to spend since `cost_baseline_usd`, which a human answer resets (an explicit go-ahead). Autonomous resumes do not reset it.
+- **Notifications** (`utils/notify.py`): when a task needs a human — Slack DM (`SLACK_APPROVAL_NOTIFY_EMAIL`) and a macOS desktop notification (`NOTIFY_DESKTOP`).
+- **Levels**: `supervised` (every escalation/question → human; previous behaviour), `autonomous` (default), `unattended` (as autonomous, and `needs_input` older than `NEEDS_INPUT_TIMEOUT_HOURS` is failed with a report naming the open question; dependents fail via dependency propagation).
+- **Live judgement check**: `eval/decider_live.py` replays realistic escalations through the real decider (implementation choices must be answered, human-owned ones deferred).
 
 ## Database Tables
 

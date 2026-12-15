@@ -22,6 +22,9 @@ import tempfile
 # Must run at import time (before test modules import config), not in a fixture.
 os.environ["CONTEXT_SCOUT_ENABLED"] = "false"
 os.environ["DECOMPOSITION_ENABLED"] = "false"
+# Escalations must not reach the real tech-lead decider (an LLM call) from the
+# suite. Tests of autonomous behaviour set the level explicitly and mock it.
+os.environ["AUTONOMY_LEVEL"] = "supervised"
 
 # Sandbox install state (pip --user etc.) for commands the tests run must not
 # accumulate under the real workspace/ directory.
