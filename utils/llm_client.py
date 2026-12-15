@@ -11,27 +11,57 @@ from typing import Any
 from openai import OpenAI
 
 # ---------------------------------------------------------------------------
-# Per-task cost accumulator (thread-local, one task per worker thread)
+# Per-task cost accumulator
+#
+# A mutable bucket held in a ContextVar. reset_task_cost() installs a fresh
+# bucket in the caller's context; every thread hop that runs under
+# contextvars.copy_context() (stage budget threads, SDK tool threads) shares
+# the *same* bucket object, so spend recorded inside a stage is visible to the
+# executor's cost-ceiling check. (A thread-local lost all of it: each stage ran
+# in a fresh thread, so the ceiling always saw $0.)
 # ---------------------------------------------------------------------------
-_task_cost_local = threading.local()
+
+class _CostBucket:
+    __slots__ = ("input_tokens", "output_tokens", "cost_usd", "lock")
+
+    def __init__(self):
+        self.input_tokens = 0
+        self.output_tokens = 0
+        self.cost_usd = 0.0
+        self.lock = threading.Lock()
+
+
+_task_cost: contextvars.ContextVar["_CostBucket | None"] = contextvars.ContextVar(
+    "task_cost", default=None
+)
+
 
 def reset_task_cost() -> None:
-    _task_cost_local.input_tokens = 0
-    _task_cost_local.output_tokens = 0
-    _task_cost_local.cost_usd = 0.0
+    _task_cost.set(_CostBucket())
+
 
 def _accum_tokens(input_tok: int, output_tok: int, cost: float | None = None) -> None:
-    _task_cost_local.input_tokens  = getattr(_task_cost_local, "input_tokens",  0) + (input_tok  or 0)
-    _task_cost_local.output_tokens = getattr(_task_cost_local, "output_tokens", 0) + (output_tok or 0)
-    if cost:
-        _task_cost_local.cost_usd = getattr(_task_cost_local, "cost_usd", 0.0) + cost
+    bucket = _task_cost.get()
+    if bucket is None:
+        bucket = _CostBucket()
+        _task_cost.set(bucket)
+    with bucket.lock:
+        bucket.input_tokens += input_tok or 0
+        bucket.output_tokens += output_tok or 0
+        if cost:
+            bucket.cost_usd += cost
+
 
 def get_task_cost() -> dict:
-    return {
-        "input_tokens":  getattr(_task_cost_local, "input_tokens",  0),
-        "output_tokens": getattr(_task_cost_local, "output_tokens", 0),
-        "cost_usd":      getattr(_task_cost_local, "cost_usd",      0.0),
-    }
+    bucket = _task_cost.get()
+    if bucket is None:
+        return {"input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0}
+    with bucket.lock:
+        return {
+            "input_tokens": bucket.input_tokens,
+            "output_tokens": bucket.output_tokens,
+            "cost_usd": bucket.cost_usd,
+        }
 
 # Persistent executor for SDK tool calls.  asyncio.to_thread() delegates to
 # the event loop's default executor, which asyncio.run() shuts down on exit.
@@ -551,7 +581,13 @@ def _build_mcp_server(openai_tools: list, tool_runner):
                 logger.info(f"{_agent_prefix()}Tool call (sdk): {_name}({args})")
                 import asyncio as _asyncio
                 _loop = _asyncio.get_running_loop()
-                result = await _loop.run_in_executor(_TOOL_EXECUTOR, tool_runner.execute, _name, args)
+                # run_in_executor does NOT propagate ContextVars. Copy the
+                # context so the tool sees the current task/stage (needed by
+                # the command policy, stage cancellation and ask_user).
+                _ctx = contextvars.copy_context()
+                result = await _loop.run_in_executor(
+                    _TOOL_EXECUTOR, _ctx.run, tool_runner.execute, _name, args,
+                )
                 return {"content": [{"type": "text", "text": json.dumps(result)}]}
             return _wrapper
 

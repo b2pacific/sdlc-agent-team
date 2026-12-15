@@ -307,9 +307,11 @@ DEFAULT_TEMPLATE = "full_sdlc"
 # Derived from all registered templates so new templates automatically participate
 # in deps_satisfied without requiring a manual update to utils/task_status.
 # Failure statuses are added explicitly since no template declares them as terminal.
-TERMINAL_STATUSES: frozenset[str] = frozenset(
+SUCCESS_TERMINAL_STATUSES: frozenset[str] = frozenset(
     {t.terminal_status for t in PIPELINE_TEMPLATES.values()}
-    | {"failed", "qa_exhausted"}
+)
+TERMINAL_STATUSES: frozenset[str] = frozenset(
+    SUCCESS_TERMINAL_STATUSES | {"failed", "qa_exhausted"}
 )
 
 

@@ -20,23 +20,12 @@ import re
 import subprocess
 
 from config import QA_COMMAND_TIMEOUT
-from utils.risk_checker import current_task_guard, guard_command
+from utils.command_policy import check_command
+from utils.safe_env import scrubbed_env
+from utils.stage_context import get_stage, is_cancelled
 from utils.tool_runner import tool_runner, _is_module_cache_path
 
 logger = logging.getLogger(__name__)
-
-# Credentials the bot git identity puts in the environment. Commands an agent
-# chooses must not see them: `env` or `cat $GIT_CONFIG_GLOBAL` would leak the
-# GitHub token to anything the agent was tricked into running.
-_SECRET_ENV_KEYS = ("GH_TOKEN", "GITHUB_TOKEN", "GIT_CONFIG_GLOBAL")
-
-
-def agent_shell_env() -> dict:
-    from agents.coding.git_manager import _git_env
-    env = _git_env()
-    for key in _SECRET_ENV_KEYS:
-        env.pop(key, None)
-    return env
 
 WORKSPACE_TOOL_DEFINITIONS = [
     {
@@ -210,10 +199,9 @@ class WorkspaceToolRunner:
         self._workspace = workspace
         self._base = base_runner if base_runner is not None else tool_runner
         self._call_log: list[dict] = []
-        # Captured here, in the stage thread: SDK tool calls later run on an
-        # executor thread where the context variable is not set.
-        self._guard = current_task_guard.get()
-        self._allowed = workspace_tools_for((self._guard or {}).get("agent"))
+        stage = get_stage()
+        self._agent = stage.agent if stage else ""
+        self._allowed = workspace_tools_for(self._agent)
 
     @property
     def definitions(self) -> list:
@@ -245,13 +233,22 @@ class WorkspaceToolRunner:
         self._call_log.append(entry)
 
     def execute(self, name: str, args: dict) -> dict:
+        if name in _ALL_WORKSPACE_TOOLS and is_cancelled():
+            # The stage that owns this call blew its wall-clock budget and a
+            # retry may already be working in this workspace. Refuse.
+            result = {
+                "error": "This stage was cancelled (wall-clock budget exceeded). "
+                         "Stop and return your final answer now.",
+                "cancelled": True,
+            }
+            self._record(name, args, result)
+            return result
         if name in _ALL_WORKSPACE_TOOLS and name not in self._allowed:
-            agent = (self._guard or {}).get("agent")
-            return {"error": f"Tool '{name}' is not available to agent '{agent}'."}
+            return {"error": f"Tool '{name}' is not available to agent '{self._agent}'."}
         if name == "read_workspace_file":
             result = self._read_file(args.get("path", ""))
         elif name == "run_workspace_command":
-            result = self._run_command(args.get("command", ""))
+            result = self._run_command(args.get("command", ""), read_only=True)
         elif name == "write_workspace_file":
             result = self._write_file(args.get("path", ""), args.get("content", ""))
         elif name == "run_command":
@@ -275,6 +272,9 @@ class WorkspaceToolRunner:
         full = self._resolve(path)
         if full is None:
             return {"error": f"Path escapes workspace boundary: {path!r}"}
+        rel_parts = os.path.relpath(full, os.path.realpath(self._workspace)).split(os.sep)
+        if ".git" in rel_parts:
+            return {"error": f"Writing inside .git is not allowed: {path!r}"}
         try:
             os.makedirs(os.path.dirname(full), exist_ok=True)
             with open(full, "w", encoding="utf-8") as f:
@@ -307,7 +307,7 @@ class WorkspaceToolRunner:
         except Exception as e:
             return {"error": str(e)}
 
-    def _run_command(self, command: str) -> dict:
+    def _run_command(self, command: str, read_only: bool = False) -> dict:
         # Block direct access to module-cache paths (Go mod cache, site-packages,
         # ~/.m2, ~/.gradle). Agents must use resolve_dependency / read_dependency_source
         # tools instead so all dependency access is version-checked and cited.
@@ -320,14 +320,26 @@ class WorkspaceToolRunner:
                 )
             }
         command = _scope_git_staging(command)
-        refusal = guard_command(command, self._workspace, self._guard)
-        if refusal:
-            return {"error": refusal}
+        stage = get_stage()
+        decision = check_command(
+            command, self._workspace, read_only=read_only,
+            task_id=stage.task_id if stage else "",
+            agent=stage.agent if stage else "",
+            db=stage.db if stage else None,
+        )
+        if not decision.allowed:
+            logger.warning(
+                "[%s] blocked command (%s): %s",
+                stage.task_id if stage else "-", decision.reason, command[:200],
+            )
+            return decision.as_error()
+        # LLM-chosen commands get a credential-free environment: no API keys,
+        # no GitHub token, no git credential helper, no SSH agent.
         try:
             result = subprocess.run(
                 command, shell=True, capture_output=True, text=True,
                 cwd=self._workspace, timeout=QA_COMMAND_TIMEOUT,
-                env=agent_shell_env(),
+                env=scrubbed_env(),
             )
             return {
                 "stdout": result.stdout[:_WORKSPACE_CMD_MAX],

@@ -9,8 +9,12 @@ complement to the pytest suite.
 Sandbox guarantees:
   * Dedicated eval SQLite DB (never touches tasks.db). Every agent receives this
     db instance; nothing opens the global DB independently.
-  * git push / gh pr create are gated by the seeded risk rules and denied
-    headlessly, so no external artifacts escape. Coding tasks are self-contained.
+  * Agent shell commands go through utils/command_policy: force/delete pushes
+    are hard-denied, seeded risk rules (gh pr create, push to an existing
+    branch, ...) need an approval that times out to "denied" headlessly, and
+    commands run with a credential-free environment (utils/safe_env), so a
+    plain `git push` cannot authenticate. `git_side_effects()` below still
+    greps the logs as a backstop. Coding tasks are self-contained.
   * Default backend forced to OpenAI (USE_CLAUDE_CODE=false) because the Claude
     SDK is not importable in every environment. Override with
     EVAL_USE_CLAUDE_CODE=true where the SDK is installed.

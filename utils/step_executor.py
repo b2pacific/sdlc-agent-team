@@ -49,21 +49,30 @@ def run_shell(
         command: Raw command string (will be normalised).
         cwd:     Working directory for the subprocess.
         timeout: Wall-clock seconds before the process is killed.
-        env:     Optional environment dict; when None, the parent env minus
-                 GitHub credentials (see ``agent_shell_env``).
+        env:     Optional environment dict; a secret-scrubbed copy of the
+                 parent env when None.
 
-    Inside a pipeline stage the command is first checked against the risk
-    rules; a match waits for human approval and, if refused, returns a
-    failed ``ShellResult`` without running anything.
+    The command is first checked by ``utils.command_policy`` (callers run
+    LLM-written tests/oracles here). A refusal returns a failed ``ShellResult``
+    (returncode 126) without running anything.
     """
     normalized = normalize_command(command)
-    from utils.risk_checker import guard_command
-    refusal = guard_command(normalized, cwd)
-    if refusal:
-        return ShellResult(returncode=-1, stdout="", stderr=refusal, command=normalized)
+    from utils.command_policy import check_command
+    from utils.stage_context import get_stage
+    stage = get_stage()
+    decision = check_command(
+        normalized, cwd,
+        task_id=stage.task_id if stage else "",
+        agent=stage.agent if stage else "",
+        db=stage.db if stage else None,
+    )
+    if not decision.allowed:
+        return ShellResult(returncode=126, stdout="",
+                           stderr=decision.as_error()["error"], command=normalized)
     if env is None:
-        from utils.workspace_tools import agent_shell_env
-        env = agent_shell_env()
+        # Never hand LLM-written commands secrets.
+        from utils.safe_env import scrubbed_env
+        env = scrubbed_env()
     try:
         result = subprocess.run(
             normalized,

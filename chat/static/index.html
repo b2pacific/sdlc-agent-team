@@ -411,6 +411,15 @@
   // ---- State ----
   let ws, sessionId = 'session-' + Date.now();
   let pendingApprovals = 0;
+  // A login link of the form /#token=... signs in once, then the token is
+  // removed from the address bar (fragments are never sent to the server).
+  (function () {
+    const m = location.hash.match(/(?:^#|&)token=([^&]+)/);
+    if (m) {
+      sessionStorage.setItem('chat_token', decodeURIComponent(m[1]));
+      history.replaceState(null, '', location.pathname + location.search);
+    }
+  })();
   let _token = sessionStorage.getItem('chat_token') || '';
   let _authenticated = false;
 

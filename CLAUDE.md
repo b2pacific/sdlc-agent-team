@@ -37,11 +37,16 @@ When `CONTEXT_SCOUT_ENABLED=true`, a `context_scout` stage is **prepended** to `
 ### Task Status Flows
 
 ```
-pending → (routed to pipeline) → completed / qa_passed / failed / qa_exhausted
+pending → (routed to pipeline) → completed / qa_passed / failed / qa_exhausted / cancelled
                               ↘ needs_input (paused, awaiting a human answer) → pending (resumed)
+pending (a dependency ended failed / qa_exhausted / cancelled) → failed ("dependency_failed: ...")
 ```
 
-Per-stage statuses: `decomposing`, `scouting_context`, `spec_generation`, `planning`, `building`, `reviewing`, `designing_tests`, `qa_running`, `verifying`, `debugging`, `researching`, `briefing`, `knowledge_ingesting`, `knowledge_querying`.
+Dependencies are satisfied only by a **successful** terminal status (`qa_passed`/`completed`). A dependency that fails or is cancelled fails its dependents (transitively, one dispatch cycle per level) instead of letting them build on broken work or wait forever.
+
+Crash recovery resumes, not restarts: the executor records `checkpoint_stage` at every stage start, and `db.reset_stale_tasks` turns it into `resume_from` for resumable stages (`coding`, `reviewer`, `test_designer`, `verifier`; `qa` steps back to `test_designer`). The orphan sweep only resets tasks that are **not** owned by a live worker thread; slow-but-alive tasks are left alone (wedged stages are bounded by `STAGE_WALLCLOCK_BUDGET_SEC`).
+
+Per-stage statuses: `decomposing`, `scouting_context`, `spec_generation`, `coding`, `reviewing`, `designing_tests`, `qa_running`, `verifying`, `debugging`, `researching`, `briefing`, `knowledge_ingesting`, `knowledge_querying`.
 
 `needs_input` is a **paused** status (not terminal, not in-progress): crash recovery (`reset_stale_tasks`) leaves it alone and dependents keep waiting until it resumes. It is set when a stage exhausts its retry budget and the team escalates for human input (see **Self-Reliability**). Answering re-queues the task (`resume_from` set) and it resumes from the stuck stage rather than re-running from scratch.
 
@@ -230,7 +235,9 @@ These step types come from the old Planner/Builder plan format. The Coding agent
 | `GITHUB_ORG` | `""` | Default GitHub org; short repo names (e.g. `repo-a`) are resolved to `github.com/<GITHUB_ORG>/repo-a` |
 | `GIT_AUTHOR_NAME` | `"AI Agent"` | Git commit author name injected into builder subprocess calls |
 | `GIT_AUTHOR_EMAIL` | `"agent@localhost"` | Git commit author email injected into builder subprocess calls |
-| `GIT_IDENTITY` | `"bot"` | Whose identity drives shell git/gh subprocess calls. `"bot"` injects `GITHUB_TOKEN` and overrides `~/.gitconfig` and `GIT_AUTHOR_*`. `"user"` leaves your `~/.gitconfig`, SSH agent, and `gh auth login` token alone (commits are authored by you). HTTP tool calls in `utils/tool_runner.py` keep using `GITHUB_TOKEN` regardless. |
+| `GIT_IDENTITY` | `"bot"` | Whose identity drives the orchestrator's own (trusted) git calls in `git_manager`. `"bot"` injects `GITHUB_TOKEN` and overrides `~/.gitconfig` and `GIT_AUTHOR_*`. `"user"` leaves your `~/.gitconfig`, SSH agent, and `gh auth login` token alone (commits are authored by you). Commands chosen by agents never get these credentials (see **Safety**). HTTP tool calls in `utils/tool_runner.py` keep using `GITHUB_TOKEN` regardless. |
+| `CHAT_SECRET` | `""` | Chat UI/API secret. Auth is always on: when empty, one is generated into `.chat_secret` (0600) and a login link is printed at startup |
+| `CHAT_ALLOWED_ORIGINS` | `""` | Extra browser origins (comma-separated) allowed to use the chat API/WebSocket; same-origin localhost / `CHAT_HOST` is always allowed |
 | `KNOWLEDGE_CHUNK_SIZE` | `800` | Words per knowledge chunk |
 | `KNOWLEDGE_CHUNK_OVERLAP` | `100` | Overlapping words between adjacent chunks |
 | `KNOWLEDGE_TOP_K` | `5` | Number of chunks returned per knowledge query |
@@ -241,6 +248,19 @@ These step types come from the old Planner/Builder plan format. The Coding agent
 ## Concurrency
 
 The orchestrator uses a `ThreadPoolExecutor` (size `WORKER_THREADS`) to run task pipelines concurrently. An in-memory `_active` set prevents the same task from being dispatched twice.
+
+## Safety
+
+Agents run shell commands on the host, so every agent-chosen command is constrained:
+
+- **Command policy** (`utils/command_policy.py`), applied in `WorkspaceToolRunner` before `run_command` / `run_workspace_command` execute:
+  1. *Hard deny* (no approval possible): `sudo`/`su`, force / mirror / delete pushes (incl. `+ref` and `:ref`), piping downloads into a shell or interpreter, `rm` or redirects targeting paths outside the workspace / temp / `DEV_ROOTS` allowlist, `DROP DATABASE`, dumping the environment, `gh auth|secret|repo delete`.
+  2. *Read-only mode* for `run_workspace_command`: refuses file-mutating commands, `sed -i`, state-changing git commands and redirects into the workspace. Builds, tests and clones into temp dirs are allowed.
+  3. *Risk rules* (`risk_rules` table, seeded from `DEFAULT_RISK_RULES`) via `RiskChecker` → `approval_gate.request_approval`. Without task/DB context it fails closed (deny).
+- **Credential-free environment** (`utils/safe_env.py`): agent commands, QA/verifier test runs (`utils/step_executor.run_shell`) and the compile gate get an env with API keys, tokens, cloud creds and `SSH_AUTH_SOCK` stripped, a git config with no credential helper and hooks disabled, and an empty `GH_CONFIG_DIR`. Only trusted orchestrator git code (`git_manager._git_env`) holds credentials, and it disables repository hooks (`core.hooksPath=/dev/null`) so a hook an agent planted can't run with them. Agents can't write inside `.git/`. This is a credential boundary, not a sandbox: files your user can read remain readable.
+- **Stage cancellation** (`utils/stage_context.py`): a stage that exceeds its wall-clock budget is flagged cancelled; its abandoned thread's workspace tool calls are refused so it can't race the retry.
+- **Chat server** (`chat/auth.py`): secret always required; WebSocket and non-GET HTTP requests must come from an allowed Origin; Host header checked against DNS rebinding.
+- **Audit loop** never disables risk rules; it only logs `recommend_rule_relaxation` entries for rules humans approve > `AUDIT_RULE_APPROVAL_THRESHOLD`. Protected rules (force push, DROP, rmtree) are never suggested.
 
 ## Key Files
 

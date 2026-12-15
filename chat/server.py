@@ -14,18 +14,17 @@ import asyncio
 import json
 import logging
 import os
-import secrets
 import threading
 from contextlib import asynccontextmanager
 from typing import Optional
-from urllib.parse import urlparse
 
-from fastapi import Depends, FastAPI, Header, Query, WebSocket, WebSocketDisconnect, HTTPException
+from fastapi import Depends, FastAPI, Header, Query, Request, WebSocket, WebSocketDisconnect, HTTPException
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from config import CHAT_SECRET, DB_PATH, OUTPUTS_DIR
+from config import DB_PATH, OUTPUTS_DIR
+from chat.auth import check_secret, host_allowed, origin_allowed
 from db.schema import initialize_db
 from db.manager import DatabaseManager
 from agents.chat.agent import ChatAgent
@@ -38,36 +37,14 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 def _require_auth(authorization: str = Header(default="")) -> None:
-    """Enforce Bearer token auth on HTTP routes when CHAT_SECRET is set."""
-    if not CHAT_SECRET:
-        return  # auth disabled — safe for local use
-    scheme, _, token = authorization.partition(" ")
-    if scheme.lower() != "bearer" or not secrets.compare_digest(token, CHAT_SECRET):
-        raise HTTPException(status_code=401, detail="Unauthorized")
+    """Enforce Bearer token auth on HTTP API routes (always on).
 
-
-_LOCAL_HOSTNAMES = ("localhost", "127.0.0.1", "::1")
-
-
-def _request_allowed(headers) -> bool:
-    """Block other websites from driving this server through your browser.
-
-    - A browser always sends Origin on WebSocket and cross-site requests; it
-      must name this server. Browsers do not apply CORS to WebSockets, so
-      without this any page you visit could open ws://localhost:<port>/ws.
-    - Without CHAT_SECRET the server must be reached as localhost. This stops
-      DNS rebinding (evil.example resolving to 127.0.0.1, which makes Origin
-      and Host match) and LAN access to an open, password-less server.
-    Non-browser clients that send no Origin are still allowed.
+    The secret comes from CHAT_SECRET or, when unset, an auto-generated one
+    stored in .chat_secret (see chat/auth.py).
     """
-    host = headers.get("host", "")
-    origin = headers.get("origin")
-    if origin and urlparse(origin).netloc != host:
-        return False
-    if CHAT_SECRET:
-        return True
-    hostname = urlparse(f"//{host}").hostname or ""
-    return hostname in _LOCAL_HOSTNAMES
+    scheme, _, token = authorization.partition(" ")
+    if scheme.lower() != "bearer" or not check_secret(token):
+        raise HTTPException(status_code=401, detail="Unauthorized")
 
 
 # ---------------------------------------------------------------------------
@@ -133,9 +110,14 @@ app = FastAPI(title="AI Agents Chat", lifespan=lifespan)
 
 
 @app.middleware("http")
-async def _block_foreign_requests(request, call_next):
-    if not _request_allowed(request.headers):
-        return JSONResponse({"detail": "Forbidden origin or host"}, status_code=403)
+async def _origin_and_host_guard(request: Request, call_next):
+    """Block cross-site requests and DNS-rebinding before any route runs."""
+    host = request.headers.get("host")
+    if not host_allowed(host):
+        return JSONResponse({"detail": "Host not allowed"}, status_code=403)
+    if request.method not in ("GET", "HEAD", "OPTIONS"):
+        if not origin_allowed(request.headers.get("origin"), host):
+            return JSONResponse({"detail": "Origin not allowed"}, status_code=403)
     return await call_next(request)
 
 # Static files (frontend)
@@ -347,10 +329,17 @@ async def task_message(task_id: str, req: TaskMessageRequest,
 
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket, token: str = Query(default="")):
-    if not _request_allowed(websocket.headers):
+    # Browsers don't apply CORS to WebSockets: without these checks any page
+    # the user visits could connect, read approvals and submit tasks.
+    host = websocket.headers.get("host")
+    if not host_allowed(host) or not origin_allowed(websocket.headers.get("origin"), host):
+        logger.warning(
+            "Rejected WebSocket from origin=%r host=%r",
+            websocket.headers.get("origin"), host,
+        )
         await websocket.close(code=4403)
         return
-    if CHAT_SECRET and not secrets.compare_digest(token, CHAT_SECRET):
+    if not check_secret(token):
         # Accept first: closing during the handshake reaches the browser as a
         # plain 1006, so the page could never tell "password needed" apart.
         await websocket.accept()

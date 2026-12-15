@@ -1,5 +1,6 @@
 # Secrets — never commit
 .env
+.chat_secret
 
 # Python
 __pycache__/

@@ -1,5 +1,4 @@
 from __future__ import annotations
-import contextvars
 import os
 import re
 import shlex
@@ -11,36 +10,6 @@ from typing import Optional
 from utils.workspace import rel_path as _rel_path
 
 logger = logging.getLogger(__name__)
-
-
-# Set by StageInvoker for the length of each pipeline stage:
-# {"task_id": ..., "db": ..., "agent": ...}. Shell runners read it so they
-# can check commands without every agent passing db/task_id through.
-current_task_guard: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar(
-    "current_task_guard", default=None,
-)
-
-
-def guard_command(command: str, workspace: str, guard: Optional[dict] = None) -> Optional[str]:
-    """Check *command* against the risk rules; ask a human when one matches.
-
-    Returns None when the command may run, or a refusal message. Blocks the
-    calling thread while an approval is pending. With no task context (unit
-    tests, eval scripts) there is no DB to read rules from, so it allows.
-    """
-    g = guard if guard is not None else current_task_guard.get()
-    if not g:
-        return None
-    violation = RiskChecker(g["db"], g["task_id"], workspace).check_command(command)
-    if violation is None:
-        return None
-    from utils.approval_gate import request_approval
-    if request_approval(g["task_id"], g.get("agent") or "agent", violation, g["db"]):
-        return None
-    return (
-        f"Command refused by the human approval gate ({violation.description}). "
-        f"Do not retry it; find another way or ask the user. Command: {command}"
-    )
 
 
 def _split_command(command: str) -> list[str]:

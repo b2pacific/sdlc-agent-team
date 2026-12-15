@@ -88,11 +88,10 @@ def run_build_check(
     Returns (True, "") if compilation passed or no manifest was found.
     Returns (False, error_output) on compile failure.
     """
-    try:
-        from agents.coding.git_manager import _git_env
-        env = _git_env()
-    except Exception:
-        env = None
+    # Builds run repository code (npm scripts, build.rs, cgo...). Give them a
+    # credential-free environment.
+    from utils.safe_env import scrubbed_env
+    env = scrubbed_env()
 
     # Go
     if os.path.isfile(os.path.join(workspace, "go.mod")):

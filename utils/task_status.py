@@ -21,6 +21,7 @@ class TaskStatus(str, Enum):
     # Terminal — failure
     FAILED      = "failed"
     QA_EXHAUSTED = "qa_exhausted"
+    CANCELLED   = "cancelled"   # user cancel via the task inbox
 
     # Paused — awaiting a human answer (WS4 escalation). Deliberately NOT in
     # TERMINAL_STATUSES (dependents keep waiting) nor IN_PROGRESS_STATUSES (the
@@ -61,6 +62,14 @@ TERMINAL_STATUSES: frozenset[str] = frozenset([
 SUCCESS_TERMINAL_STATUSES: frozenset[str] = frozenset([
     TaskStatus.QA_PASSED,
     TaskStatus.COMPLETED,
+])
+
+# A dependency that ends in one of these can never be satisfied: its dependents
+# are failed (transitively) instead of running on top of broken or missing work.
+FAILURE_TERMINAL_STATUSES: frozenset[str] = frozenset([
+    TaskStatus.FAILED,
+    TaskStatus.QA_EXHAUSTED,
+    TaskStatus.CANCELLED,
 ])
 
 IN_PROGRESS_STATUSES: frozenset[str] = frozenset([

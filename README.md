@@ -43,9 +43,10 @@ python main.py              # starts the orchestrator plus the chat UI on http:/
 On Windows, activate the venv with `.venv\Scripts\Activate.ps1` and copy with
 `Copy-Item .env.example .env`.
 
-The chat server listens on `127.0.0.1` by default. To reach it from another machine, set
-`CHAT_HOST=0.0.0.0` **and** a long random `CHAT_SECRET`; without a secret it refuses any
-request not addressed to `localhost`.
+The chat UI always requires a secret. Set `CHAT_SECRET`, or leave it empty and a
+secret is generated into `.chat_secret`; `main.py` prints a one-click login link.
+The server listens on `127.0.0.1` by default. To reach it from another machine, set
+`CHAT_HOST=0.0.0.0` and list its address in `CHAT_ALLOWED_ORIGINS`.
 
 LLM calls go through the OpenAI API, or through the Claude Agent SDK when
 `USE_CLAUDE_CODE=true`. See `.env.example` for every setting. Gmail and Calendar access is

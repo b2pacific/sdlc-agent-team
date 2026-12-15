@@ -20,8 +20,9 @@ from unittest import mock
 
 import pytest
 
-from utils import risk_checker
-from utils.risk_checker import RiskChecker, guard_command
+from utils.command_policy import check_command
+from utils.risk_checker import RiskChecker
+from utils.stage_context import StageContext, current_stage
 
 
 # ---------------------------------------------------------------------------
@@ -67,34 +68,42 @@ def test_deleting_folder_with_original_files_needs_approval(tmp_path):
     assert _rc(tmp_path, ["app.py"]).check_command("rm -rf .") is not None
 
 
-def test_guard_refuses_when_human_rejects(tmp_path):
-    guard = {"task_id": "t1", "db": _FakeDB(), "agent": "coding"}
+def test_policy_refuses_when_human_rejects(tmp_path):
+    def check():
+        return check_command("echo DROP TABLE t", str(tmp_path),
+                             task_id="t1", agent="coding", db=_FakeDB()).allowed
     with mock.patch("utils.approval_gate.request_approval", return_value=False) as ask:
-        assert guard_command("echo DROP TABLE t", str(tmp_path), guard)
+        assert not check()
     ask.assert_called_once()
     with mock.patch("utils.approval_gate.request_approval", return_value=True):
-        assert guard_command("echo DROP TABLE t", str(tmp_path), guard) is None
+        assert check()
 
 
 def test_run_shell_does_not_run_refused_command(tmp_path):
     from utils.step_executor import run_shell
-    guard = {"task_id": "t1", "db": _FakeDB(), "agent": "verifier"}
-    token = risk_checker.current_task_guard.set(guard)
+    token = current_stage.set(StageContext(task_id="t1", agent="verifier", db=_FakeDB()))
     try:
         with mock.patch("utils.approval_gate.request_approval", return_value=False):
             res = run_shell("echo DROP TABLE t > ran.txt", cwd=str(tmp_path))
     finally:
-        risk_checker.current_task_guard.reset(token)
-    assert not res.ok and "refused" in res.stderr
+        current_stage.reset(token)
+    assert not res.ok and "blocked by policy" in res.stderr
     assert not (tmp_path / "ran.txt").exists()
 
 
-def test_agent_shell_env_has_no_github_credentials(monkeypatch):
-    from utils.workspace_tools import agent_shell_env
-    monkeypatch.setenv("GITHUB_TOKEN", "secret-token")
-    monkeypatch.setenv("GH_TOKEN", "secret-token")
-    env = agent_shell_env()
-    assert not {"GITHUB_TOKEN", "GH_TOKEN", "GIT_CONFIG_GLOBAL"} & set(env)
+@pytest.mark.skipif(os.name != "nt", reason="cmd.exe syntax")
+def test_policy_understands_windows_commands(tmp_path):
+    def check(cmd, **kw):
+        with mock.patch("utils.approval_gate.request_approval", return_value=True):
+            return check_command(cmd, str(tmp_path), task_id="t1", agent="x", db=_FakeDB(), **kw).allowed
+    assert check("rmdir /s /q build")                      # switches are not paths
+    assert check("dir > nul", read_only=True)
+    assert check(f'rm "{str(tmp_path).upper()}\\a.txt"')   # case-insensitive paths
+    assert not check("rmdir /s /q C:\\Windows")
+    assert not check("echo x > C:\\Windows\\x.txt")
+    for cmd in ("del a.txt", "move a b", "dir & copy a b", "Remove-Item a"):
+        assert not check(cmd, read_only=True), cmd
+    assert check("findstr move a.txt", read_only=True)
 
 
 # ---------------------------------------------------------------------------
@@ -104,12 +113,11 @@ def test_agent_shell_env_has_no_github_credentials(monkeypatch):
 def _runner_for(agent, tmp_path):
     from utils.workspace_tools import WorkspaceToolRunner
     from utils.tool_runner import ToolRunner
-    token = risk_checker.current_task_guard.set(
-        {"task_id": "t1", "db": _FakeDB(), "agent": agent})
+    token = current_stage.set(StageContext(task_id="t1", agent=agent, db=_FakeDB()))
     try:
         return WorkspaceToolRunner(str(tmp_path), base_runner=ToolRunner(allowed_tools=[]))
     finally:
-        risk_checker.current_task_guard.reset(token)
+        current_stage.reset(token)
 
 
 def _workspace_tool_names(runner):
@@ -188,34 +196,31 @@ def test_commit_message_is_not_parsed_by_a_shell(tmp_path, monkeypatch):
 # Chat server
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("headers,allowed", [
-    ({"host": "localhost:8000", "origin": "http://localhost:8000"}, True),
-    ({"host": "127.0.0.1:8000"}, True),
-    ({"host": "localhost:8000", "origin": "https://evil.example"}, False),
-    ({"host": "evil.example:8000", "origin": "http://evil.example:8000"}, False),  # DNS rebinding
-    ({"host": "192.168.1.5:8000"}, False),  # LAN access without CHAT_SECRET
+@pytest.mark.parametrize("host,origin,allowed", [
+    ("localhost:8000", "http://localhost:8000", True),
+    ("127.0.0.1:8000", None, True),
+    ("localhost:8000", "https://evil.example", False),
+    ("evil.example:8000", "http://evil.example:8000", False),  # DNS rebinding
+    ("192.168.1.5:8000", None, False),  # LAN address not in CHAT_ALLOWED_ORIGINS
 ])
-def test_request_allowed(monkeypatch, headers, allowed):
-    import chat.server as srv
-    monkeypatch.setattr(srv, "CHAT_SECRET", "")
-    assert srv._request_allowed(headers) is allowed
+def test_host_and_origin_checks(host, origin, allowed):
+    from chat.auth import host_allowed, origin_allowed
+    assert (host_allowed(host) and origin_allowed(origin, host)) is allowed
 
 
-def test_websocket_from_other_site_is_closed(monkeypatch):
+def test_websocket_from_other_site_is_closed():
     from fastapi.testclient import TestClient
     from starlette.websockets import WebSocketDisconnect
     import chat.server as srv
-    monkeypatch.setattr(srv, "CHAT_SECRET", "")
     client = TestClient(srv.app, base_url="http://localhost:8000")  # no lifespan: no DB needed
     with pytest.raises(WebSocketDisconnect):
-        with client.websocket_connect("/ws", headers={"origin": "https://evil.example"}) as ws:
+        with client.websocket_connect("ws://localhost:8000/ws", headers={"origin": "https://evil.example"}) as ws:
             ws.receive_text()
 
 
-def test_http_from_other_site_is_forbidden(monkeypatch):
+def test_http_from_other_site_is_forbidden():
     from fastapi.testclient import TestClient
     import chat.server as srv
-    monkeypatch.setattr(srv, "CHAT_SECRET", "")
     client = TestClient(srv.app, base_url="http://localhost:8000")
     r = client.post("/chat", json={"message": "hi"}, headers={"origin": "https://evil.example"})
     assert r.status_code == 403
@@ -316,9 +321,9 @@ def test_missing_or_wrong_password_closes_with_4401(monkeypatch, url):
     from fastapi.testclient import TestClient
     from starlette.websockets import WebSocketDisconnect
     import chat.server as srv
-    monkeypatch.setattr(srv, "CHAT_SECRET", "right")
+    monkeypatch.setattr("chat.auth._cached", "right")
     client = TestClient(srv.app, base_url="http://localhost:8000")
-    with client.websocket_connect(url) as ws:
+    with client.websocket_connect("ws://localhost:8000" + url) as ws:
         with pytest.raises(WebSocketDisconnect) as exc:
             ws.receive_text()
     assert exc.value.code == 4401

@@ -1,6 +1,8 @@
 from __future__ import annotations
 import concurrent.futures
+import contextvars
 import glob as globmod
+import threading
 import json
 import logging
 import os
@@ -200,6 +202,13 @@ class PipelineExecutor:
                         f"stage. Approve continuing, raise the limit, or narrow scope.",
                     )
                     return
+
+            # Crash-recovery checkpoint: a restart resumes near here instead of
+            # re-running the whole pipeline (see db.reset_stale_tasks).
+            try:
+                self._db.update_task_fields(task_id, checkpoint_stage=agent_name)
+            except Exception as e:
+                logger.debug(f"[{task_id}] checkpoint write failed: {e}")
 
             reg = registry.get(agent_name)
             status_label = reg.status_label if reg else agent_name
@@ -657,15 +666,28 @@ class PipelineExecutor:
         budget = STAGE_WALLCLOCK_BUDGET_OVERRIDES.get(
             agent_name, STAGE_WALLCLOCK_BUDGET_SEC
         )
+        cancel_event = threading.Event()
         if not budget or budget <= 0:
-            return self._invoker.call(agent_name, inputs, task_id, reg)
+            return self._invoker.call(
+                agent_name, inputs, task_id, reg, cancel_event=cancel_event,
+            )
         pool = concurrent.futures.ThreadPoolExecutor(
             max_workers=1, thread_name_prefix=f"stage-{agent_name}"
         )
-        fut = pool.submit(self._invoker.call, agent_name, inputs, task_id, reg)
+        # Run the stage under a copy of this thread's context so ContextVars —
+        # notably the per-task cost bucket — are shared with the stage thread.
+        ctx = contextvars.copy_context()
+        fut = pool.submit(
+            ctx.run, self._invoker.call, agent_name, inputs, task_id, reg,
+            cancel_event=cancel_event,
+        )
         try:
             return fut.result(timeout=budget)
         except concurrent.futures.TimeoutError:
+            # The thread cannot be killed. Flag it cancelled so workspace tools
+            # refuse further reads/writes/commands from the abandoned attempt
+            # while the retry works in the same workspace.
+            cancel_event.set()
             raise StageTimeoutError(
                 f"stage '{agent_name}' exceeded its {budget}s wall-clock budget"
             )
