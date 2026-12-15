@@ -401,6 +401,9 @@ NEEDS_INPUT_TIMEOUT_HOURS = float(os.getenv("NEEDS_INPUT_TIMEOUT_HOURS") or "24"
 # macOS desktop notification when a task needs a human (in addition to Slack
 # via SLACK_APPROVAL_NOTIFY_EMAIL and the chat UI).
 NOTIFY_DESKTOP = (os.getenv("NOTIFY_DESKTOP") or "true").lower() == "true"
+# Shown as the notification title so you can tell who is notifying you
+# (macOS labels osascript notifications with "Script Editor" regardless).
+NOTIFY_SENDER_NAME = os.getenv("NOTIFY_SENDER_NAME") or "SDLC Agent Team"
 
 # Sandbox mode — when True, write-tools return mock results instead of real API calls
 SANDBOX_MODE = os.getenv("SANDBOX_MODE", "false").lower() == "true"

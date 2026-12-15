@@ -254,9 +254,18 @@ class TestNotify:
         seen = {}
         monkeypatch.setattr(notify.subprocess, "run",
                             lambda argv, **k: seen.setdefault("argv", argv))
-        assert notify.desktop('Task "x"', 'needs \\ input "now"')
+        monkeypatch.setattr(config, "NOTIFY_SENDER_NAME", "SDLC Agent Team")
+        assert notify.desktop('Task "x" needs your input', 'needs \\ input "now"')
         script = seen["argv"][2]
-        assert '\\"now\\"' in script and 'with title "Task \\"x\\""' in script
+        assert '\\"now\\"' in script
+        assert 'with title "SDLC Agent Team"' in script
+        assert 'subtitle "Task \\"x\\" needs your input"' in script
+
+    def test_suite_never_sends_real_notifications(self):
+        """conftest must keep every test from notifying the developer's machine."""
+        import config
+        assert config.NOTIFY_DESKTOP is False
+        assert config.SLACK_APPROVAL_NOTIFY_EMAIL == ""
 
     def test_disabled_sends_nothing(self, monkeypatch):
         import config

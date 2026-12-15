@@ -21,12 +21,18 @@ def _applescript_str(s: str) -> str:
     return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def desktop(title: str, message: str) -> bool:
-    from config import NOTIFY_DESKTOP
+def desktop(subtitle: str, message: str) -> bool:
+    """macOS notification titled with NOTIFY_SENDER_NAME so the sender is clear.
+
+    (macOS shows the posting app, "Script Editor", as the source of osascript
+    notifications; that label can't be changed without a dedicated app.)
+    """
+    from config import NOTIFY_DESKTOP, NOTIFY_SENDER_NAME
     if not NOTIFY_DESKTOP or sys.platform != "darwin":
         return False
     script = (f"display notification {_applescript_str(message[:240])} "
-              f"with title {_applescript_str(title[:80])}")
+              f"with title {_applescript_str(NOTIFY_SENDER_NAME[:60])} "
+              f"subtitle {_applescript_str(subtitle[:80])}")
     try:
         subprocess.run(["/usr/bin/osascript", "-e", script],
                        capture_output=True, timeout=10, check=False)
@@ -53,10 +59,11 @@ def slack(message: str) -> bool:
 
 def human_needed(task_id: str, question: str, reason: str = "needs your input") -> dict:
     """Notify every configured channel that *task_id* needs a human."""
-    title = f"Agent task {task_id} {reason}"
+    from config import NOTIFY_SENDER_NAME
+    subtitle = f"Task {task_id} {reason}"
     sent = {
-        "desktop": desktop(title, question),
-        "slack": slack(f":raising_hand: *{title}*\n{question}"),
+        "desktop": desktop(subtitle, question),
+        "slack": slack(f":raising_hand: *{NOTIFY_SENDER_NAME}: {subtitle}*\n{question}"),
     }
     logger.info("[%s] human notified (%s): %s", task_id,
                 ", ".join(k for k, v in sent.items() if v) or "no out-of-band channel",
