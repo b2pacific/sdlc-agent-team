@@ -12,14 +12,16 @@ When a task is picked up, the router LLM classifies it and selects a pipeline te
 
 | Template | Stages | Use Case |
 |----------|--------|----------|
-| `full_sdlc` | PM → Builder → Reviewer → TestDesigner → QA → Verifier | Building new code from a description (Verifier gates the terminal status on acceptance-criteria + independent oracles) |
-| `research_only` | Research | Knowledge queries, explanations, summaries |
+| `full_sdlc` | PM → Coding → Reviewer → TestDesigner → QA → Verifier | Building new code from a description (Verifier gates the terminal status on acceptance-criteria + independent oracles) |
+| `research_quick` | Research | Knowledge queries, explanations, summaries |
+| `research_deep` | ResearchInvestigator → ResearchSynthesizer | Multi-source research where every claim must be verified first |
 | `spec_only` | PM | Requirements / user stories only |
 | `review_only` | Reviewer | Reviewing existing code |
+| `review_deep` | EvidenceCollector → ReviewSynthesizer | Evidence-backed review (e.g. dependency upgrades); see **Deep Review Pipeline** |
 | `qa_only` | TestDesigner → QA | Testing existing code (lists cases AND runs them) |
 | `test_design` | TestDesigner | List test cases for existing code without executing them |
-| `plan_and_build` | Planner → Builder | Quick prototypes, no review/test |
-| `build_and_test` | Builder → TestDesigner → QA → Verifier | Code + tests + acceptance verification, no formal review |
+| `plan_and_build` | Coding | Quick prototypes, no review/test |
+| `build_and_test` | Coding → TestDesigner → QA → Verifier | Code + tests + acceptance verification, no formal review |
 | `productivity` | Productivity | Email and calendar management |
 | `content_create` | Content | Draft or publish social content |
 | `curate` | Research | Fetch and summarise RSS feeds / URLs |
@@ -41,9 +43,9 @@ pending → (routed to pipeline) → completed / qa_passed / failed / qa_exhaust
 
 Per-stage statuses: `decomposing`, `scouting_context`, `spec_generation`, `planning`, `building`, `reviewing`, `designing_tests`, `qa_running`, `verifying`, `debugging`, `researching`, `briefing`, `knowledge_ingesting`, `knowledge_querying`.
 
-`needs_input` is a **paused** status (not terminal, not in-progress): the orphan sweep leaves it alone and dependents keep waiting until it resumes. It is set when a stage exhausts its retry budget and the team escalates for human input (see **Self-Reliability**). Answering re-queues the task (`resume_from` set) and it resumes from the stuck stage rather than re-running from scratch.
+`needs_input` is a **paused** status (not terminal, not in-progress): crash recovery (`reset_stale_tasks`) leaves it alone and dependents keep waiting until it resumes. It is set when a stage exhausts its retry budget and the team escalates for human input (see **Self-Reliability**). Answering re-queues the task (`resume_from` set) and it resumes from the stuck stage rather than re-running from scratch.
 
-> Note: the `coding` agent (`agents/coding/agent.py`) is the unified successor to the legacy separate Planner + Builder agents — it plans and executes in one reactive loop. Older docs/capability rows that say "Planner"/"Builder" refer to this agent.
+> Note: the `coding` agent (`agents/coding/agent.py`) replaced the old separate Planner, Builder and Debugger agents — it plans, edits, runs commands and fixes failures in one reactive tool loop. Those agents no longer exist. (`utils/capabilities.py` still has `planner`/`builder`/`debugger` rows and `pipeline_executor` still has a `builder` failure branch; nothing routes to them.)
 
 A task can pin its routing by including a `Pipeline type: <name>` line anywhere in the description (case-insensitive). When `<name>` is a known template, the router skips its LLM call and uses that template directly. Useful when you know exactly which pipeline you want and don't want the router LLM to second-guess you.
 
@@ -52,13 +54,11 @@ A task can pin its routing by including a `Pipeline type: <name>` line anywhere 
 | Agent | Entry Point | Role |
 |-------|-------------|------|
 | PM | `agents/pm/agent.py` | LLM-powered with tool use: fetches external context (GitHub issues, URLs), then generates a spec (user stories, acceptance criteria, edge cases) |
-| Planner | `agents/planner/agent.py` | LLM-powered with tool use: resolves repo names and issue references, then translates specs into step-by-step execution plans; workspace-aware; respects `depends_on` ordering |
-| Builder | `agents/builder/agent.py` | Executes plans: creates/edits/replaces files, runs commands, clones repos, seeds workspace from dependencies, commits to git |
+| Coding | `agents/coding/agent.py` | LLM-powered reactive tool loop: explores the workspace, writes files (`write_workspace_file`), runs builds/tests (`run_command`), passes a compile gate (`utils/build_check.py`), then commits (`agents/coding/git_manager.py`). Re-entered on reviewer/QA/verifier failure with the error as context |
 | Reviewer | `agents/reviewer/agent.py` | LLM-powered: reviews correctness, security, and code quality; approves or feeds findings back into replanning; only sends plan-touched files to the LLM (falls back to all workspace files if no file steps exist) |
 | TestDesigner | `agents/test_designer/agent.py` | LLM-powered: builds a structured code inventory and lists prioritised test cases (no test code, no execution). Output feeds the QA agent or stands alone as the `test_design` pipeline result |
 | QA/SDET | `agents/qa/agent.py` | LLM-powered: takes test cases from TestDesigner, generates executable test code, self-reviews assertions, runs them in chunks, analyses coverage |
 | Verifier | `agents/verifier/agent.py` | LLM-powered (gap 5): maps each acceptance criterion → satisfying test/code (traceability), and generates + runs **independent** property/golden oracle tests against the real implementation to break the LLM-checks-LLM circularity. `unmet` verdict loops back to `coding` (`VERIFIER_MAX_RETRIES`), then escalates. Runs after QA in `full_sdlc`/`build_and_test` |
-| Debugger | `agents/debugger/agent.py` | LLM-powered with tool use: fetches external context to research failures, generates patch plans; applies via Builder |
 | SelfMonitor | `agents/self_monitor/agent.py` | Watches the team's own vital signs (gap 2): rolling success rate, stuck-task count, escalation backlog. Fires `monitor_alerts` (reusing the external monitor's alert table + WebSocket push) on threshold trips, deduped by `[kind]` prefix. Runs on a periodic orchestrator sweep (`SELF_MONITOR_INTERVAL`) |
 | Research | `agents/research/agent.py` | LLM-powered: answers queries with insights, sources, and summaries; cached in DB |
 | Productivity | `agents/productivity/agent.py` | Tool-calling agent: reads/sends Gmail, manages Google Calendar; write actions require approval |
@@ -76,33 +76,41 @@ A task can pin its routing by including a `Pipeline type: <name>` line anywhere 
 
 ### Capability Matrix
 
-Agents have restricted read/write/trigger permissions enforced by the orchestrator:
+Agents have restricted read/write/trigger permissions (`utils/capabilities.py`). Tool access is derived from them (`utils/tool_groups.py`). Workspace tools are gated per agent by `WorkspaceToolRunner` (`utils/workspace_tools.py:workspace_tools_for`):
 
-| Agent | Can Read | Can Write | Can Use Tools |
-|-------|----------|-----------|---------------|
-| PM | tasks | spec | fetch_github_issue, fetch_github_pr, fetch_url, search_github_repos |
-| Planner | tasks, workspace | plans | fetch_github_issue, fetch_github_pr, fetch_url, search_github_repos |
-| Builder | plans, workspace | workspace | — |
-| Reviewer | workspace, plans | reviews | — |
-| TestDesigner | workspace, plans, memories | test_designs | — |
-| QA | workspace, plans, test_designs | qa_reports | — |
-| Debugger | workspace, qa_reports | workspace | fetch_github_issue, fetch_github_pr, fetch_url, search_github_repos |
-| Research | external | artifacts | — |
-| Productivity | tasks, external | productivity_results | Gmail + Calendar APIs |
-| Content | tasks, external, memories | workspace, content_results | Twitter, LinkedIn, Medium APIs |
-| Scheduler | tasks, schedules | tasks, schedules | — |
-| Memory | tasks, memories | memories | — |
-| Reflection | tasks, builds, reviews, qa_reports, debug_reports, memories | memories | — |
-| Synthesis | tasks, memories, productivity_results, monitor_alerts, knowledge | briefings | — |
-| Knowledge | external | knowledge | — |
-| Monitor | external | monitor_alerts | — |
+- `read_workspace_file` needs `workspace` in can_read
+- `write_workspace_file` needs `workspace` in can_write
+- `run_workspace_command` / `run_command` (a full shell) need the `shell_exec` capability. Reading the workspace never implies running commands.
+
+| Agent | Can Read | Can Write | Shell (`shell_exec`) |
+|-------|----------|-----------|----------------------|
+| PM | tasks, workspace, external, local files, repo discovery | spec | no |
+| Coding | tasks, workspace, plans, qa_reports, memories, external, local files, dependency resolver | workspace | yes |
+| Reviewer | workspace, plans, external, local files, local MCP/skills, dependency resolver | reviews, github_review | yes (runs build/tests/linters) |
+| EvidenceCollector | tasks, workspace, plans, external, memories, local files, repo discovery | artifacts | yes |
+| ReviewSynthesizer | plans, workspace, artifacts, local files, dependency resolver | reviews, github_review | yes |
+| TestDesigner | workspace, plans, memories, local files | test_designs | no |
+| QA | workspace, plans, test_designs, local files | workspace (test files), qa_reports | yes |
+| Verifier | tasks, workspace, plans, qa_reports, memories | workspace | yes |
+| Research | external, local files | artifacts, local_files_write | no |
+| Productivity | tasks, external | productivity_results | no (Gmail + Calendar APIs) |
+| Content | tasks, external, memories | workspace, content_results | no (Twitter, LinkedIn, Medium APIs) |
+| Scheduler | tasks, schedules | tasks, schedules | no |
+| Memory | tasks, memories | memories | no |
+| Reflection | tasks, builds, reviews, qa_reports, debug_reports, memories | memories | no |
+| Synthesis | tasks, memories, productivity_results, monitor_alerts, knowledge | briefings | no |
+| Knowledge | external | knowledge | no |
+| Monitor | external | monitor_alerts | no |
 
 ### Pipeline Execution
 
 Each pipeline stage has optional `on_failure` (jump-back target) and `max_retries` fields. This enables retry loops:
-- Builder failure → jumps back to Planner (up to `MAX_REPLAN_ATTEMPTS`)
-- Reviewer rejection → jumps back to Planner (up to `MAX_REPLAN_ATTEMPTS`)
-- QA failure → triggers Debugger, which loops back to QA (up to `MAX_DEBUG_ATTEMPTS`)
+- Coding failure → retries Coding with the error (up to `MAX_REPLAN_ATTEMPTS`)
+- Reviewer rejection (critical/major findings) → back to Coding (up to `MAX_REPLAN_ATTEMPTS`)
+- QA failure → back to Coding (up to `MAX_DEBUG_ATTEMPTS`)
+- Verifier `unmet` → back to Coding (up to `VERIFIER_MAX_RETRIES`)
+
+When a stage runs out of retries the task escalates to `needs_input` (see **Self-Reliability**).
 
 ### Directory Layout
 
@@ -111,21 +119,17 @@ tasks/              # Input: task JSON files dropped by external callers (ingest
 workspace/          # Per-task working directories where code is built and tested
 outputs/            # Pipeline results written as JSON on completion
 knowledge/          # Drop personal documents here for ingestion (txt, md, pdf)
-plans/              # (legacy) Planner output
-code_reviews/       # Reviewer output
-qa_reports/         # QA agent output
-locks/              # File-based mutex locks for concurrency control
 db/                 # Database schema and manager
 orchestrator/       # Orchestrator, router, pipeline executor, and validator
 agents/             # One subdirectory per agent
-utils/              # Shared utilities (workspace reader, locks, retry, result types, capabilities, contracts, llm client, tool runner)
+utils/              # Shared utilities (workspace reader, risk checker + approval gate, retry, result types, capabilities, contracts, llm client, tool runner)
 ```
 
 ## Running the System
 
 ```bash
 export OPENAI_API_KEY=sk-...
-export SMART_MODEL=gpt-4o      # optional: reasoning agents (PM, Planner, Reviewer, Debugger, TestDesigner, Synthesis, Reflection, Chat). Defaults to MODEL or gpt-5.4-mini.
+export SMART_MODEL=gpt-4o      # optional: reasoning agents (PM, Coding, Reviewer, TestDesigner, Synthesis, Reflection, Chat). Defaults to MODEL or gpt-5.4-mini.
 export FAST_MODEL=gpt-4o-mini  # optional: mechanical agents (QA, Content, Productivity, Memory, Knowledge, Monitor, Research, Router). Defaults to gpt-5.4-mini.
 export ROUTER_MODEL=gpt-4o     # optional: pipeline router specifically. Defaults to FAST_MODEL.
 export GITHUB_TOKEN=ghp_...    # required for git push, gh pr create, and tool calls to GitHub
@@ -171,9 +175,9 @@ To declare dependencies:
 
 The orchestrator ingests task files automatically, routes them to the appropriate pipeline, and writes results to `outputs/{task_id}.json`.
 
-## Step Types (Plan Schema)
+## Step Types (Plan Schema, legacy)
 
-The planner generates plans using these step types, executed sequentially by the builder:
+These step types come from the old Planner/Builder plan format. The Coding agent no longer produces plans; it calls workspace tools directly. The types are still recognised when reading older `plans` rows (`utils/workspace.py:FILE_EDIT_STEP_TYPES`):
 
 | Type | Required Inputs | Description |
 |------|-----------------|-------------|
@@ -190,7 +194,7 @@ The planner generates plans using these step types, executed sequentially by the
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `OPENAI_API_KEY` | `$OPENAI_API_KEY` env | OpenAI API key |
-| `SMART_MODEL` | `$MODEL` or `gpt-5.4-mini` | Model for reasoning/judgment agents (PM, Planner, Reviewer, Debugger, TestDesigner, Synthesis, Reflection, Chat) |
+| `SMART_MODEL` | `$MODEL` or `gpt-5.4-mini` | Model for reasoning/judgment agents (PM, Coding, Reviewer, TestDesigner, Synthesis, Reflection, Chat) |
 | `FAST_MODEL` | `gpt-5.4-mini` | Model for mechanical/structured agents (QA, Content, Productivity, Memory, Knowledge, Monitor, Research, Router) |
 | `MODEL` | _(deprecated)_ | Backward-compatible alias for `SMART_MODEL`. New code should set `SMART_MODEL` and `FAST_MODEL` directly |
 | `ROUTER_MODEL` | `$FAST_MODEL` | Pipeline router model — can be pinned cheaper than the rest of the FAST tier |
@@ -200,8 +204,8 @@ The planner generates plans using these step types, executed sequentially by the
 | `CLAUDE_CODE_MODEL` | _(deprecated)_ | Backward-compatible alias for `CLAUDE_CODE_SMART_MODEL` |
 | `CLAUDE_CODE_AGENT_MODEL_OVERRIDES` | `{}` | Per-agent override map for the Claude Code SDK backend |
 | `TASK_PICKUP_INTERVAL` | `5` | Seconds between orchestrator polling cycles |
-| `MAX_REPLAN_ATTEMPTS` | `3` | Max replanning retries on build or review failure |
-| `MAX_DEBUG_ATTEMPTS` | `2` | Max debugger retries on QA failure |
+| `MAX_REPLAN_ATTEMPTS` | `3` | Max Coding retries after a coding failure or review rejection |
+| `MAX_DEBUG_ATTEMPTS` | `2` | Max QA-failure loops back to Coding |
 | `VERIFIER_MAX_RETRIES` | `2` | Times an unmet-acceptance-criteria verdict loops back to coding before escalating |
 | `TASK_COST_CEILING_USD` | `2.00` | Autonomy governor: per-task LLM-spend ceiling. Reaching it pauses the pipeline and escalates for approval (SDK backend reports cost; on the raw OpenAI path the tool-turn cap is the bound). `0` disables |
 | `MAX_TOOL_TURNS_SMART` / `MAX_TOOL_TURNS_FAST` | `30` / `10` | Autonomy governor: tool-call round cap for the raw OpenAI `run_with_tools` loop (mirrors the SDK path's `max_turns`). On cap-hit the loop drops tools and forces a final answer |
@@ -257,7 +261,8 @@ The orchestrator uses a `ThreadPoolExecutor` (size `WORKER_THREADS`) to run task
 | `utils/capabilities.py` | Capability matrix for all agents |
 | `utils/contracts.py` | `filter_context()` — strips context keys agents are not permitted to receive |
 | `utils/workspace.py` | Shared workspace file reader; per-file cap 50 KB, aggregate cap 400 KB (safety net against token overflow) |
-| `utils/locks.py` | File-based locking primitives |
+| `utils/risk_checker.py` | Risk rules for shell commands + `guard_command()`, which every agent shell call goes through |
+| `utils/approval_gate.py` | Blocks a stage until a human approves/rejects in the chat UI |
 | `utils/retry.py` | Retry wrapper with configurable attempts and delay |
 | `utils/memory_recall.py` | Recalls + injects relevant past learnings into core-agent prompts (gap 1) |
 | `utils/escalation.py` | Non-blocking, resumable human escalation for exhausted tasks (gap 6) |
@@ -286,12 +291,21 @@ The orchestrator uses a `ThreadPoolExecutor` (size `WORKER_THREADS`) to run task
 
 ## Error Recovery
 
-- Builder failure: error recorded, workspace wiped, planner retries with error context
-- Reviewer rejection: findings stored as feedback, workspace wiped, planner retries
-- Both increment `retry_count`; when `>= MAX_REPLAN_ATTEMPTS`, task marked `failed`
-- QA failure: Debugger generates patch, Builder applies it, QA re-runs (up to `MAX_DEBUG_ATTEMPTS`)
-- QA install commands: `agents/qa/executor.py` rewrites unsafe package manager flags before execution (e.g. `pip install` → `pip install --break-system-packages`, `npm install -g` → `npm install`, `gem install` → `gem install --user-install`) to handle OS environment restrictions generically
-- External context: PM, Planner, and Debugger fetch it on-demand via tool calls (GitHub issues, PRs, URLs) during their LLM interaction — no separate round-trip required
+- Coding failure: error recorded on the task, workspace snapshotted then wiped (internal tasks) or stashed and reset (external repos), Coding retries with the error as context
+- Reviewer rejection / QA failure / Verifier `unmet`: findings fed back, Coding retries
+- Retries are counted per stage in memory; when a stage runs out, the task escalates to `needs_input`
+- A process crash leaves tasks in an in-progress status; on the next start `reset_stale_tasks()` puts them back to `pending`. There is no periodic reset of running tasks — a pipeline thread always reaches its `finally`. The self-monitor reports long-running ("stuck") tasks instead
+- Install commands: `utils/command_normalizer.py` rewrites unsafe package-manager flags before execution (e.g. `pip install` → `pip install --break-system-packages`, `npm install -g` → `npm install`)
+- External context: PM, Coding and the review agents fetch it on demand via tool calls (GitHub issues, PRs, URLs)
+
+## Safety
+
+- **Risky shell commands**: every agent shell call (`run_workspace_command`, `run_command`, `utils/step_executor.run_shell`) goes through `utils/risk_checker.guard_command()`. It checks the command against the `risk_rules` table (seeded in `main.py`: `rm`, `rmdir`, `shutil.rmtree`, `git push`, force-push, `gh pr create`, `DROP TABLE/DATABASE`, and on the Windows side `del`/`erase`, `rd`, `Remove-Item`; `seed_risk_rules` adds any missing default to an existing database and never re-adds one you disabled). A match blocks the stage on the approval gate; a rejection returns an error to the agent and the command never runs. `rm` skips approval only when every target is a plain path inside the workspace holding no pre-existing file; anything with globs, `~`, `$`, chaining, pipes or paths outside the workspace asks. Commands are split the way the OS shell would (`_split_command`: POSIX `shlex` on Mac/Linux, no backslash escapes on Windows, where `%VAR%` and `^` count as unsafe instead). The task context comes from a context variable set by `StageInvoker.call`
+- **Credentials**: agent shell commands run without `GH_TOKEN`, `GITHUB_TOKEN` or the bot's `GIT_CONFIG_GLOBAL` (`agent_shell_env()`), so a command cannot print the token. `git_manager` and the GitHub tools still use it
+- **Approvals are human-only**: the chat AI has no tool to approve or reject; only the Approve/Reject buttons (HTTP `/tasks/{id}/approve` or the WebSocket `approve` message) can, and both check the approval exists, belongs to the task and is still pending
+- **Chat server**: requests and WebSocket connections whose `Origin` doesn't match `Host` are refused (browsers don't apply CORS to WebSockets). Without `CHAT_SECRET` the server only answers when reached as `localhost`/`127.0.0.1`/`::1` (blocks DNS rebinding and LAN access). Chat replies run in a worker thread so the event loop keeps pushing updates
+- **Task ids** must match `[A-Za-z0-9][A-Za-z0-9._-]{0,199}` (`db.manager.is_valid_task_id`) because they become `workspace/<id>` and `outputs/<id>.json`; `_wipe_workspace` also refuses anything that isn't a direct child of `workspace/`
+- **Git**: `git_manager` runs git with argument lists, never a shell, so LLM-written commit messages and branch names stay plain text
 
 ## Self-Reliability
 
@@ -340,7 +354,7 @@ Keyless DuckDuckGo backend (pluggable via `WEB_SEARCH_PROVIDER`) so agents can D
 | `builds` | Build records linked to plans |
 | `reviews` | Code review verdicts and findings |
 | `qa_reports` | QA results per build |
-| `debug_reports` | Debugger patch plans linked to QA reports |
+| `debug_reports` | (legacy) patch plans from the removed Debugger agent |
 | `research` | Cached research results (keyed by query string) |
 | `pipelines` | Routed pipeline definitions per task |
 | `audit_log` | Capability use and violation log |
@@ -389,7 +403,7 @@ Keyless DuckDuckGo backend (pluggable via `WEB_SEARCH_PROVIDER`) so agents can D
 {"task_id": "mon1", "description": "Monitor the anthropic/claude-code GitHub repo for new issues", "status": "pending"}
 ```
 
-Monitors are registered via the chat UI (`register_monitor` tool) or as tasks. The orchestrator checks all due monitors every `MONITOR_CHECK_INTERVAL` seconds. Alerts appear in:
+Monitors are registered via the chat UI (`register_monitor` tool) or as tasks. Every `MONITOR_CHECK_INTERVAL` seconds the orchestrator starts a sweep of all due monitors on its own background thread, so slow fetches never delay task dispatch; a sweep still running is not started twice. Alerts appear in:
 - The next daily briefing
 - Immediately via WebSocket push (severity `warning`/`critical`)
 - `list_alerts` tool in the chat UI
@@ -411,7 +425,7 @@ Pipeline results are written to `outputs/{task_id}.json`:
 ```json
 {
   "task_id": "research1",
-  "pipeline_type": "research_only",
+  "pipeline_type": "research_quick",
   "status": "completed",
   "result": {
     "insights": ["..."],

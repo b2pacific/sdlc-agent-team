@@ -47,15 +47,28 @@ DEFAULT_RISK_RULES = [
      "SQL DROP TABLE — destructive database operation"),
     ("command_pattern", r"DROP\s+DATABASE",
      "SQL DROP DATABASE — destructive database operation"),
+    # Windows: agent commands run through cmd.exe, where rm/rmdir are not the
+    # usual delete commands. These always ask (no agent-created-file shortcut).
+    ("command_pattern", r"(^|[\s;&|(])(del|erase)\s",
+     "Windows del/erase — may delete pre-existing files"),
+    ("command_pattern", r"(^|[\s;&|(])rd\s",
+     "Windows rd — may delete pre-existing directories"),
+    ("command_pattern", r"\bRemove-Item\b",
+     "PowerShell Remove-Item — may delete pre-existing files"),
 ]
 
 
 def seed_risk_rules(db: DatabaseManager):
-    if db.risk_rules_exist():
-        return
+    """Add any default rule not stored yet. Existing databases pick up rules
+    added in later versions; rules the user changed or disabled are kept."""
+    existing = db.risk_rule_patterns()
+    added = 0
     for condition_type, pattern, description in DEFAULT_RISK_RULES:
-        db.add_risk_rule(condition_type, pattern, description, created_by="system")
-    logger.info(f"Seeded {len(DEFAULT_RISK_RULES)} default risk rules")
+        if pattern not in existing:
+            db.add_risk_rule(condition_type, pattern, description, created_by="system")
+            added += 1
+    if added:
+        logger.info(f"Seeded {added} default risk rule(s)")
 
 
 def run_orchestrator(db: DatabaseManager):

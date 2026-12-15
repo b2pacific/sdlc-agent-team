@@ -21,9 +21,12 @@ failure path.
 - **Self-reliability**: per-stage retries and jump-back targets, failure classification,
   circuit breakers, a self-monitor that watches the system's own success rate, and a
   `needs_input` pause that escalates only decisions a human must make.
-- **Safety rails**: a capability matrix per agent, risk rules and an approval gate for
-  destructive commands (`rm`, `git push --force`, `DROP TABLE`, and so on), path allowlists
-  for local writes, and an optional sandbox mode.
+- **Safety rails**: a capability matrix per agent (only agents that run builds and tests get a
+  shell), risk rules checked on every agent shell command with a human approval gate for
+  destructive ones (`rm` outside agent-created files, `git push`, `DROP TABLE`, and so on), agent
+  commands run without your GitHub token, path allowlists for local writes, and a chat server
+  that refuses other websites and, without `CHAT_SECRET`, anything but `localhost`.
+  Only you can approve, with the buttons in the chat page. See "Safety" in `CLAUDE.md`.
 - **Independent verification**: the Verifier maps each acceptance criterion to evidence and
   runs its own property and golden tests, so the model isn't the only one checking its work.
 - **Eval harness**: `eval/` runs realistic tasks end to end and emits grading packets.
@@ -36,6 +39,13 @@ pip install -r requirements.txt
 cp .env.example .env        # then fill in your keys
 python main.py              # starts the orchestrator plus the chat UI on http://localhost:8000
 ```
+
+On Windows, activate the venv with `.venv\Scripts\Activate.ps1` and copy with
+`Copy-Item .env.example .env`.
+
+The chat server listens on `127.0.0.1` by default. To reach it from another machine, set
+`CHAT_HOST=0.0.0.0` **and** a long random `CHAT_SECRET`; without a secret it refuses any
+request not addressed to `localhost`.
 
 LLM calls go through the OpenAI API, or through the Claude Agent SDK when
 `USE_CLAUDE_CODE=true`. See `.env.example` for every setting. Gmail and Calendar access is

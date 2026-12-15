@@ -49,9 +49,21 @@ def run_shell(
         command: Raw command string (will be normalised).
         cwd:     Working directory for the subprocess.
         timeout: Wall-clock seconds before the process is killed.
-        env:     Optional environment dict; inherits parent env when None.
+        env:     Optional environment dict; when None, the parent env minus
+                 GitHub credentials (see ``agent_shell_env``).
+
+    Inside a pipeline stage the command is first checked against the risk
+    rules; a match waits for human approval and, if refused, returns a
+    failed ``ShellResult`` without running anything.
     """
     normalized = normalize_command(command)
+    from utils.risk_checker import guard_command
+    refusal = guard_command(normalized, cwd)
+    if refusal:
+        return ShellResult(returncode=-1, stdout="", stderr=refusal, command=normalized)
+    if env is None:
+        from utils.workspace_tools import agent_shell_env
+        env = agent_shell_env()
     try:
         result = subprocess.run(
             normalized,

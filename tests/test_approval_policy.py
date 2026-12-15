@@ -127,13 +127,11 @@ class TestRequestApprovalPolicy:
         v = _violation("git push origin main")
 
         with mock.patch("utils.approval_gate._push_approval_request") as mock_push, \
-             mock.patch("utils.approval_gate._notify_slack") as mock_notify, \
              mock.patch("utils.approval_gate._log_decision"):
             result = request_approval("tpolicy", "builder", v, db)
 
         assert result is True
         mock_push.assert_called_once()
-        mock_notify.assert_called_once()
 
     def test_require_human_blocks_and_resolves(self, tmp_path):
         """simulate the full blocking path by resolving via a background thread."""

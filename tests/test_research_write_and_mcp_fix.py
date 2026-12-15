@@ -93,7 +93,14 @@ class TestWriteLocalFileTool(unittest.TestCase):
     def test_permission_denied_returns_error(self):
         import tempfile, os, sys
         if sys.platform == "win32":
-            self.skipTest("chmod not meaningful on Windows")
+            # chmod can't make a folder read-only on Windows. Writing over an
+            # existing directory fails the same way (PermissionError).
+            with tempfile.TemporaryDirectory() as d:
+                target = os.path.join(d, "is_a_dir")
+                os.makedirs(target)
+                result = self.runner.execute("write_local_file", {"path": target, "content": "x"})
+                self.assertIn("error", result)
+            return
         with tempfile.TemporaryDirectory() as d:
             readonly_dir = os.path.join(d, "ro")
             os.makedirs(readonly_dir)

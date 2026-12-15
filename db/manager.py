@@ -1,5 +1,6 @@
 from __future__ import annotations
 import math
+import re
 import sqlite3
 import json
 import threading
@@ -14,6 +15,12 @@ from db.pool import ConnectionPool
 logger = logging.getLogger(__name__)
 
 from utils.task_status import TERMINAL_STATUSES, IN_PROGRESS_STATUSES
+
+_TASK_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}")
+
+
+def is_valid_task_id(task_id) -> bool:
+    return isinstance(task_id, str) and _TASK_ID_RE.fullmatch(task_id) is not None
 
 
 def _runtime_terminal_statuses() -> frozenset[str]:
@@ -120,6 +127,15 @@ class DatabaseManager:
                     spec: Optional[dict] = None,
                     workspace_path: Optional[str] = None,
                     metadata: Optional[dict] = None) -> dict:
+        # task_id becomes a folder name (workspace/<task_id>, wiped with
+        # rmtree on retry) and a file name (outputs/<task_id>.json). An id such
+        # as ".." or "C:\\Users\\me" would point those at the project root or
+        # the home folder, so only plain slug ids are accepted.
+        if not is_valid_task_id(task_id):
+            raise ValueError(
+                f"Invalid task_id {task_id!r}: use letters, digits, '.', '_' or '-', "
+                f"starting with a letter or digit (max 200 characters)."
+            )
         # If the caller didn't supply an explicit workspace_path, scan the
         # description for an absolute path that points to a real git repo.
         # Lets a user write "fix the parser bug in /Users/me/code/foo" and
@@ -1025,9 +1041,11 @@ class DatabaseManager:
         self._commit()
         return cur.lastrowid
 
-    def risk_rules_exist(self) -> bool:
-        row = self._execute("SELECT COUNT(*) AS cnt FROM risk_rules").fetchone()
-        return row["cnt"] > 0
+    def risk_rule_patterns(self) -> set:
+        """Every stored pattern, enabled or not (so seeding never re-adds a
+        default rule the user disabled)."""
+        rows = self._execute("SELECT pattern FROM risk_rules").fetchall()
+        return {r["pattern"] for r in rows}
 
     # -------------------------------------------------------------------------
     # Workspace Files

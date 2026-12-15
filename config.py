@@ -361,10 +361,6 @@ SCHEDULER_MAX_RECURRING = 50
 CHAT_HOST = os.getenv("CHAT_HOST", "127.0.0.1")
 CHAT_PORT = int(os.getenv("CHAT_PORT", "8000"))
 APPROVAL_TIMEOUT_SECONDS = int(os.getenv("APPROVAL_TIMEOUT_SECONDS", "600"))
-# Email address (Slack DM target) to notify when a require_human approval has no
-# WebSocket client connected, or when a notify-policy action fires.
-# Leave empty to disable Slack notifications for approvals.
-SLACK_APPROVAL_NOTIFY_EMAIL = os.getenv("SLACK_APPROVAL_NOTIFY_EMAIL", "")
 # Set to a long random string to restrict access when hosting on a cloud instance.
 # Leave empty to disable auth (safe for local-only use).
 CHAT_SECRET = os.getenv("CHAT_SECRET", "")

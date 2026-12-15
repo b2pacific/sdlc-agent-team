@@ -5,6 +5,7 @@ import logging
 from config import MEMORY_MIN_RELEVANCE
 from utils.capabilities import enforce_capability, CapabilityViolation, can_use_local_tools
 from utils.llm_client import current_agent, current_task_local_tools
+from utils.risk_checker import current_task_guard
 
 logger = logging.getLogger(__name__)
 
@@ -70,11 +71,15 @@ class StageInvoker:
         local_token = current_task_local_tools.set(
             self._local_tools_for(agent_name, task_id)
         )
+        guard_token = current_task_guard.set(
+            {"task_id": task_id, "db": self._db, "agent": agent_name}
+        )
         try:
             return self._call_inner(agent_name, inputs, task_id, reg)
         finally:
             current_agent.reset(token)
             current_task_local_tools.reset(local_token)
+            current_task_guard.reset(guard_token)
 
     # ------------------------------------------------------------------
     # Private helpers

@@ -110,7 +110,8 @@ Your tools:
 - list_schedules: List all active schedules.
 - delete_schedule: Cancel/delete a schedule by ID.
 - list_pending_approvals: List tasks waiting for human approval.
-- approve_task: Approve or reject a pending approval by ID.
+  You cannot approve or reject them: only the user can, with the Approve/Reject
+  buttons in the chat page. If asked to approve, point them to those buttons.
 - steer_task: Inject a steering note into a RUNNING task (redirects the next stage).
 - add_task_context: Attach extra context to a running task without changing direction.
 - cancel_task: Request graceful cancellation of a running task.
@@ -409,27 +410,6 @@ CHAT_TOOLS = [
             "name": "list_pending_approvals",
             "description": "List all tasks currently waiting for human approval.",
             "parameters": {"type": "object", "properties": {}},
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "approve_task",
-            "description": "Approve or reject a pending approval gate by approval ID.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "approval_id": {
-                        "type": "integer",
-                        "description": "The approval ID from list_pending_approvals.",
-                    },
-                    "approved": {
-                        "type": "boolean",
-                        "description": "True to approve, false to reject.",
-                    },
-                },
-                "required": ["approval_id", "approved"],
-            },
         },
     },
     {
@@ -1068,8 +1048,6 @@ class ChatAgent:
                 return self._tool_delete_schedule(args)
             elif name == "list_pending_approvals":
                 return self._tool_list_pending_approvals()
-            elif name == "approve_task":
-                return self._tool_approve_task(args)
             elif name == "steer_task":
                 return self._tool_steer_task(args)
             elif name == "add_task_context":
@@ -1102,7 +1080,10 @@ class ChatAgent:
             return {"error": str(e)}
 
     def _tool_create_task(self, args: dict, tasks_created: list) -> dict:
-        task_id = args.get("task_id") or f"chat-{uuid.uuid4().hex[:8]}"
+        from db.manager import is_valid_task_id
+        task_id = args.get("task_id")
+        if not is_valid_task_id(task_id):
+            task_id = f"chat-{uuid.uuid4().hex[:8]}"
         description = args["description"]
         depends_on = args.get("depends_on", [])
 
@@ -1326,21 +1307,6 @@ class ChatAgent:
             ],
             "count": len(approvals),
         }
-
-    def _tool_approve_task(self, args: dict) -> dict:
-        approval_id = args["approval_id"]
-        approved = args["approved"]
-        approval = self._db.get_approval(approval_id)
-        if not approval:
-            return {"error": f"Approval {approval_id} not found"}
-        if approval["status"] != "pending":
-            return {"error": f"Approval {approval_id} is already {approval['status']}"}
-        from utils.approval_gate import resolve_approval
-        new_status = "approved" if approved else "rejected"
-        self._db.update_approval_status(approval_id, new_status)
-        resolve_approval(approval_id, approved)
-        logger.info(f"Chat agent {new_status} approval {approval_id} for task {approval['task_id']}")
-        return {"approval_id": approval_id, "status": new_status, "task_id": approval["task_id"]}
 
     def _tool_escalate_review(self, args: dict, tasks_created: list) -> dict:
         """Re-queue an existing review task with deeper scope.

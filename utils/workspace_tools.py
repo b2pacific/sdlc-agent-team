@@ -20,9 +20,23 @@ import re
 import subprocess
 
 from config import QA_COMMAND_TIMEOUT
+from utils.risk_checker import current_task_guard, guard_command
 from utils.tool_runner import tool_runner, _is_module_cache_path
 
 logger = logging.getLogger(__name__)
+
+# Credentials the bot git identity puts in the environment. Commands an agent
+# chooses must not see them: `env` or `cat $GIT_CONFIG_GLOBAL` would leak the
+# GitHub token to anything the agent was tricked into running.
+_SECRET_ENV_KEYS = ("GH_TOKEN", "GITHUB_TOKEN", "GIT_CONFIG_GLOBAL")
+
+
+def agent_shell_env() -> dict:
+    from agents.coding.git_manager import _git_env
+    env = _git_env()
+    for key in _SECRET_ENV_KEYS:
+        env.pop(key, None)
+    return env
 
 WORKSPACE_TOOL_DEFINITIONS = [
     {
@@ -122,6 +136,32 @@ WORKSPACE_TOOL_DEFINITIONS = [
 # Definitions exposed only to agents that can mutate the workspace (CodingAgent).
 CODING_TOOL_DEFINITIONS = WORKSPACE_TOOL_DEFINITIONS
 
+_ALL_WORKSPACE_TOOLS = frozenset(d["function"]["name"] for d in WORKSPACE_TOOL_DEFINITIONS)
+
+
+def workspace_tools_for(agent) -> frozenset:
+    """Workspace tools *agent* may use, from its capabilities.
+
+    read needs `workspace` in can_read, write needs `workspace` in can_write,
+    the shell tools need `shell_exec`. Outside a pipeline stage (no agent:
+    unit tests, eval scripts) every tool is available, as before.
+    """
+    from utils.capabilities import CAPABILITY_MATRIX
+    from utils.tool_groups import TOOL_GROUPS
+    if not agent:
+        return _ALL_WORKSPACE_TOOLS
+    caps = CAPABILITY_MATRIX.get(agent)
+    if caps is None:
+        return frozenset()
+    names: set = set()
+    if "workspace" in caps.can_read:
+        names.update(TOOL_GROUPS["workspace_read"])
+    if "workspace" in caps.can_write:
+        names.update(TOOL_GROUPS["workspace_write"])
+    if "shell_exec" in caps.can_read | caps.can_write:
+        names.update(TOOL_GROUPS["workspace_exec"])
+    return frozenset(names)
+
 _WORKSPACE_FILE_MAX = 12_000   # chars per read_workspace_file call
 _WORKSPACE_CMD_MAX = 6_000     # chars per run_workspace_command stdout
 
@@ -170,10 +210,17 @@ class WorkspaceToolRunner:
         self._workspace = workspace
         self._base = base_runner if base_runner is not None else tool_runner
         self._call_log: list[dict] = []
+        # Captured here, in the stage thread: SDK tool calls later run on an
+        # executor thread where the context variable is not set.
+        self._guard = current_task_guard.get()
+        self._allowed = workspace_tools_for((self._guard or {}).get("agent"))
 
     @property
     def definitions(self) -> list:
-        return self._base.definitions + WORKSPACE_TOOL_DEFINITIONS
+        return self._base.definitions + [
+            d for d in WORKSPACE_TOOL_DEFINITIONS
+            if d["function"]["name"] in self._allowed
+        ]
 
     @property
     def call_log(self) -> list[dict]:
@@ -198,6 +245,9 @@ class WorkspaceToolRunner:
         self._call_log.append(entry)
 
     def execute(self, name: str, args: dict) -> dict:
+        if name in _ALL_WORKSPACE_TOOLS and name not in self._allowed:
+            agent = (self._guard or {}).get("agent")
+            return {"error": f"Tool '{name}' is not available to agent '{agent}'."}
         if name == "read_workspace_file":
             result = self._read_file(args.get("path", ""))
         elif name == "run_workspace_command":
@@ -270,15 +320,14 @@ class WorkspaceToolRunner:
                 )
             }
         command = _scope_git_staging(command)
-        # Use the bot/user identity-aware env from the builder executor so
-        # `git` operations (read-only) honor the same identity rules as the
-        # builder later will.
-        from agents.coding.git_manager import _git_env
+        refusal = guard_command(command, self._workspace, self._guard)
+        if refusal:
+            return {"error": refusal}
         try:
             result = subprocess.run(
                 command, shell=True, capture_output=True, text=True,
                 cwd=self._workspace, timeout=QA_COMMAND_TIMEOUT,
-                env=_git_env(),
+                env=agent_shell_env(),
             )
             return {
                 "stdout": result.stdout[:_WORKSPACE_CMD_MAX],

@@ -68,10 +68,12 @@ def _git_env() -> dict:
 _GIT_TIMEOUT = 120  # seconds — a local git op should never take this long
 
 
-def _run(cmd, cwd=None, env=None):
+def _run(cmd: list, cwd=None, env=None):
+    # Argument list, no shell: commit messages and branch names come from the
+    # LLM, and quotes, backticks or $(...) in them must stay plain text.
     try:
         return subprocess.run(
-            cmd, shell=True, capture_output=True, text=True, cwd=cwd, env=env,
+            cmd, capture_output=True, text=True, cwd=cwd, env=env,
             timeout=_GIT_TIMEOUT,
         )
     except subprocess.TimeoutExpired as e:
@@ -117,15 +119,15 @@ def _generate_commit_message(task_id: str, description: str, diff: str) -> str:
 
 def commit_changes(task_id, workspace, branch_name=None, task_description: str = ""):
     env = _git_env()
-    _run("git add -A", cwd=workspace, env=env)
+    _run(["git", "add", "-A"], cwd=workspace, env=env)
 
-    diff = _run("git diff --cached", cwd=workspace, env=env)
+    diff = _run(["git", "diff", "--cached"], cwd=workspace, env=env)
     if not diff.stdout.strip():
         logger.info(f"No changes to commit for {task_id}")
         return
 
     msg = _generate_commit_message(task_id, task_description, diff.stdout)
-    result = _run(f'git commit -m "{msg}"', cwd=workspace, env=env)
+    result = _run(["git", "commit", "-m", msg], cwd=workspace, env=env)
     if result.returncode != 0:
         logger.error(f"Git commit failed for {task_id}: {result.stderr}")
     else:
@@ -134,8 +136,8 @@ def commit_changes(task_id, workspace, branch_name=None, task_description: str =
 
 def capture_repo_state(workspace) -> tuple[str | None, str | None]:
     env = _git_env()
-    branch = _run("git rev-parse --abbrev-ref HEAD", cwd=workspace, env=env)
-    commit = _run("git rev-parse HEAD", cwd=workspace, env=env)
+    branch = _run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=workspace, env=env)
+    commit = _run(["git", "rev-parse", "HEAD"], cwd=workspace, env=env)
     return (
         branch.stdout.strip() if branch.returncode == 0 else None,
         commit.stdout.strip() if commit.returncode == 0 else None,
@@ -144,12 +146,12 @@ def capture_repo_state(workspace) -> tuple[str | None, str | None]:
 
 def branch_exists(workspace, name) -> bool:
     env = _git_env()
-    res = _run(f"git rev-parse --verify --quiet {name}", cwd=workspace, env=env)
+    res = _run(["git", "rev-parse", "--verify", "--quiet", name], cwd=workspace, env=env)
     return res.returncode == 0
 
 
 def _find_stash_ref(workspace, label, env) -> str | None:
-    result = _run("git stash list --format=%gd\\ %s", cwd=workspace, env=env)
+    result = _run(["git", "stash", "list", "--format=%gd %s"], cwd=workspace, env=env)
     if result.returncode != 0:
         return None
     for line in result.stdout.splitlines():
@@ -166,7 +168,7 @@ def unstash_preexisting_changes(workspace, task_id) -> bool:
     if ref is None:
         return False
 
-    pop = _run(f"git stash pop {ref}", cwd=workspace, env=env)
+    pop = _run(["git", "stash", "pop", ref], cwd=workspace, env=env)
     if pop.returncode != 0:
         logger.warning(
             f"Failed to pop stash {ref!r} (label={label!r}) in {workspace}: "
@@ -182,7 +184,7 @@ def unstash_preexisting_changes(workspace, task_id) -> bool:
 
 def stash_preexisting_changes(workspace, task_id) -> str | None:
     env = _git_env()
-    status = _run("git status --porcelain", cwd=workspace, env=env)
+    status = _run(["git", "status", "--porcelain"], cwd=workspace, env=env)
     if status.returncode != 0:
         return None
     if not status.stdout.strip():
@@ -202,7 +204,7 @@ def stash_preexisting_changes(workspace, task_id) -> str | None:
         )
 
     stash = _run(
-        f'git stash push --include-untracked -m "{label}"',
+        ["git", "stash", "push", "--include-untracked", "-m", label],
         cwd=workspace, env=env,
     )
     if stash.returncode != 0:
@@ -233,7 +235,7 @@ def create_agent_branch(workspace, base_name) -> str:
     while branch_exists(workspace, name):
         name = f"{base_name}-{suffix}"
         suffix += 1
-    res = _run(f"git checkout -b {name}", cwd=workspace, env=env)
+    res = _run(["git", "checkout", "-b", name], cwd=workspace, env=env)
     if res.returncode != 0:
         raise RuntimeError(
             f"Failed to create agent branch '{name}': {res.stderr or res.stdout}"
@@ -246,7 +248,7 @@ def stash_and_reset(workspace, original_commit, retry_count):
     env = _git_env()
     label = f"agent-retry-{retry_count}"
     stash = _run(
-        f'git stash push --include-untracked -m "{label}"',
+        ["git", "stash", "push", "--include-untracked", "-m", label],
         cwd=workspace, env=env,
     )
     if stash.returncode != 0:
@@ -262,7 +264,7 @@ def stash_and_reset(workspace, original_commit, retry_count):
         )
         return
 
-    reset = _run(f"git reset --hard {original_commit}", cwd=workspace, env=env)
+    reset = _run(["git", "reset", "--hard", original_commit], cwd=workspace, env=env)
     if reset.returncode != 0:
         logger.error(
             f"git reset --hard {original_commit} failed in {workspace}: "

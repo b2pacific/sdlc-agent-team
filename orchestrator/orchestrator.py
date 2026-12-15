@@ -11,9 +11,9 @@ from config import (
     REFLECTION_INTERVAL, SCHEDULER_ENABLED, MONITOR_CHECK_INTERVAL, KNOWLEDGE_DIR,
     MEMORY_SUCCESS_BOOST, MEMORY_FAILURE_DECAY,
     AUDIT_ANALYSIS_INTERVAL, AUDIT_RULE_APPROVAL_THRESHOLD, AUDIT_MIN_TRIGGER_COUNT,
-    TASK_STALE_TIMEOUT, COMPARISON_ENABLED, SELF_MONITOR_INTERVAL,
+    COMPARISON_ENABLED, SELF_MONITOR_INTERVAL,
 )
-from db.manager import DatabaseManager
+from db.manager import DatabaseManager, is_valid_task_id
 from utils.result_types import ResearchNeeded
 from utils.capabilities import can_trigger_research
 from utils.contracts import filter_context
@@ -141,6 +141,8 @@ class Orchestrator:
         self._reflections_since_audit = 0
         self._reflection_lock = threading.Lock()
         self._last_monitor_check: float = 0.0
+        self._monitor_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="monitor")
+        self._monitor_future = None
         self._last_self_monitor_check: float = 0.0
 
     def start(self):
@@ -149,7 +151,10 @@ class Orchestrator:
             logger.warning("Recovered %d stale task(s) from previous run: %s", len(stale), stale)
         self.db.ensure_system_monitor()  # reserved row self-monitor alerts hang off
         logger.info("Orchestrator started")
-        _sweep_counter = 0
+        # No periodic "orphan" reset: a pipeline thread always reaches its
+        # finally block, so an in-progress task is either still running or was
+        # cut off by a process crash, which reset_stale_tasks() above recovers.
+        # Long-running tasks are surfaced by the self-monitor's stuck count.
         try:
             while True:
                 self._ingest_task_files()
@@ -157,13 +162,11 @@ class Orchestrator:
                 self._check_monitors()
                 self._check_self_health()
                 self._dispatch_ready_tasks()
-                _sweep_counter += 1
-                if _sweep_counter % 12 == 0:   # every ~60s at 5s interval
-                    self._sweep_orphaned_tasks()
                 time.sleep(TASK_PICKUP_INTERVAL)
         except KeyboardInterrupt:
             logger.info("Orchestrator shutting down...")
             self._pool.shutdown(wait=True)
+            self._monitor_pool.shutdown(wait=False, cancel_futures=True)
 
     # -------------------------------------------------------------------------
     # Task ingestion
@@ -188,6 +191,12 @@ class Orchestrator:
             description = data.get("description")
             if not task_id or not description:
                 logger.warning(f"Skipping malformed task file {fname}")
+                continue
+            if not is_valid_task_id(task_id):
+                logger.warning(
+                    f"Skipping task file {fname}: task_id {task_id!r} must use only "
+                    f"letters, digits, '.', '_' or '-' and start with a letter or digit"
+                )
                 continue
 
             if self.db.task_exists(task_id):
@@ -291,13 +300,6 @@ class Orchestrator:
     # -------------------------------------------------------------------------
     # Main pipeline — dynamic routing
     # -------------------------------------------------------------------------
-
-    def _sweep_orphaned_tasks(self):
-        """Detect and reset tasks that have been in-progress beyond the stale timeout."""
-        orphans = self.db.get_orphaned_tasks(TASK_STALE_TIMEOUT)
-        if orphans:
-            logger.warning("Orphan sweep: resetting %d task(s): %s", len(orphans), orphans)
-            self.db.reset_stale_tasks(wipe_workspace_fn=self._wipe_workspace)
 
     def _run_pipeline(self, task_id: str):
         logger.info(f"Pipeline start: {task_id}")
@@ -413,9 +415,21 @@ class Orchestrator:
     # -------------------------------------------------------------------------
 
     def _check_monitors(self):
+        """Start a monitor sweep in the background when one is due.
+
+        A sweep fetches every due URL/feed (10 s timeout each) and may call the
+        LLM for custom_query monitors; run inline it would hold up task
+        dispatch for that long. It gets its own single thread so it never
+        takes a task worker, and a sweep still running is never doubled.
+        """
         if time.time() - self._last_monitor_check < MONITOR_CHECK_INTERVAL:
             return
+        if self._monitor_future is not None and not self._monitor_future.done():
+            return
         self._last_monitor_check = time.time()
+        self._monitor_future = self._monitor_pool.submit(self._run_monitor_sweep)
+
+    def _run_monitor_sweep(self):
         try:
             result = self._monitor.run(action="check_all")
             if result.alerts_fired > 0:
@@ -690,6 +704,12 @@ class Orchestrator:
             logger.debug(f"Reset external workspace for {task_id} ({workspace})")
             return
 
+        # Last line of defence for rows created before task ids were validated:
+        # only ever delete a direct child of WORKSPACE_DIR.
+        from config import WORKSPACE_DIR
+        if os.path.dirname(os.path.realpath(workspace)) != os.path.realpath(WORKSPACE_DIR):
+            logger.error(f"Refusing to wipe {workspace!r}: not a task folder inside {WORKSPACE_DIR}")
+            return
         if os.path.exists(workspace):
             shutil.rmtree(workspace)
             logger.debug(f"Wiped workspace for {task_id}")

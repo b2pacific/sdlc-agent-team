@@ -431,6 +431,13 @@
     connect();
   }
 
+  function showLogin(message) {
+    loginOverlay.style.display = 'flex';
+    loginError.textContent = message;
+    loginBtn.disabled = false;
+    document.getElementById('login-password').focus();
+  }
+
   function onAuthenticated() {
     _authenticated = true;
     sessionStorage.setItem('chat_token', _token);
@@ -453,15 +460,15 @@
     };
     ws.onclose = evt => {
       if (evt.code === 4401) {
+        // No token sent yet means the server simply wants one: just ask.
+        const triedPassword = !!_token;
         _token = ''; _authenticated = false;
         sessionStorage.removeItem('chat_token');
-        loginOverlay.style.display = 'flex';
-        loginError.textContent = 'Incorrect password. Please try again.';
-        loginBtn.disabled = false;
+        showLogin(triedPassword ? 'Incorrect password. Please try again.' : '');
         return;
       }
       if (_authenticated) { addSystemMsg('Disconnected — reconnecting…'); setTimeout(connect, 3000); }
-      else loginBtn.disabled = false;
+      else showLogin('Could not connect to the server. Reload the page to try again.');
     };
     ws.onerror = e => console.error('WS error', e);
   }
@@ -916,12 +923,10 @@
   }
 
   // ---- Init ----
-  if (_token) {
-    loginOverlay.style.display = 'none';
-    connect();
-  } else {
-    document.getElementById('login-password').focus();
-  }
+  // Always try to connect first: without CHAT_SECRET no password is needed.
+  // The server closes with 4401 when it wants one, which shows the login box.
+  loginOverlay.style.display = 'none';
+  connect();
 </script>
 </body>
 </html>

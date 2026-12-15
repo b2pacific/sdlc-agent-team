@@ -9,8 +9,7 @@ Behaviour:
 3. For 'require_human' (the default): a 'pending' record is written to the DB,
    the request is pushed to all connected WebSocket clients, and the pipeline
    thread blocks on a threading.Event (up to APPROVAL_TIMEOUT_SECONDS).
-4. If no clients are connected and policy is 'require_human', a Slack
-   notification is also attempted so operators can act remotely.
+4. If no clients are connected, a warning is logged: open the chat UI to answer.
 5. Timeout: auto-rejected after APPROVAL_TIMEOUT_SECONDS.
 
 Policies:
@@ -65,7 +64,6 @@ def request_approval(task_id: str, agent: str, violation: RiskViolation, db,
             action_type=action_type, description=violation.description,
             command=violation.command, payload=payload,
         )
-        _notify_slack(task_id, agent, violation)
         logger.info(
             "[%s] Approval notified and auto-approved (policy=notify): %s",
             task_id, violation.command,
@@ -142,7 +140,7 @@ def _resolve_policy(db, action_type: str, agent: str, command: str) -> ApprovalP
 
 
 def _warn_if_no_clients(task_id: str, approval_id: int) -> None:
-    """Log a warning and attempt Slack notification when no UI is connected."""
+    """Log a warning when no chat UI is connected to answer the approval."""
     try:
         from chat.server import ws_manager
         if ws_manager.has_connections():
@@ -155,47 +153,6 @@ def _warn_if_no_clients(task_id: str, approval_id: int) -> None:
         "Open the chat UI within %ds to approve, or it will auto-reject.",
         task_id, approval_id, APPROVAL_TIMEOUT_SECONDS,
     )
-    # Fire Slack notification so operators can act without the chat UI.
-    _notify_slack_pending(task_id, approval_id)
-
-
-def _notify_slack_pending(task_id: str, approval_id: int) -> None:
-    """Send a Slack DM to the configured operator when no UI client is present."""
-    try:
-        from config import SLACK_APPROVAL_NOTIFY_EMAIL
-        if not SLACK_APPROVAL_NOTIFY_EMAIL:
-            return
-        from utils.llm_client import current_agent as _ca
-        agent = _ca.get() or "agent"
-        _send_slack_dm(
-            SLACK_APPROVAL_NOTIFY_EMAIL,
-            f":warning: *Approval required* for task `{task_id}` "
-            f"(id={approval_id}). Open the chat UI within "
-            f"{APPROVAL_TIMEOUT_SECONDS}s to respond.",
-        )
-    except Exception as e:
-        logger.debug(f"Slack approval notification failed: {e}")
-
-
-def _notify_slack(task_id: str, agent: str, violation: RiskViolation) -> None:
-    """Fire-and-forget Slack notification for 'notify' policy actions."""
-    try:
-        from config import SLACK_APPROVAL_NOTIFY_EMAIL
-        if not SLACK_APPROVAL_NOTIFY_EMAIL:
-            return
-        _send_slack_dm(
-            SLACK_APPROVAL_NOTIFY_EMAIL,
-            f":information_source: *Auto-approved action* in task `{task_id}` "
-            f"by agent `{agent}`: `{violation.command}`",
-        )
-    except Exception as e:
-        logger.debug(f"Slack notify-policy notification failed: {e}")
-
-
-def _send_slack_dm(email: str, message: str) -> None:
-    from utils.tool_runner import ToolRunner
-    runner = ToolRunner()
-    runner.execute("send_slack_dm", {"email": email, "message": message})
 
 
 def _push_approval_request(approval_id: int, task_id: str, agent: str,
