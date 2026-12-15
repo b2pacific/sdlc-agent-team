@@ -48,7 +48,7 @@ def classify_stage_failure(exc: Exception) -> Tuple[FailureKind, float]:
     """
     name = type(exc).__name__
 
-    if name == "LlmCircuitOpen":
+    if name in ("LlmCircuitOpen", "LlmAuthError"):
         return FailureKind.ABORT, 0.0
 
     if name == "LlmRateLimitError":

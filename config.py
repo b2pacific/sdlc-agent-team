@@ -400,6 +400,26 @@ NOTIFY_DESKTOP = (os.getenv("NOTIFY_DESKTOP") or "true").lower() == "true"
 # (macOS labels osascript notifications with "Script Editor" regardless).
 NOTIFY_SENDER_NAME = os.getenv("NOTIFY_SENDER_NAME") or "SDLC Agent Team"
 
+# ---------------------------------------------------------------------------
+# Delivery (Phase 3) — push the agent branch, open a DRAFT PR, watch CI
+# ---------------------------------------------------------------------------
+# Opt-in per task ("deliver": true in the task JSON, or a "Deliver: pr" line in
+# the description), because pushing and opening a PR are externally visible.
+# DELIVERY_DEFAULT=true delivers every code task whose workspace has a GitHub
+# remote. Hard rules in code: draft only, never merge, never force-push, never
+# push the default branch.
+DELIVERY_DEFAULT = (os.getenv("DELIVERY_DEFAULT") or "false").lower() == "true"
+DELIVERY_CI_TIMEOUT_SEC = int(os.getenv("DELIVERY_CI_TIMEOUT_SEC") or "1200")
+DELIVERY_CI_POLL_SEC = int(os.getenv("DELIVERY_CI_POLL_SEC") or "20")
+# If no CI check has appeared on the PR after this long, assume the repo has no CI.
+DELIVERY_NO_CI_GRACE_SEC = int(os.getenv("DELIVERY_NO_CI_GRACE_SEC") or "90")
+# CI failures sent back to the coding agent before giving up.
+DELIVERY_MAX_CI_FIXES = int(os.getenv("DELIVERY_MAX_CI_FIXES") or "2")
+# The deliver stage waits for CI, so its wall-clock budget must exceed the CI timeout.
+STAGE_WALLCLOCK_BUDGET_OVERRIDES["deliver"] = int(
+    os.getenv("STAGE_BUDGET_DELIVER") or str(DELIVERY_CI_TIMEOUT_SEC + 600)
+)
+
 # Sandbox mode — when True, write-tools return mock results instead of real API calls
 SANDBOX_MODE = os.getenv("SANDBOX_MODE", "false").lower() == "true"
 

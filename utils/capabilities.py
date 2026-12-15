@@ -131,6 +131,14 @@ CAPABILITY_MATRIX: dict[str, AgentCapabilities] = {
         can_write=frozenset(["shell_exec", "workspace"]),
         can_trigger=frozenset(),
     ),
+    "deliver": AgentCapabilities(
+        agent_type="deliver",
+        # Pushes the agent branch and opens a draft PR. The only stage that
+        # uses credentials, and only through fixed, trusted code (no LLM shell).
+        can_read=frozenset(["tasks", "workspace", "qa_reports", "task_inbox"]),
+        can_write=frozenset(["external"]),
+        can_trigger=frozenset(),
+    ),
     "debugger": AgentCapabilities(
         agent_type="debugger",
         can_read=frozenset([

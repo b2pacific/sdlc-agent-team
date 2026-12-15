@@ -93,7 +93,18 @@ def research_result_empty(result) -> bool:
             and not result.insights and not result.sources)
 
 
+def delivery_ci_failed(result) -> bool:
+    """True when the draft PR's CI failed: route the failing logs back to coding.
+
+    Only a CI failure is retryable by coding. Push / PR-creation errors are
+    status="error" (a credentials or permissions problem for a human).
+    """
+    from utils.result_types import DeliveryResult
+    return isinstance(result, DeliveryResult) and result.ci_status == "failed"
+
+
 FAILURE_PREDICATES: dict[str, Callable] = {
+    "delivery_ci_failed": delivery_ci_failed,
     "reviewer_verdict_not_approved": reviewer_verdict_not_approved,
     "qa_overall_status_not_passed": qa_overall_status_not_passed,
     "verifier_unmet": verifier_unmet,

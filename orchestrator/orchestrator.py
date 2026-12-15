@@ -26,6 +26,7 @@ from agents.research_investigator.agent import ResearchInvestigatorAgent
 from agents.research_synthesizer.agent import ResearchSynthesizerAgent
 from agents.qa.agent import QAAgent
 from agents.verifier.agent import VerifierAgent
+from agents.delivery.agent import DeliveryAgent
 from agents.context_scout.agent import ContextScoutAgent
 from agents.decomposer.agent import DecomposerAgent
 from agents.test_designer.agent import TestDesignerAgent
@@ -64,6 +65,7 @@ class Orchestrator:
         self._research_synthesizer = ResearchSynthesizerAgent()
         self._qa = QAAgent(db)
         self._verifier = VerifierAgent(db)
+        self._deliver = DeliveryAgent(db)
         self._context_scout = ContextScoutAgent(db)
         self._decomposer = DecomposerAgent(db)
         self._test_designer = TestDesignerAgent(db)
@@ -94,6 +96,7 @@ class Orchestrator:
             "research_synthesizer": self._research_synthesizer,
             "qa": self._qa,
             "verifier": self._verifier,
+            "deliver": self._deliver,
             "context_scout": self._context_scout,
             "decomposer": self._decomposer,
             "test_designer": self._test_designer,
@@ -231,12 +234,16 @@ class Orchestrator:
             spec = data.get("spec")
             workspace_path = data.get("workspace_path")
 
+            metadata = None
+            if "deliver" in data:  # Phase 3 opt-in: push + draft PR + CI watch
+                metadata = {"deliver": bool(data["deliver"])}
             self.db.create_task(
                 task_id=task_id,
                 description=description,
                 depends_on=depends_on,
                 spec=spec,
                 workspace_path=workspace_path,
+                metadata=metadata,
             )
             logger.info(f"Ingested task: {task_id}")
 

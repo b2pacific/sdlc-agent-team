@@ -327,3 +327,45 @@ def test_missing_or_wrong_password_closes_with_4401(monkeypatch, url):
         with pytest.raises(WebSocketDisconnect) as exc:
             ws.receive_text()
     assert exc.value.code == 4401
+
+
+# ---------------------------------------------------------------------------
+# Line endings and login errors
+# ---------------------------------------------------------------------------
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+def test_scrubbed_git_keeps_the_users_line_ending_setting(tmp_path, monkeypatch):
+    """An untouched CRLF checkout must not look modified to the agents."""
+    from utils import safe_env
+    cfg = tmp_path / "user.cfg"
+    cfg.write_text("[user]\n\tname = t\n\temail = t@t\n[core]\n\tautocrlf = true\n")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(cfg))
+    monkeypatch.setattr(safe_env, "_git_config_path", None)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "f.txt").write_bytes(b"a\r\nb\r\n")
+    for args in (["init", "-q"], ["add", "f.txt"], ["commit", "-qm", "x"]):
+        subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+    out = subprocess.run(["git", "status", "--porcelain"], cwd=repo, capture_output=True,
+                         text=True, env=safe_env.trusted_git_env()).stdout
+    assert out == ""
+
+
+def _collect(is_error, text):
+    import asyncio
+    sdk = pytest.importorskip("claude_agent_sdk")
+    from utils.llm_client import _collect_final_text
+
+    async def stream():
+        yield sdk.ResultMessage(subtype="success", duration_ms=1, duration_api_ms=1,
+                                is_error=is_error, num_turns=1, session_id="s", result=text)
+    return asyncio.run(_collect_final_text(stream(), 10, 10, 10))
+
+
+def test_login_error_is_never_used_as_an_answer():
+    from orchestrator.failure_classifier import FailureKind, classify_stage_failure
+    from utils.llm_client import LlmAuthError
+    with pytest.raises(LlmAuthError) as exc:
+        _collect(True, "Failed to authenticate: this login reached its time limit")
+    assert classify_stage_failure(exc.value)[0] is FailureKind.ABORT
+    assert _collect(False, "How to authenticate users") == "How to authenticate users"

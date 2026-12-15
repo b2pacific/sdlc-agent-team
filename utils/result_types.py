@@ -487,3 +487,24 @@ class ComparisonResult(_Strict):
     improvement_suggestions: list[str] = Field(default_factory=list)
     team_summary: str = ""
     reference_summary: str = ""
+
+
+class DeliveryResult(_Strict):
+    """Output of the deliver stage (Phase 3).
+
+    status: "delivered" (pushed + draft PR open), "skipped" (not requested, or
+    no GitHub remote), "ci_failed" (routed back to coding), or "error" (push /
+    PR creation failed; needs a human, never retried by coding).
+    ci_status: "passed" | "failed" | "none" (no CI configured) | "timeout" |
+    "n/a" (nothing was pushed).
+    """
+    status: str = "skipped"
+    branch: str = ""
+    remote_repo: str = ""
+    pr_url: str = ""
+    pr_number: int = 0
+    ci_status: str = "n/a"
+    ci_failures: list = Field(default_factory=list)   # [{name, link, log_tail}]
+    summary: str = ""
+    error: str = ""
+    warnings: list = Field(default_factory=list)

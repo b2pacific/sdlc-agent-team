@@ -561,7 +561,17 @@ class PipelineExecutor:
     # ------------------------------------------------------------------
 
     def _handle_failure(self, agent_name, result, task_id, task):
-        from utils.result_types import CodingResult
+        from utils.result_types import CodingResult, DeliveryResult
+        if agent_name == "deliver" and isinstance(result, DeliveryResult):
+            # CI failed on the pushed draft PR. Feed the failing logs to the
+            # coding agent and do NOT wipe/reset the workspace: the commits are
+            # already pushed and the fix must land on top of them.
+            self._db.update_task_fields(
+                task_id, last_error=result.error, last_failed_step=None,
+                review_feedback=None,
+            )
+            self._db.increment_retry(task_id)
+            return
         if agent_name == "coding" and isinstance(result, CodingResult):
             self._db.update_task_fields(
                 task_id,
@@ -877,8 +887,15 @@ class PipelineExecutor:
         os.makedirs(OUTPUTS_DIR, exist_ok=True)
         output_path = os.path.join(OUTPUTS_DIR, f"{task_id}.json")
 
-        last_stage = self._pipeline.stages[-1]
-        last_result = stage_outputs.get(last_stage.agent)
+        # The result is the last stage that actually produced output: optional
+        # trailing stages (e.g. an opt-in `deliver` that was skipped) must not
+        # blank out the real result.
+        last_result = None
+        for stage in reversed(self._pipeline.stages):
+            if stage_outputs.get(stage.agent) is not None:
+                last_result = stage_outputs[stage.agent]
+                break
+        delivery = stage_outputs.get("deliver")
 
         pipeline_warnings: list[str] = []
         for stage in self._pipeline.stages:
@@ -894,6 +911,14 @@ class PipelineExecutor:
             "status": self._pipeline.terminal_status,
             "result": last_result.model_dump() if last_result else None,
         }
+        if delivery is not None and delivery is not last_result:
+            output["delivery"] = delivery.model_dump()
+        elif delivery is not None:
+            # Delivery ran last: keep the verifier/QA verdict visible too.
+            for agent in ("verifier", "qa"):
+                if stage_outputs.get(agent) is not None:
+                    output["verification"] = stage_outputs[agent].model_dump()
+                    break
         if pipeline_warnings:
             output["pipeline_warnings"] = pipeline_warnings
         if steering_applied:

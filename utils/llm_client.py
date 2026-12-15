@@ -153,6 +153,10 @@ class LlmRateLimitError(LlmError):
     """Anthropic API rate limit hit — transient, safe to retry with backoff."""
 
 
+class LlmAuthError(LlmError):
+    """The Claude CLI is not logged in, or its login expired. A retry can't help."""
+
+
 class LlmTruncatedError(LlmError):
     """The SDK terminated the stream before the model finished naturally:
     max_turns, max_budget, max_tokens, or error_during_execution. Salvaged
@@ -352,6 +356,10 @@ async def _collect_final_text(stream, hard_timeout: int, idle_timeout: int,
     final_text = ""
     last_assistant_text = ""
     first_message_seen = False
+    # The CLI reports failures such as an expired login as ordinary text with
+    # only a flag set. Without this, that text was used as the model's answer
+    # (it once became a git commit message).
+    sdk_error = ""
     logger.info(
         f"{prefix}sdk:stream_started hard_timeout={hard_timeout}s "
         f"first_message_timeout={first_message_timeout}s idle_timeout={idle_timeout}s"
@@ -372,6 +380,7 @@ async def _collect_final_text(stream, hard_timeout: int, idle_timeout: int,
                     elapsed = time.monotonic() - t0
 
                     if isinstance(message, AssistantMessage):
+                        sdk_error = getattr(message, "error", None) or ""
                         for block in message.content:
                             if isinstance(block, TextBlock):
                                 last_assistant_text = block.text
@@ -386,6 +395,8 @@ async def _collect_final_text(stream, hard_timeout: int, idle_timeout: int,
                                 )
                     elif isinstance(message, ResultMessage):
                         final_text = message.result or last_assistant_text
+                        if getattr(message, "is_error", False) is True:
+                            sdk_error = sdk_error or "error"
                         usage = getattr(message, "usage", None) or {}
                         cost = getattr(message, "total_cost_usd", None)
                         cache_read = usage.get("cache_read_input_tokens", 0)
@@ -498,6 +509,16 @@ async def _collect_final_text(stream, hard_timeout: int, idle_timeout: int,
         raise LlmError(f"SDK network error: {result[:200]}")
     if result.startswith("API Error:") or "Server is temporarily limiting requests" in result:
         raise LlmRateLimitError(f"Anthropic API rate limit: {result[:200]}")
+    if sdk_error:
+        if sdk_error == "rate_limit":
+            raise LlmRateLimitError(f"Anthropic API rate limit: {result[:200]}")
+        if sdk_error == "authentication_failed" or "authenticate" in result.lower() \
+                or "/login" in result:
+            raise LlmAuthError(
+                f"Claude is not logged in. Run `claude` in a terminal, type /login, "
+                f"then restart the app. ({result[:200]})"
+            )
+        raise LlmError(f"Claude SDK error ({sdk_error}): {result[:200]}")
     return result
 
 

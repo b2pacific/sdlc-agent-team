@@ -402,6 +402,9 @@ def run(command: str | list, cwd: str, timeout: float | None = None,
         argv, shell=shell, cwd=cwd, env=full_env,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         stdin=subprocess.DEVNULL, text=True, errors="replace", start_new_session=True,
+        # Lists are the orchestrator's own git calls: git speaks UTF-8 everywhere,
+        # while Windows would decode it with the legacy code page.
+        encoding="utf-8" if isinstance(command, list) else None,
     )
     try:
         out, err = proc.communicate(timeout=timeout)

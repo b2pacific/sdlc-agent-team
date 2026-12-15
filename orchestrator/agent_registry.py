@@ -23,7 +23,8 @@ from utils.result_types import (
     QAResult, ResearchResult, ResearchEvidenceBundle, TestDesignResult,
     BriefingResult, KnowledgeIngestResult, KnowledgeQueryResult,
     ReviewPlan, ReviewPlanStep, EvidenceBundle, CodingResult,
-    VerificationResult, ContextBundle, DecompositionResult,
+    VerificationResult,
+    DeliveryResult, ContextBundle, DecompositionResult,
 )
 
 
@@ -431,6 +432,33 @@ registry.register(AgentRegistration(
     # the code satisfies the criteria (verdict) is a pipeline-policy question
     # carried on the stage as failure_predicate="verifier_unmet".
     is_failure=lambda result: not isinstance(result, VerificationResult),
+    research_eligible=False,
+))
+
+def _delivery_inputs(task, stage_outputs, db=None):
+    """QA / verifier outcomes for the PR description (DB fallback on resume)."""
+    qa_out = stage_outputs.get("qa")
+    qa = ({"overall_status": getattr(qa_out, "overall_status", ""),
+           "summary": getattr(qa_out, "summary", "")} if qa_out is not None else None)
+    if qa is None and db is not None:
+        rep = db.get_latest_qa_report(task["task_id"])
+        if rep:
+            qa = {"overall_status": rep.get("overall_status", ""),
+                  "summary": rep.get("summary", "")}
+    ver_out = stage_outputs.get("verifier")
+    ver = ({"verdict": getattr(ver_out, "verdict", ""),
+            "summary": getattr(ver_out, "summary", "")} if ver_out is not None else None)
+    return {"task": task, "qa_summary": qa, "verifier_summary": ver, "db": db}
+
+
+registry.register(AgentRegistration(
+    name="deliver",
+    output_type=DeliveryResult,
+    status_label="delivering",
+    resolve_inputs=_delivery_inputs,
+    # CI failure is a policy decision carried on the stage
+    # (failure_predicate="delivery_ci_failed"); push/PR errors are not retried.
+    is_failure=lambda result: not isinstance(result, DeliveryResult),
     research_eligible=False,
 ))
 

@@ -99,7 +99,21 @@ class TestOracleExecution:
         assert res.verdict == "verified"
         o = res.oracles[0]
         assert o["executed"] is True and o["passed"] is True
-        assert os.path.exists(os.path.join(str(tmp_path), "oracle_ok.txt"))
+        # Oracles are throwaway probes: removed so they are never committed/pushed.
+        assert not os.path.exists(os.path.join(str(tmp_path), "oracle_ok.txt"))
+
+    def test_oracle_never_overwrites_an_existing_file(self, tmp_path, monkeypatch):
+        (tmp_path / "test_core.py").write_text("REAL TESTS")
+        _patch_verify(monkeypatch, {
+            "criteria": [{"criterion": "c", "status": "satisfied", "evidence": "", "reason": ""}],
+            "oracles": [{"criterion": "c", "feasible": True, "path": "test_core.py",
+                         "content": "clobber", "run_command": "exit 0", "skip_reason": ""}],
+            "summary": "",
+        })
+        res = VerifierAgent().run(_task(tmp_path), acceptance_criteria=["c"])
+        assert (tmp_path / "test_core.py").read_text() == "REAL TESTS"
+        assert res.oracles[0]["executed"] is False
+        assert "already exists" in res.oracles[0]["skip_reason"]
 
     def test_failing_oracle_flips_verdict(self, tmp_path, monkeypatch):
         # traceability thought it was satisfied, but the independent oracle fails
