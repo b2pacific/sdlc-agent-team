@@ -16,7 +16,7 @@ from utils import task_inbox
 from utils.llm_client import reset_task_cost, get_task_cost
 from utils.result_types import (
     PipelineDefinition,
-    BuildResult, ReviewResult,
+    ReviewResult,
 )
 from orchestrator.agent_registry import registry
 from orchestrator.failure_classifier import (
@@ -184,16 +184,14 @@ class PipelineExecutor:
                         f"'{agent_name}' — running stage."
                     )
                 else:
-                    planner_out = (ctx.stage_outputs.get("coding")
-                                  or ctx.stage_outputs.get("planner"))
+                    planner_out = ctx.stage_outputs.get("coding")
                     if planner_out is not None and hasattr(planner_out, "completed_steps"):
                         plan_steps = planner_out.completed_steps
                     elif planner_out is not None and hasattr(planner_out, "steps"):
                         plan_steps = planner_out.steps
                     else:
                         plan_steps = []
-                    build_out = (ctx.stage_outputs.get("coding")
-                                 or ctx.stage_outputs.get("builder"))
+                    build_out = ctx.stage_outputs.get("coding")
                     if predicate(plan_steps, build_out, task):
                         logger.info(
                             f"Skipping stage '{agent_name}' for {task_id}: "
@@ -276,7 +274,7 @@ class PipelineExecutor:
                         f"Stage '{agent_name}' aborted for {task_id}: "
                         f"non-retryable ({type(exc).__name__})"
                     )
-                    fail_status = "qa_exhausted" if agent_name in ("qa", "debugger") else "failed"
+                    fail_status = "qa_exhausted" if agent_name == "qa" else "failed"
                     self._db.update_task_status(task_id, fail_status)
                     self._notify(task_id, fail_status)
                     self._write_crash_output(task_id, agent_name, exc)
@@ -294,7 +292,7 @@ class PipelineExecutor:
                             f"Stage '{agent_name}' for {task_id}: "
                             f"{type(exc).__name__} repeated after one retry — aborting"
                         )
-                        fail_status = "qa_exhausted" if agent_name in ("qa", "debugger") else "failed"
+                        fail_status = "qa_exhausted" if agent_name == "qa" else "failed"
                         self._db.update_task_status(task_id, fail_status)
                         self._notify(task_id, fail_status)
                         self._write_crash_output(task_id, agent_name, exc)
@@ -342,8 +340,7 @@ class PipelineExecutor:
             if expected_type:
                 self._validate_output(agent_name, result, expected_type, task_id)
 
-            if agent_name in ("test_designer", "qa",
-                              "review_synthesizer", "debugger"):
+            if agent_name in ("test_designer", "qa", "review_synthesizer"):
                 self._run_citation_validation(agent_name, result, task_id, ctx.stage_outputs, task)
 
             ctx.stage_outputs[agent_name] = result
@@ -434,22 +431,6 @@ class PipelineExecutor:
                     self._escalate_or_fail(task_id, agent_name, error_context)
                     return
 
-            if not is_fail and stage.on_success_loop:
-                applied = self._apply_debug_patch(task_id, task, result, ctx.build_id, ctx.stage_outputs)
-                if not applied:
-                    self._escalate_or_fail(
-                        task_id, agent_name,
-                        "Debugger could not produce an applicable patch after "
-                        "repeated attempts; tests are still failing.",
-                    )
-                    return
-                self._db.increment_debug(task_id)
-                target_idx = self._find_stage_index(stage.on_success_loop)
-                ctx.jumped_to.discard(stage_idx)
-                ctx.stage_outputs.pop(stage.on_success_loop, None)
-                stage_idx = target_idx
-                continue
-
             stage_idx += 1
 
         self._cleanup_snapshots(task_id)
@@ -469,7 +450,7 @@ class PipelineExecutor:
     # ------------------------------------------------------------------
 
     _CITATION_AWARE_STAGES = frozenset(
-        ("reviewer", "debugger", "test_designer", "qa",
+        ("reviewer", "test_designer", "qa",
          "review_synthesizer", "evidence_collector")
     )
 
@@ -523,8 +504,7 @@ class PipelineExecutor:
             if os.path.isdir(wp):
                 workspace = pathlib.Path(wp)
         if workspace is None:
-            builder_out = stage_outputs.get("coding") or stage_outputs.get("builder")
-            if builder_out is not None:
+            if stage_outputs.get("coding") is not None:
                 ws_path = os.path.join(WORKSPACE_DIR, task_id)
                 if os.path.isdir(ws_path):
                     workspace = pathlib.Path(ws_path)
@@ -583,17 +563,6 @@ class PipelineExecutor:
             self._snapshot_workspace(task_id, task.get("retry_count", 0))
             self._wipe_workspace(task_id)
 
-        elif agent_name == "builder" and isinstance(result, BuildResult):
-            self._db.update_task_fields(
-                task_id,
-                last_error=result.error,
-                last_failed_step=result.failed_step,
-                review_feedback=None,
-            )
-            self._db.increment_retry(task_id)
-            self._snapshot_workspace(task_id, task.get("retry_count", 0))
-            self._wipe_workspace(task_id)
-
         elif agent_name == "reviewer" and isinstance(result, ReviewResult):
             from agents.reviewer.agent import ReviewerAgent
             feedback = ReviewerAgent.format_feedback(result)
@@ -616,31 +585,6 @@ class PipelineExecutor:
                     review_feedback=None,
                 )
             self._db.increment_retry(task_id)
-
-        elif agent_name == "debugger":
-            logger.warning(f"Debugger failed for {task_id}")
-
-    # ------------------------------------------------------------------
-    # Debug patch application
-    # ------------------------------------------------------------------
-
-    def _apply_debug_patch(self, task_id, task, debug_result, build_id, stage_outputs):
-        # Legacy path — only reached by the old builder-based pipeline.
-        # Coding-based pipelines don't use a separate debugger stage.
-        builder = self._agents.get("builder")
-        if builder is None:
-            logger.warning(
-                f"_apply_debug_patch called for {task_id} but no 'builder' agent "
-                f"is registered — skipping patch (coding pipeline handles its own retries)"
-            )
-            return False
-        patch_build = builder.run(task, debug_result.patch_plan)
-        self._validate_output("builder", patch_build, BuildResult, task_id)
-        if not patch_build.success:
-            logger.warning(f"Patch build failed for {task_id}: {patch_build.error}")
-            return False
-        logger.info(f"Patch applied for {task_id}, re-running QA")
-        return True
 
     # ------------------------------------------------------------------
     # Workspace snapshots
@@ -749,7 +693,7 @@ class PipelineExecutor:
         terminal failure.
         """
         from utils import escalation
-        fail_status = "qa_exhausted" if agent_name in ("qa", "debugger") else "failed"
+        fail_status = "qa_exhausted" if agent_name == "qa" else "failed"
         outcome, clar_id = "failed", None
         try:
             outcome, clar_id = escalation.resolve_or_escalate(

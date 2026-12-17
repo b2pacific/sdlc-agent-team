@@ -22,11 +22,8 @@ def _get_registry():
 AGENT_DEPENDENCIES: dict[str, list[str]] = {
     "pm": [],
     "research": [],
-    "planner": [],
-    "builder": ["planner"],
-    "reviewer": [],       # can run without planner (review_only), plan_steps defaults to []
-    "qa": [],             # can run without planner (qa_only), plan_steps defaults to []
-    "debugger": ["qa"],
+    "reviewer": [],
+    "qa": [],
     "memory": [],
     "reflection": [],
     "scheduler": [],
@@ -69,21 +66,6 @@ def validate_pipeline(pipeline: PipelineDefinition):
                     f"Stage {i} ({stage.agent}): on_failure target "
                     f"'{stage.on_failure}' is a forward jump but is not marked "
                     f"trigger_on_failure_only"
-                )
-
-        # on_success_loop: must point to an earlier stage (always a loop-back).
-        if stage.on_success_loop is not None:
-            try:
-                target_idx = stage_agents.index(stage.on_success_loop)
-            except ValueError:
-                raise PipelineValidationError(
-                    f"Stage {i} ({stage.agent}): on_success_loop target "
-                    f"'{stage.on_success_loop}' not found in pipeline stages"
-                )
-            if target_idx >= i:
-                raise PipelineValidationError(
-                    f"Stage {i} ({stage.agent}): on_success_loop target "
-                    f"'{stage.on_success_loop}' must appear before this stage"
                 )
 
         # Check required dependencies are present earlier

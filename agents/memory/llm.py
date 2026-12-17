@@ -39,19 +39,6 @@ Rules:
 - Return only valid JSON. No extra text.
 """
 
-SUMMARIZE_SYSTEM_PROMPT = """
-You condense a list of agent memories into a compact summary.
-
-Preserve the most important patterns and decisions. Drop redundant or low-value entries.
-
-Return STRICT JSON only — no markdown, no code fences.
-
-Schema:
-{
-  "summary": "<concise paragraph summarizing key learnings>",
-  "key_patterns": ["<pattern1>", "<pattern2>"]
-}
-"""
 
 
 def extract_learnings(task: dict, pipeline_result: dict,
@@ -79,23 +66,4 @@ def extract_learnings(task: dict, pipeline_result: dict,
         return parse_llm_json(content, source="memory.extract")
     except ValueError as e:
         logger.error(f"Memory LLM (extract) returned invalid JSON: {e}")
-        raise
-
-
-def summarize_memories(memories: list) -> dict:
-    user_content = json.dumps(memories)
-
-    content = call_llm(
-        [
-            {"role": "system", "content": SUMMARIZE_SYSTEM_PROMPT},
-            {"role": "user", "content": user_content},
-        ],
-        model=model_for("memory"),
-        agent="memory",
-    )
-
-    try:
-        return parse_llm_json(content, source="memory.summarize")
-    except ValueError as e:
-        logger.error(f"Memory LLM (summarize) returned invalid JSON: {e}")
         raise

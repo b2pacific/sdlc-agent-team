@@ -323,6 +323,21 @@ async def task_message(task_id: str, req: TaskMessageRequest,
     }
 
 
+def _pending_inbox_by_task(db: DatabaseManager) -> dict[str, list]:
+    """Unread steering notes of every task that has not finished, so per-task
+    threads in the UI re-hydrate after a refresh. Uses the same status list
+    as the orphan sweep, so a new stage can't be forgotten here."""
+    from db.manager import _runtime_in_progress_statuses
+    statuses = set(_runtime_in_progress_statuses()) | {"pending", "needs_input"}
+    by_task: dict[str, list] = {}
+    for status in sorted(statuses):
+        for t in db.get_tasks_by_status(status):
+            msgs = db.list_pending_inbox(t["task_id"])
+            if msgs:
+                by_task[t["task_id"]] = msgs
+    return by_task
+
+
 # ---------------------------------------------------------------------------
 # WebSocket endpoint
 # ---------------------------------------------------------------------------
@@ -372,18 +387,7 @@ async def websocket_endpoint(websocket: WebSocket, token: str = Query(default=""
 
     # Send pending task-inbox messages on connect so per-task threads
     # in the UI re-hydrate after a refresh. Groups by task_id.
-    inbox_by_task: dict[str, list] = {}
-    # Cheap: only rehydrate for non-terminal tasks (running, pending).
-    _ACTIVE_STATUSES = (
-        "pending", "spec_generation", "planning", "building", "reviewing",
-        "designing_tests", "qa_running", "debugging", "researching",
-        "briefing", "knowledge_ingesting", "knowledge_querying",
-    )
-    for status in _ACTIVE_STATUSES:
-        for t in db.get_tasks_by_status(status):
-            pending_msgs = db.list_pending_inbox(t["task_id"])
-            if pending_msgs:
-                inbox_by_task[t["task_id"]] = pending_msgs
+    inbox_by_task = _pending_inbox_by_task(db)
     if inbox_by_task:
         await websocket.send_text(json.dumps({
             "type": "pending_task_inbox",

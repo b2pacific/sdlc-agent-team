@@ -7,7 +7,6 @@ python-dotenv
 # Phase 1 — Chat Interface
 fastapi
 uvicorn[standard]
-websockets
 
 # Phase 3 — Productivity (Google Gmail + Calendar)
 google-auth

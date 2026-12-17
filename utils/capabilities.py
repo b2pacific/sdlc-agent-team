@@ -26,18 +26,6 @@ CAPABILITY_MATRIX: dict[str, AgentCapabilities] = {
         can_write=frozenset(["spec"]),
         can_trigger=frozenset(["research"]),
     ),
-    "planner": AgentCapabilities(
-        agent_type="planner",
-        can_read=frozenset(["tasks", "workspace", "memories", "external", "local_files", "task_inbox"]),
-        can_write=frozenset(["plans"]),
-        can_trigger=frozenset(["research"]),
-    ),
-    "builder": AgentCapabilities(
-        agent_type="builder",
-        can_read=frozenset(["plans", "workspace", "local_files", "task_inbox"]),
-        can_write=frozenset(["workspace"]),
-        can_trigger=frozenset(),
-    ),
     "coding": AgentCapabilities(
         agent_type="coding",
         can_read=frozenset([
@@ -138,16 +126,6 @@ CAPABILITY_MATRIX: dict[str, AgentCapabilities] = {
         can_read=frozenset(["tasks", "workspace", "qa_reports", "task_inbox"]),
         can_write=frozenset(["external"]),
         can_trigger=frozenset(),
-    ),
-    "debugger": AgentCapabilities(
-        agent_type="debugger",
-        can_read=frozenset([
-            "workspace", "qa_reports", "memories", "external", "local_files",
-            "local_mcp_servers", "local_skills", "dependency_resolver",
-            "task_inbox",
-        ]),
-        can_write=frozenset(["shell_exec", "workspace"]),
-        can_trigger=frozenset(["research"]),
     ),
     "research": AgentCapabilities(
         agent_type="research",

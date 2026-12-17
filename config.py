@@ -313,7 +313,6 @@ GIT_AUTHOR_EMAIL = os.environ.get("GIT_AUTHOR_EMAIL", "agent@localhost")
 GIT_IDENTITY = os.environ.get("GIT_IDENTITY", "bot").strip().lower()
 
 # Memory Agent
-MEMORY_SUMMARIZE_THRESHOLD = 50
 MEMORY_MAX_QUERY_RESULTS = 10
 MEMORY_SUCCESS_BOOST = 0.1
 MEMORY_FAILURE_DECAY = -0.05

@@ -171,6 +171,21 @@ class TestDeliveryAgent:
                                     "workspace_path": str(ws)})
         assert res.status == "skipped" and "no GitHub 'origin' remote" in res.summary
 
+    def test_refuses_when_default_branch_unknown(self, repo):
+        """`gh` failing must not mean "assume main": the branch could be the
+        real default (develop) and the push would land on it."""
+        _git(repo["ws"], "checkout", "-q", "-b", "develop")
+        gh = FakeGH()
+        orig = gh.__call__
+
+        def failing(args):
+            if args[:2] == ["repo", "view"]:
+                return subprocess.CompletedProcess(args, 1, "", "gh: not logged in")
+            return orig(args)
+        res = _agent(failing).run(repo["task"])
+        assert res.status == "error" and "default branch" in res.error
+        assert repo["pushes"] == []
+
     def test_refuses_default_branch(self, repo):
         _git(repo["ws"], "checkout", "-q", "main")
         gh = FakeGH()

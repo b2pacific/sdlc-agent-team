@@ -91,7 +91,7 @@ class TestPipelineContextResetForJump:
 
 
 # ---------------------------------------------------------------------------
-# F0.3 — Pipeline validator rejects debugger without upstream qa
+# Pipeline validator: stage ordering and unknown agents
 # ---------------------------------------------------------------------------
 
 def _pipeline(*agents, pipeline_type="test_pipeline"):
@@ -103,29 +103,21 @@ def _pipeline(*agents, pipeline_type="test_pipeline"):
     )
 
 
-class TestPipelineValidatorDebuggerWiring:
-    def test_debugger_without_qa_raises(self):
-        """Debugger without an upstream QA stage must raise PipelineValidationError."""
-        p = _pipeline("planner", "builder", "debugger")
-        with pytest.raises(PipelineValidationError, match="qa"):
+class TestPipelineValidatorWiring:
+    def test_synthesizer_without_collector_raises(self):
+        """review_synthesizer reads the collector's evidence bundle."""
+        p = _pipeline("review_synthesizer")
+        with pytest.raises(PipelineValidationError, match="evidence_collector"):
             validate_pipeline(p)
 
-    def test_debugger_with_qa_passes(self):
-        """Debugger with QA upstream must not raise."""
-        p = _pipeline("planner", "builder", "qa", "debugger",
-                      pipeline_type="build_and_test")
-        # Should not raise
-        validate_pipeline(p)
+    def test_synthesizer_with_collector_passes(self):
+        validate_pipeline(_pipeline("evidence_collector", "review_synthesizer",
+                                    pipeline_type="review_deep"))
 
-    def test_builder_without_planner_raises(self):
-        """Builder requires planner to appear earlier."""
-        p = _pipeline("pm", "builder")
-        with pytest.raises(PipelineValidationError, match="planner"):
-            validate_pipeline(p)
-
-    def test_builder_with_planner_passes(self):
-        p = _pipeline("planner", "builder", pipeline_type="plan_and_build")
-        validate_pipeline(p)
+    def test_removed_agents_are_unknown(self):
+        for name in ("planner", "builder", "debugger"):
+            with pytest.raises(PipelineValidationError, match="unknown agent"):
+                validate_pipeline(_pipeline(name))
 
     def test_unknown_agent_raises(self):
         p = _pipeline("nonexistent_agent")
@@ -134,8 +126,8 @@ class TestPipelineValidatorDebuggerWiring:
 
     def test_on_failure_target_missing_raises(self):
         stages = [
-            PipelineStage(agent="builder", on_failure="nonexistent"),
-            PipelineStage(agent="planner"),
+            PipelineStage(agent="coding", on_failure="nonexistent"),
+            PipelineStage(agent="reviewer"),
         ]
         p = PipelineDefinition(
             pipeline_type="bad_template",

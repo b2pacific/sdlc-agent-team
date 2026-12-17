@@ -155,10 +155,14 @@ for _ in range(20):
     except OSError: time.sleep(.25)
 """)
     assert r.stdout.strip() == "200"
-    # Wiping the workspace stops it, so the port is free again.
-    sandbox.remove_state(str(ws))
+    # The task's run ending stops it, so the port is free for the next task;
+    # installed packages stay and the workspace still works afterwards.
+    state = sandbox.state_dir(str(ws))
+    sandbox.stop_processes(str(ws))
     time.sleep(0.5)
     socket.create_server(("127.0.0.1", port)).close()
+    assert os.path.isdir(state)
+    assert sh(ws, "echo again").stdout.strip() == "again"
 
 
 def test_allowlist_proxy_is_reached_and_enforced(ws, monkeypatch):

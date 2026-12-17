@@ -4,7 +4,6 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>AI Agents</title>
-  <script src="https://cdn.jsdelivr.net/npm/marked@9/marked.min.js"></script>
   <style>
     :root {
       --bg:          #0a0a0a;
@@ -396,8 +395,6 @@
 </div>
 
 <script>
-  if (typeof marked !== 'undefined') marked.setOptions({ breaks: true, gfm: true });
-
   // ---- Elements ----
   const messagesEl  = document.getElementById('messages');
   const inputEl     = document.getElementById('msg-input');
@@ -918,11 +915,43 @@
     el.style.height = Math.min(el.scrollHeight, 140) + 'px';
   }
 
+  // Small markdown renderer. Everything is escaped FIRST, so text quoted from
+  // web pages, emails or issues can never become live HTML in this page
+  // (which holds the login token and can approve commands).
+  function mdInline(s) {
+    const codes = [];
+    s = s.replace(/`([^`]+)`/g, (_, c) => `\u0000${codes.push(c) - 1}\u0000`);
+    s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
+                  '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>')
+         .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+         .replace(/(^|[^*\w])\*([^*\s][^*]*)\*/g, '$1<em>$2</em>');
+    return s.replace(/\u0000(\d+)\u0000/g, (_, i) => `<code>${codes[i]}</code>`);
+  }
+
   function renderMd(text) {
-    if (typeof marked !== 'undefined') {
-      try { return marked.parse(text); } catch(e) {}
-    }
-    return esc(text).replace(/\n/g, '<br>');
+    const out = [];
+    let list = null, para = [];
+    const flushPara = () => { if (para.length) { out.push(`<p>${para.map(mdInline).join('<br>')}</p>`); para = []; } };
+    const flushList = () => { if (list) { out.push(`<${list.tag}>${list.items.map(i => `<li>${mdInline(i)}</li>`).join('')}</${list.tag}>`); list = null; } };
+    const blocks = esc(text).split(/^```[^\n]*\n?/m);
+    blocks.forEach((block, n) => {
+      if (n % 2 === 1) { flushPara(); flushList(); out.push(`<pre><code>${block.replace(/\n$/, '')}</code></pre>`); return; }
+      for (const line of block.split('\n')) {
+        let m;
+        if (!line.trim()) { flushPara(); flushList(); }
+        else if ((m = line.match(/^(#{1,6})\s+(.*)$/))) { flushPara(); flushList(); const h = Math.min(m[1].length, 3); out.push(`<h${h}>${mdInline(m[2])}</h${h}>`); }
+        else if ((m = line.match(/^\s*([-*+]|\d+\.)\s+(.*)$/))) {
+          flushPara();
+          const tag = /\d/.test(m[1]) ? 'ol' : 'ul';
+          if (!list || list.tag !== tag) { flushList(); list = { tag, items: [] }; }
+          list.items.push(m[2]);
+        }
+        else if ((m = line.match(/^&gt;\s?(.*)$/))) { flushPara(); flushList(); out.push(`<blockquote>${mdInline(m[1])}</blockquote>`); }
+        else { flushList(); para.push(line); }
+      }
+    });
+    flushPara(); flushList();
+    return out.join('');
   }
 
   function esc(s) {

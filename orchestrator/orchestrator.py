@@ -153,6 +153,9 @@ class Orchestrator:
         stale = self.db.reset_stale_tasks(wipe_workspace_fn=self._wipe_workspace)
         if stale:
             logger.warning("Recovered %d stale task(s) from previous run: %s", len(stale), stale)
+        expired = self.db.expire_stale_approvals()
+        if expired:
+            logger.warning("Expired %d approval request(s) left by the previous run", expired)
         self.db.ensure_system_monitor()  # reserved row self-monitor alerts hang off
         from utils import sandbox
         sandbox.log_startup_status()
@@ -519,6 +522,7 @@ class Orchestrator:
                 except Exception as cb_err:
                     logger.debug(f"on_status_change callback failed for {task_id}: {cb_err}")
         finally:
+            self._stop_sandbox_processes(task_id)
             # Post-pipeline: extract memories and optionally run reflection
             self._post_pipeline(task_id)
             with self._active_lock:
@@ -600,10 +604,25 @@ class Orchestrator:
     # Post-pipeline: memory extraction + reflection
     # -------------------------------------------------------------------------
 
+    def _stop_sandbox_processes(self, task_id: str):
+        """A server one task's tests left running must not answer the next
+        task's tests (or hold its port)."""
+        try:
+            from utils import sandbox
+            from utils.workspace import resolve_task_workspace
+            workspace, _ = resolve_task_workspace(self.db.get_task(task_id) or {"task_id": task_id})
+            sandbox.stop_processes(workspace)
+        except Exception as e:
+            logger.debug(f"[{task_id}] could not stop sandbox processes: {e}")
+
     def _post_pipeline(self, task_id: str):
         try:
             task = self.db.get_task(task_id)
             if task is None:
+                return
+            # Paused (needs_input) or re-queued by the tech-lead decider
+            # (pending): the run is not over, so there is nothing to learn yet.
+            if task.get("status") in (TaskStatus.PENDING, TaskStatus.NEEDS_INPUT):
                 return
 
             # Extract memories from this pipeline run

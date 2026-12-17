@@ -103,7 +103,6 @@ Your tools:
 - get_task_plan: Get the planner's step-by-step execution plan for a task.
 - get_task_review: Get the code review verdict, summary, and findings for a task.
 - get_task_qa_report: Get the QA test results and summary for a task.
-- get_task_debug_report: Get the debugger's patch plans for a task.
 - get_task_spec: Get the PM-generated spec (user stories, acceptance criteria) for a task.
 - get_task_build: Get the latest build status and error details for a task.
 - list_tasks: List tasks filtered by status (pending, running, failed, completed, all).
@@ -307,20 +306,6 @@ CHAT_TOOLS = [
         "function": {
             "name": "get_task_qa_report",
             "description": "Get the QA test results and summary for a task.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "task_id": {"type": "string"},
-                },
-                "required": ["task_id"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "get_task_debug_report",
-            "description": "Get the debugger's patch plans for a task.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1034,8 +1019,6 @@ class ChatAgent:
                 return self._tool_get_review(args)
             elif name == "get_task_qa_report":
                 return self._tool_get_qa_report(args)
-            elif name == "get_task_debug_report":
-                return self._tool_get_debug_report(args)
             elif name == "get_task_spec":
                 return self._tool_get_spec(args)
             elif name == "get_task_build":
@@ -1206,21 +1189,6 @@ class ChatAgent:
             "summary": report["summary"],
             "results": report["results"],
         }
-
-    def _tool_get_debug_report(self, args: dict) -> dict:
-        task_id = args["task_id"]
-        reports = self._db.get_debug_reports_for_task(task_id)
-        if not reports:
-            return {"error": f"No debug reports found for task {task_id}"}
-        parsed = []
-        for r in reports:
-            parsed.append({
-                "id": r["id"],
-                "qa_report_id": r["qa_report_id"],
-                "patch_plan": json.loads(r["patch_plan_json"] or "[]"),
-                "created_at": r["created_at"],
-            })
-        return {"task_id": task_id, "debug_reports": parsed}
 
     def _tool_get_spec(self, args: dict) -> dict:
         task_id = args["task_id"]

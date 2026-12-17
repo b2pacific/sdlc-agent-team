@@ -120,7 +120,15 @@ class DeliveryAgent:
         full = f"{owner}/{repo}"
 
         branch = self._git_local(["rev-parse", "--abbrev-ref", "HEAD"], workspace).stdout.strip()
-        default = self._default_branch(full) or "main"
+        default = self._default_branch(full)
+        if not default:
+            # Guessing "main" would let a push land on a differently named
+            # default branch (e.g. develop) whenever `gh` is not logged in.
+            return DeliveryResult(
+                status="error", remote_repo=full, branch=branch,
+                error=f"Could not read the default branch of {full} with `gh` "
+                      f"(is `gh` logged in?); refusing to push without knowing it.",
+            )
         if branch in _PROTECTED or branch == default:
             return DeliveryResult(
                 status="error", remote_repo=full, branch=branch,

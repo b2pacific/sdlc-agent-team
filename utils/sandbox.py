@@ -155,6 +155,15 @@ def state_dir(workspace: str) -> str:
     return path
 
 
+def stop_processes(workspace: str) -> None:
+    """Stop whatever a finished run left running in *workspace*'s sandbox
+    (dev servers started in the background, the proxy relay). Installed
+    packages stay. Windows only: elsewhere nothing is tracked."""
+    if os.name == "nt":
+        from utils import win_sandbox
+        win_sandbox.forget(_state_path(workspace))
+
+
 def remove_state(workspace: str) -> None:
     """Delete a workspace's install state (called when the workspace is wiped)."""
     import shutil

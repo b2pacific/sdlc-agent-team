@@ -50,7 +50,7 @@ Per-stage statuses: `decomposing`, `scouting_context`, `spec_generation`, `codin
 
 `needs_input` is a **paused** status (not terminal, not in-progress): crash recovery (`reset_stale_tasks`) leaves it alone and dependents keep waiting until it resumes. It is set when a stage exhausts its retry budget and the team escalates for human input (see **Self-Reliability**). Answering re-queues the task (`resume_from` set) and it resumes from the stuck stage rather than re-running from scratch.
 
-> Note: the `coding` agent (`agents/coding/agent.py`) replaced the old separate Planner, Builder and Debugger agents — it plans, edits, runs commands and fixes failures in one reactive tool loop. Those agents no longer exist. (`utils/capabilities.py` still has `planner`/`builder`/`debugger` rows and `pipeline_executor` still has a `builder` failure branch; nothing routes to them.)
+> Note: the `coding` agent (`agents/coding/agent.py`) replaced the old separate Planner, Builder and Debugger agents — it plans, edits, runs commands and fixes failures in one reactive tool loop. Those agents no longer exist. Their leftover code paths were removed; only the old `plans`/`debug_reports` tables remain for existing databases.
 
 A task can pin its routing by including a `Pipeline type: <name>` line anywhere in the description (case-insensitive). When `<name>` is a known template, the router skips its LLM call and uses that template directly. Useful when you know exactly which pipeline you want and don't want the router LLM to second-guess you.
 
@@ -435,7 +435,7 @@ Keyless DuckDuckGo backend (pluggable via `WEB_SEARCH_PROVIDER`) so agents can D
 | `pipelines` | Routed pipeline definitions per task |
 | `audit_log` | Capability use and violation log |
 | `memories` | Semantic/episodic learnings extracted from completed pipelines |
-| `memory_summaries` | Condensed summaries of older memory batches |
+| `memory_summaries` | Legacy, unused (summarization was removed: it deleted the memories it summarized) |
 | `scheduled_tasks` | Cron/interval/once schedules with task templates |
 | `risk_rules` | Approval-gate patterns for dangerous commands |
 | `workspace_files` | Tracks pre-existing vs. agent-created files per task |
