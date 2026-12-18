@@ -342,7 +342,7 @@ Given a task description, classify it into the most appropriate pipeline type AN
 list the resource capabilities the task requires.
 
 Available pipeline types:
-- full_sdlc: Full software development lifecycle (spec -> plan -> build -> review -> test -> debug). Use for any task that requires writing new code or building a software project.
+- full_sdlc: Full software development lifecycle (spec -> plan -> build -> review -> test -> verify). Use when requirements are vague, high-level or open-ended and need a spec first, or for larger multi-component projects where a formal code review pays off.
 - research_quick: Simple factual / explanatory queries — explain, summarise, answer a question, tell me about X. Single-shot, FAST model, result cached. Use when the answer is likely in training data or a single web source. This also covers codebase questions whose sole deliverable is a short markdown summary and where hallucinating a gap would be obvious.
 - research_deep: Deep investigation where accuracy matters more than speed. Two-stage pipeline: investigator uses tools to collect tagged evidence, synthesizer structures only what was verified. Use for: gap analyses, before/after comparisons, "does X have tests?", multi-file / multi-repo investigations, dependency audits, or any query where an unsupported assumption would be harmful. The synthesizer will explicitly acknowledge gaps rather than fill them with plausible-sounding text.
 - spec_only: Generate a product specification only. Use when the task explicitly asks for requirements, user stories, or a spec document without building anything.
@@ -350,8 +350,8 @@ Available pipeline types:
 - review_deep: Multi-stage evidence-gathering review (plan → collect → synthesize). Use when the task description contains words like "validate", "behavioral equivalence", "no logical change", "exhaustive", "field-by-field", "byte-level", "prove safe", "library upgrade", "dependency bump", "config schema migration", or when the task explicitly points at a local repo path AND asks for non-trivial verification. Also use when the user has previously pushed back on a `review_only` outcome.
 - test_design: List test cases for existing code WITHOUT running them. Use when the task asks for "test cases", "test scenarios", "test plan", "list of tests to write", or any analysis-of-tests-needed without execution. The output is a structured list of cases (name, target, scenario, priority, expected outcome).
 - qa_only: Write and RUN tests for existing code. Use when the task asks to test, validate, execute, or run test cases against code that already exists. If the user only wants the LIST of test cases (no running), use test_design instead.
-- plan_and_build: Plan and build code without review or testing. Use for quick prototypes or throwaway scripts.
-- build_and_test: Plan, build, and test code without a formal review step. Use when code quality review is not needed but tests are.
+- plan_and_build: Plan and build code without review or testing. Use ONLY when the user explicitly asks for a quick prototype or throwaway script and wants no tests.
+- build_and_test: Build, test and verify code without a separate spec or review step. The DEFAULT for well-specified coding tasks and bug fixes: when the description already states the requirements precisely (file/function names, signatures, behaviours, edge cases, errors to raise), a PM spec adds nothing and only costs time.
 - productivity: Manage email and calendar. Use when the task involves reading, sending, or drafting emails; checking, creating, updating, or deleting calendar events; or asking about today's schedule.
 - content_create: Draft or publish content (tweets, LinkedIn posts, blog posts, articles). Use when the task involves writing, drafting, or publishing social media content or blog posts.
 - curate: Fetch and summarise content from RSS feeds, YouTube, or URLs. Use for content curation, daily digests, or summarising multiple sources.
@@ -588,6 +588,35 @@ def _derive_required_resources(description: str) -> set:
     return set()
 
 
+_VERIFICATION_ASK_RE = re.compile(
+    r"\b(?:tests?|tested|testing|pytest|acceptance criteria|must|raises?|edge cases?)\b"
+)
+# "no tests needed", "without any unit tests", "don't write tests", "skip the tests"
+_NO_TESTS_RE = re.compile(
+    r"\b(?:no|without|skip|don'?t|do not|doesn'?t|does not|not)\s+"
+    r"(?:(?:need|want|require|write|add|include|bother|with|any|the|unit|to|be)\s+)*"
+    r"(?:tests?|tested|testing)\b"
+)
+
+
+def _enforce_verification(defn: PipelineDefinition, description: str) -> PipelineDefinition:
+    """Never skip verification when the task asks for it.
+
+    plan_and_build has no QA and no verifier. Benchmarking showed the router
+    choosing it for a precisely specified task that asked for tests; it passed,
+    but only by luck. A task that mentions tests or states requirements gets
+    build_and_test instead.
+    """
+    if defn.pipeline_type != "plan_and_build":
+        return defn
+    d = _NO_TESTS_RE.sub(" ", description.lower().replace("\u2019", "'"))
+    if _VERIFICATION_ASK_RE.search(d):
+        logger.info("Verification guard: task asks for tests/requirements — "
+                    "upgrading 'plan_and_build' to 'build_and_test'")
+        return PIPELINE_TEMPLATES["build_and_test"]
+    return defn
+
+
 def _enforce_code_intent(defn: PipelineDefinition, description: str) -> PipelineDefinition:
     """Path-independent guard: if the deliverable is changed code but the chosen
     pipeline can't satisfy workspace_write/shell_exec, upgrade to a build pipeline.
@@ -677,6 +706,7 @@ def route_task(task: dict, model: str = None) -> PipelineDefinition:
 
         logger.info(f"Routed task '{description[:80]}' -> {pipeline_type} ({reasoning})")
         chosen = _enforce_code_intent(PIPELINE_TEMPLATES[pipeline_type], description)
+        chosen = _enforce_verification(chosen, description)
         return _gate_decompose(chosen, task)
 
     except PipelineMismatch:
@@ -693,4 +723,5 @@ def route_task(task: dict, model: str = None) -> PipelineDefinition:
             f"({fallback.pipeline_type}): {e}"
         )
         fallback = _enforce_code_intent(fallback, description)
+        fallback = _enforce_verification(fallback, description)
         return _gate_decompose(fallback, task)
