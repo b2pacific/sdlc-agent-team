@@ -39,7 +39,7 @@ def _run_hidden(ws, task_id):
 
 
 def test_tasks_present():
-    assert len(TASK_IDS) >= 6
+    assert len(TASK_IDS) >= 9
     for t in TASK_IDS:
         spec = json.load(open(os.path.join(TASKS, t, "task.json")))
         assert spec["id"] == t and spec["description"] and spec["difficulty"]
@@ -58,9 +58,14 @@ def test_hidden_tests_fail_on_starting_point(tmp_path, task_id):
     assert r["passed"] < r["total"] or r["total"] == 0 or r["error"], r
 
 
-def test_seed_tests_still_pass_on_reference(tmp_path):
-    """inventory_feature's existing tests must keep passing (the task says so)."""
-    ws = _workspace(tmp_path, "inventory_feature", with_reference=True)
+SEEDS_WITH_TESTS = [t for t in TASK_IDS if os.path.isdir(os.path.join(TASKS, t, "seed", "tests"))]
+
+
+@pytest.mark.parametrize("with_reference", [False, True])
+@pytest.mark.parametrize("task_id", SEEDS_WITH_TESTS)
+def test_seed_tests_pass_before_and_after_reference(tmp_path, task_id, with_reference):
+    """The specs say existing tests must keep working, so they must work to begin with."""
+    ws = _workspace(tmp_path, task_id, with_reference)
     r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests"],
                        cwd=ws, capture_output=True, text=True)
     assert r.returncode == 0, r.stdout + r.stderr

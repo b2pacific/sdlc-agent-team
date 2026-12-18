@@ -187,6 +187,11 @@ def test_code_intent_guard_leaves_research_alone(desc):
     ("Create flatten.py with flatten(d). Include pytest tests.", "build_and_test"),
     ("Parser must raise ValueError on bad input", "build_and_test"),
     ("Hack together a throwaway script that prints the date", "plan_and_build"),
+    ("Quick throwaway script to rename my files, no tests needed", "plan_and_build"),
+    ("Quick prototype, don\u2019t write any unit tests", "plan_and_build"),
+    ("Throwaway script that prints the latest news", "plan_and_build"),
+    ("Throwaway script, no tests, but it must reject bad input", "build_and_test"),
+    ("Prototype a parser and write unit tests", "build_and_test"),
 ])
 def test_verification_guard(desc, expected):
     from orchestrator.router import PIPELINE_TEMPLATES, _enforce_verification

@@ -588,8 +588,14 @@ def _derive_required_resources(description: str) -> set:
     return set()
 
 
-_VERIFICATION_ASKS = (
-    "test", "pytest", "acceptance criteria", " must ", "raises", "raise ", "edge case",
+_VERIFICATION_ASK_RE = re.compile(
+    r"\b(?:tests?|tested|testing|pytest|acceptance criteria|must|raises?|edge cases?)\b"
+)
+# "no tests needed", "without any unit tests", "don't write tests", "skip the tests"
+_NO_TESTS_RE = re.compile(
+    r"\b(?:no|without|skip|don'?t|do not|doesn'?t|does not|not)\s+"
+    r"(?:(?:need|want|require|write|add|include|bother|with|any|the|unit|to|be)\s+)*"
+    r"(?:tests?|tested|testing)\b"
 )
 
 
@@ -603,8 +609,8 @@ def _enforce_verification(defn: PipelineDefinition, description: str) -> Pipelin
     """
     if defn.pipeline_type != "plan_and_build":
         return defn
-    d = f" {description.lower()} "
-    if any(k in d for k in _VERIFICATION_ASKS):
+    d = _NO_TESTS_RE.sub(" ", description.lower().replace("\u2019", "'"))
+    if _VERIFICATION_ASK_RE.search(d):
         logger.info("Verification guard: task asks for tests/requirements — "
                     "upgrading 'plan_and_build' to 'build_and_test'")
         return PIPELINE_TEMPLATES["build_and_test"]

@@ -229,14 +229,14 @@ def _report(results: list[dict], run_dir: str, model: str) -> str:
                 f"| {system} | {a['fully_solved']}/{a['tasks']} | {a['tests_passed']}/{a['tests_total']} "
                 f"| ${a['cost']:.2f} | {a['wall']:.0f}s | {a['human']} |")
     lines += ["", "## Per task", "",
-              "| Task | Difficulty | System | Hidden tests | Status | Cost | Wall |",
-              "|---|---|---|---|---|---|---|"]
+              "| Task | Difficulty | System | Pipeline | Hidden tests | Status | Cost | Wall |",
+              "|---|---|---|---|---|---|---|---|"]
     for r in results:
         s = r["score"]
         mark = "⚠️ invalid (usage limit)" if r.get("invalid") else (
             "✅" if s["passed"] == r["expected"] else "❌")
         lines.append(
-            f"| {r['task']} | {r['difficulty']} | {r['system']} | {mark} {s['passed']}/{r['expected']} "
+            f"| {r['task']} | {r['difficulty']} | {r['system']} | {r['meta'].get('pipeline') or '—'} | {mark} {s['passed']}/{r['expected']} "
             f"| {r['meta']['status']} | ${r['meta']['cost_usd']:.2f} | {r['wall_s']:.0f}s |")
     failures = [r for r in results if r["score"]["passed"] != r["expected"]]
     if failures:
