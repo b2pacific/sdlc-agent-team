@@ -374,8 +374,12 @@ class TestScrubbedEnv:
     def test_verifier_shell_is_scrubbed(self, tmp_path, monkeypatch):
         from utils.step_executor import run_shell
         monkeypatch.setenv("GITHUB_TOKEN", "ghp_shouldnotleak")
-        res = run_shell("echo ${GITHUB_TOKEN:-none}", cwd=str(tmp_path))
-        assert res.stdout.strip() == "none"
+        if os.name == "nt":  # cmd.exe prints an unset %VAR% literally
+            res = run_shell("echo %GITHUB_TOKEN%", cwd=str(tmp_path))
+            assert res.stdout.strip() == "%GITHUB_TOKEN%"
+        else:
+            res = run_shell("echo ${GITHUB_TOKEN:-none}", cwd=str(tmp_path))
+            assert res.stdout.strip() == "none"
 
     def test_credentialed_git_env_disables_hooks(self):
         from agents.coding.git_manager import _git_env
@@ -443,7 +447,8 @@ class TestChatAuth:
         monkeypatch.setattr(auth, "SECRET_FILE", str(tmp_path / ".chat_secret"))
         first = auth.chat_secret()
         assert len(first) >= 32
-        assert oct(os.stat(tmp_path / ".chat_secret").st_mode & 0o777) == "0o600"
+        if os.name != "nt":  # Windows uses ACLs, not mode bits
+            assert oct(os.stat(tmp_path / ".chat_secret").st_mode & 0o777) == "0o600"
         monkeypatch.setattr(auth, "_cached", None)
         assert auth.chat_secret() == first
 
@@ -458,7 +463,9 @@ class TestChatAuth:
         ws = _FakeWS(headers)
         asyncio.run(websocket_endpoint(ws, token=token))
         assert ws.closed_with == code
-        assert not ws.accepted
+        # 4401 is accepted first so the code reaches the browser (a close during
+        # the handshake shows up as 1006 and the page can't ask for a password).
+        assert ws.accepted is (code == 4401)
 
     def test_http_api_always_requires_bearer(self):
         from fastapi import HTTPException

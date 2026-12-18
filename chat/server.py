@@ -10,6 +10,7 @@ Endpoints:
   GET  /conversations/{session_id}  — message history for a session
   WS   /ws                          — bidirectional real-time channel
 """
+import asyncio
 import json
 import logging
 import os
@@ -99,7 +100,6 @@ _db: Optional[DatabaseManager] = None
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global _event_loop, _db
-    import asyncio
     _event_loop = asyncio.get_running_loop()
     initialize_db(DB_PATH)
     _db = DatabaseManager(DB_PATH)
@@ -180,7 +180,7 @@ async def index():
 async def chat(req: ChatRequest, _: None = Depends(_require_auth)):
     db = _get_db()
     agent = _get_chat_agent(db)
-    result = agent.handle_message(req.message, session_id=req.session_id)
+    result = await asyncio.to_thread(agent.handle_message, req.message, session_id=req.session_id)
 
     # Notify WebSocket clients about any created tasks
     for task_id in result.get("tasks_created", []):
@@ -211,23 +211,60 @@ async def get_task_status(task_id: str, _: None = Depends(_require_auth)):
     }
 
 
+def _pending_approval(db: DatabaseManager, approval_id, task_id: Optional[str]) -> dict:
+    """Return the approval row if it exists, is pending and (when given) belongs
+    to *task_id*. Raises LookupError / ValueError otherwise. Shared by the HTTP
+    routes and the WebSocket so both apply the same checks."""
+    try:
+        approval_id = int(approval_id)
+    except (TypeError, ValueError):
+        raise ValueError("approval id must be an integer")
+    approval = db.get_approval(approval_id)
+    if not approval:
+        raise LookupError("Approval not found")
+    if task_id is not None and approval["task_id"] != task_id:
+        raise ValueError("Approval task_id mismatch")
+    if approval["status"] != "pending":
+        raise ValueError("Approval already resolved")
+    return approval
+
+
+def _resolve_approval(db: DatabaseManager, approval_id, approved: bool,
+                      task_id: Optional[str] = None) -> str:
+    approval = _pending_approval(db, approval_id, task_id)
+    from utils.approval_gate import resolve_approval
+    new_status = "approved" if approved is True else "rejected"
+    db.update_approval_status(approval["id"], new_status)
+    resolve_approval(approval["id"], approved is True)
+    return new_status
+
+
+def _answer_clarification(db: DatabaseManager, clarification_id, answer: str,
+                          task_id: Optional[str] = None) -> bool:
+    """Record the answer, unblock a waiting thread, re-queue an escalated task.
+    Returns whether the task was resumed."""
+    approval = _pending_approval(db, clarification_id, task_id)
+    from utils.clarification_gate import resolve_clarification
+    from utils.escalation import resume_escalated_task
+    db.update_approval_status(approval["id"], "answered")
+    db.save_clarification_answer(approval["id"], answer)
+    resolve_clarification(approval["id"], answer)
+    if not approval.get("task_id"):
+        return False
+    return resume_escalated_task(approval["task_id"], answer, db)
+
+
+def _http_error(e: Exception) -> HTTPException:
+    return HTTPException(status_code=404 if isinstance(e, LookupError) else 400,
+                         detail=str(e))
+
+
 @app.post("/tasks/{task_id}/approve")
 async def approve_task(task_id: str, req: ApprovalRequest, _: None = Depends(_require_auth)):
-    db = _get_db()
-    approval = db.get_approval(req.approval_id)
-    if not approval:
-        raise HTTPException(status_code=404, detail="Approval not found")
-    if approval["task_id"] != task_id:
-        raise HTTPException(status_code=400, detail="Approval task_id mismatch")
-    if approval["status"] != "pending":
-        raise HTTPException(status_code=400, detail="Approval already resolved")
-
-    # Import here to avoid circular imports at module level
-    from utils.approval_gate import resolve_approval
-    new_status = "approved" if req.approved else "rejected"
-    db.update_approval_status(req.approval_id, new_status)
-    resolve_approval(req.approval_id, req.approved)
-
+    try:
+        new_status = _resolve_approval(_get_db(), req.approval_id, req.approved, task_id)
+    except (LookupError, ValueError) as e:
+        raise _http_error(e)
     return {"approval_id": req.approval_id, "status": new_status}
 
 
@@ -254,23 +291,10 @@ async def pending_approvals(_: None = Depends(_require_auth)):
 
 @app.post("/tasks/{task_id}/clarify")
 async def clarify_task(task_id: str, req: ClarificationResponse, _: None = Depends(_require_auth)):
-    db = _get_db()
-    approval = db.get_approval(req.clarification_id)
-    if not approval:
-        raise HTTPException(status_code=404, detail="Clarification not found")
-    if approval["task_id"] != task_id:
-        raise HTTPException(status_code=400, detail="Clarification task_id mismatch")
-    if approval["status"] != "pending":
-        raise HTTPException(status_code=400, detail="Clarification already resolved")
-
-    from utils.clarification_gate import resolve_clarification
-    db.update_approval_status(req.clarification_id, "answered")
-    db.save_clarification_answer(req.clarification_id, req.answer)
-    # Unblock any thread parked on the gate (blocking clarifications), and
-    # re-queue the task if this was a non-blocking escalation (needs_input).
-    resolve_clarification(req.clarification_id, req.answer)
-    from utils.escalation import resume_escalated_task
-    resumed = resume_escalated_task(task_id, req.answer, db)
+    try:
+        resumed = _answer_clarification(_get_db(), req.clarification_id, req.answer, task_id)
+    except (LookupError, ValueError) as e:
+        raise _http_error(e)
     return {"clarification_id": req.clarification_id, "status": "answered",
             "resumed": resumed}
 
@@ -289,14 +313,29 @@ async def task_message(task_id: str, req: TaskMessageRequest,
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
     agent = _get_chat_agent(db)
-    result = agent.handle_message(
-        req.message, session_id=req.session_id, task_id=task_id,
+    result = await asyncio.to_thread(
+        agent.handle_message, req.message, session_id=req.session_id, task_id=task_id,
     )
     return {
         "task_id": task_id,
         "response": result.get("response", ""),
         "tasks_created": result.get("tasks_created", []),
     }
+
+
+def _pending_inbox_by_task(db: DatabaseManager) -> dict[str, list]:
+    """Unread steering notes of every task that has not finished, so per-task
+    threads in the UI re-hydrate after a refresh. Uses the same status list
+    as the orphan sweep, so a new stage can't be forgotten here."""
+    from db.manager import _runtime_in_progress_statuses
+    statuses = set(_runtime_in_progress_statuses()) | {"pending", "needs_input"}
+    by_task: dict[str, list] = {}
+    for status in sorted(statuses):
+        for t in db.get_tasks_by_status(status):
+            msgs = db.list_pending_inbox(t["task_id"])
+            if msgs:
+                by_task[t["task_id"]] = msgs
+    return by_task
 
 
 # ---------------------------------------------------------------------------
@@ -316,6 +355,9 @@ async def websocket_endpoint(websocket: WebSocket, token: str = Query(default=""
         await websocket.close(code=4403)
         return
     if not check_secret(token):
+        # Accept first: closing during the handshake reaches the browser as a
+        # plain 1006, so the page could never tell "password needed" apart.
+        await websocket.accept()
         await websocket.close(code=4401)
         return
     await websocket.accept()
@@ -345,18 +387,7 @@ async def websocket_endpoint(websocket: WebSocket, token: str = Query(default=""
 
     # Send pending task-inbox messages on connect so per-task threads
     # in the UI re-hydrate after a refresh. Groups by task_id.
-    inbox_by_task: dict[str, list] = {}
-    # Cheap: only rehydrate for non-terminal tasks (running, pending).
-    _ACTIVE_STATUSES = (
-        "pending", "spec_generation", "planning", "building", "reviewing",
-        "designing_tests", "qa_running", "debugging", "researching",
-        "briefing", "knowledge_ingesting", "knowledge_querying",
-    )
-    for status in _ACTIVE_STATUSES:
-        for t in db.get_tasks_by_status(status):
-            pending_msgs = db.list_pending_inbox(t["task_id"])
-            if pending_msgs:
-                inbox_by_task[t["task_id"]] = pending_msgs
+    inbox_by_task = _pending_inbox_by_task(db)
     if inbox_by_task:
         await websocket.send_text(json.dumps({
             "type": "pending_task_inbox",
@@ -377,7 +408,7 @@ async def websocket_endpoint(websocket: WebSocket, token: str = Query(default=""
             if msg_type == "chat":
                 message = data.get("message", "")
                 session_id = data.get("session_id", "default")
-                result = agent.handle_message(message, session_id=session_id)
+                result = await asyncio.to_thread(agent.handle_message, message, session_id=session_id)
 
                 # Notify about created tasks
                 for task_id in result.get("tasks_created", []):
@@ -396,12 +427,14 @@ async def websocket_endpoint(websocket: WebSocket, token: str = Query(default=""
 
             elif msg_type == "approve":
                 approval_id = data.get("approval_id")
-                approved = data.get("approved", False)
                 if approval_id is not None:
-                    from utils.approval_gate import resolve_approval
-                    new_status = "approved" if approved else "rejected"
-                    db.update_approval_status(approval_id, new_status)
-                    resolve_approval(approval_id, approved)
+                    try:
+                        new_status = _resolve_approval(
+                            db, approval_id, data.get("approved", False) is True,
+                        )
+                    except (LookupError, ValueError) as e:
+                        await websocket.send_text(json.dumps({"type": "error", "detail": str(e)}))
+                        continue
                     await websocket.send_text(json.dumps({
                         "type": "approval_resolved",
                         "approval_id": approval_id,
@@ -412,15 +445,11 @@ async def websocket_endpoint(websocket: WebSocket, token: str = Query(default=""
                 clarification_id = data.get("clarification_id")
                 answer = data.get("answer", "")
                 if clarification_id is not None:
-                    from utils.clarification_gate import resolve_clarification
-                    approval = db.get_approval(clarification_id)
-                    db.update_approval_status(clarification_id, "answered")
-                    db.save_clarification_answer(clarification_id, answer)
-                    resolve_clarification(clarification_id, answer)
-                    resumed = False
-                    if approval and approval.get("task_id"):
-                        from utils.escalation import resume_escalated_task
-                        resumed = resume_escalated_task(approval["task_id"], answer, db)
+                    try:
+                        resumed = _answer_clarification(db, clarification_id, answer)
+                    except (LookupError, ValueError) as e:
+                        await websocket.send_text(json.dumps({"type": "error", "detail": str(e)}))
+                        continue
                     await websocket.send_text(json.dumps({
                         "type": "clarification_resolved",
                         "clarification_id": clarification_id,
@@ -449,8 +478,8 @@ async def websocket_endpoint(websocket: WebSocket, token: str = Query(default=""
                     continue
                 # Reply to this socket only; steering broadcasts are emitted
                 # separately by the chat agent's notify_steering_queued helper.
-                result = agent.handle_message(
-                    message, session_id=session_id, task_id=t_task_id,
+                result = await asyncio.to_thread(
+                    agent.handle_message, message, session_id=session_id, task_id=t_task_id,
                 )
                 await websocket.send_text(json.dumps({
                     "type": "task_message_response",
@@ -471,72 +500,35 @@ async def websocket_endpoint(websocket: WebSocket, token: str = Query(default=""
 # Utility: push notification to WebSocket clients (called from pipeline threads)
 # ---------------------------------------------------------------------------
 
-def notify_task_update(task_id: str, status: str, extra: dict = None):
-    """Push a task status update to all connected WebSocket clients."""
-    import asyncio
-    payload = {"type": "task_update", "task_id": task_id, "status": status}
-    if extra:
-        payload.update(extra)
+def _push(data: dict) -> None:
+    """Broadcast *data* to every WebSocket client. Safe to call from any
+    thread (pipeline workers, orchestrator); a no-op before the server starts."""
     try:
         if _event_loop and _event_loop.is_running():
-            asyncio.run_coroutine_threadsafe(ws_manager.broadcast(payload), _event_loop)
+            asyncio.run_coroutine_threadsafe(ws_manager.broadcast(data), _event_loop)
     except Exception as e:
-        logger.debug(f"WebSocket notify failed: {e}")
+        logger.debug(f"WebSocket push of {data.get('type')} failed: {e}")
+
+
+def notify_task_update(task_id: str, status: str, extra: dict = None):
+    _push({"type": "task_update", "task_id": task_id, "status": status, **(extra or {})})
 
 
 def notify_approval_request(approval_id: int, task_id: str, agent: str,
                              action_type: str, description: str, payload: dict = None):
-    """Push an approval request to all connected WebSocket clients."""
-    import asyncio
-    data = {
-        "type": "approval_request",
-        "approval_id": approval_id,
-        "task_id": task_id,
-        "agent": agent,
-        "action_type": action_type,
-        "description": description,
-        "payload": payload or {},
-    }
-    try:
-        if _event_loop and _event_loop.is_running():
-            asyncio.run_coroutine_threadsafe(ws_manager.broadcast(data), _event_loop)
-    except Exception as e:
-        logger.debug(f"WebSocket approval notify failed: {e}")
+    _push({"type": "approval_request", "approval_id": approval_id, "task_id": task_id,
+           "agent": agent, "action_type": action_type, "description": description,
+           "payload": payload or {}})
 
 
 def notify_clarification_request(clarification_id: int, task_id: str, agent: str,
                                   question: str, choices: list = None):
-    """Push a clarification request to all connected WebSocket clients (called from pipeline threads)."""
-    import asyncio
-    data = {
-        "type": "clarification_request",
-        "clarification_id": clarification_id,
-        "task_id": task_id,
-        "agent": agent,
-        "question": question,
-        "choices": choices or [],
-    }
-    try:
-        if _event_loop and _event_loop.is_running():
-            asyncio.run_coroutine_threadsafe(ws_manager.broadcast(data), _event_loop)
-    except Exception as e:
-        logger.debug(f"WebSocket clarification notify failed: {e}")
+    _push({"type": "clarification_request", "clarification_id": clarification_id,
+           "task_id": task_id, "agent": agent, "question": question,
+           "choices": choices or []})
 
 
 def notify_monitor_alert(alert_id: str, monitor_name: str, content: str,
                           severity: str = "info", fired_at: str = ""):
-    """Push a monitor alert to all connected WebSocket clients (called from orchestrator thread)."""
-    import asyncio
-    data = {
-        "type": "monitor_alert",
-        "alert_id": alert_id,
-        "monitor_name": monitor_name,
-        "content": content,
-        "severity": severity,
-        "fired_at": fired_at,
-    }
-    try:
-        if _event_loop and _event_loop.is_running():
-            asyncio.run_coroutine_threadsafe(ws_manager.broadcast(data), _event_loop)
-    except Exception as e:
-        logger.debug(f"WebSocket monitor alert notify failed: {e}")
+    _push({"type": "monitor_alert", "alert_id": alert_id, "monitor_name": monitor_name,
+           "content": content, "severity": severity, "fired_at": fired_at})

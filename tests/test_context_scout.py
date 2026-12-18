@@ -7,6 +7,7 @@ context_recall injection helper, and the flag-gated router prepend (on/off).
 from __future__ import annotations
 
 import importlib
+import json
 import os
 
 import pytest
@@ -108,7 +109,7 @@ class TestRun:
         repo = _git_repo(str(tmp_path), "target-svc")
         raw = (
             '{"summary":"found it","located_repos":'
-            f'[{{"name":"target-svc","path":"{repo}","source":"local"}}],'
+            f'[{{"name":"target-svc","path":{json.dumps(repo)},"source":"local"}}],'
             '"key_files":[],"external_docs":[],"open_questions":[],"workspace_path":null}'
         )
         monkeypatch.setattr(sc, "run_with_tools", lambda *a, **k: raw)
@@ -128,7 +129,7 @@ class TestRun:
     def test_never_overwrites_explicit_workspace(self, tmp_path, monkeypatch):
         import agents.context_scout.agent as sc
         repo = _git_repo(str(tmp_path), "svc")
-        raw = (f'{{"located_repos":[{{"name":"svc","path":"{repo}"}}],'
+        raw = (f'{{"located_repos":[{{"name":"svc","path":{json.dumps(repo)}}}],'
                '"summary":"","key_files":[],"external_docs":[],"open_questions":[]}}')
         monkeypatch.setattr(sc, "run_with_tools", lambda *a, **k: raw)
 

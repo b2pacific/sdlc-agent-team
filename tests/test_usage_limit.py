@@ -35,6 +35,19 @@ class TestDetection:
     def test_not_confused_with_answers(self, text):
         assert not usage_pause.looks_like_usage_limit(text)
 
+    @pytest.mark.parametrize("sdk_error", ["rate_limit", "error"])
+    def test_usage_limit_wins_over_sdk_error_code(self, sdk_error):
+        from utils.llm_client import check_result_text, LlmUsageLimitError
+        with pytest.raises(LlmUsageLimitError):
+            check_result_text(REAL_MSG, sdk_error)
+        assert usage_pause.is_paused()
+
+    def test_other_sdk_errors_do_not_pause(self):
+        from utils.llm_client import check_result_text, LlmRateLimitError
+        with pytest.raises(LlmRateLimitError):
+            check_result_text("Too many requests", "rate_limit")
+        assert not usage_pause.is_paused()
+
     def test_check_result_text_raises_and_trips(self):
         from utils.llm_client import check_result_text, LlmUsageLimitError
         with pytest.raises(LlmUsageLimitError):

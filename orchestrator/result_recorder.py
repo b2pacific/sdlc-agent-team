@@ -8,10 +8,9 @@ from utils.capabilities import enforce_capability, CapabilityViolation
 logger = logging.getLogger(__name__)
 
 _WRITE_RESOURCE = {
-    "pm": "spec", "planner": "plans", "builder": "workspace", "coding": "workspace",
+    "pm": "spec", "coding": "workspace",
     "reviewer": "reviews",
     "test_designer": "test_designs", "qa": "qa_reports",
-    "debugger": "workspace",
     "evidence_collector": "artifacts",
     "review_synthesizer": "reviews",
 }
@@ -25,8 +24,8 @@ class ResultRecorder:
 
     def record(self, agent_name: str, result, task_id: str, ctx) -> None:
         from utils.result_types import (
-            SpecResult, PlanResult, BuildResult, CodingResult, ReviewResult,
-            QAResult, TestDesignResult, DebugResult,
+            SpecResult, CodingResult, ReviewResult,
+            QAResult, TestDesignResult,
             ProductivityResult, ContentResult,
             EvidenceBundle,
             BriefingResult, KnowledgeIngestResult, KnowledgeQueryResult,
@@ -44,20 +43,6 @@ class ResultRecorder:
 
         if agent_name == "pm" and isinstance(result, SpecResult):
             self._db.update_task_spec(task_id, result.raw)
-
-        elif agent_name == "planner" and isinstance(result, PlanResult):
-            ctx.plan_id = self._db.create_plan(task_id, result.steps)
-
-        elif agent_name == "builder" and isinstance(result, BuildResult):
-            if ctx.plan_id is not None:
-                ctx.build_id = self._db.create_build(task_id, ctx.plan_id)
-                self._db.update_build(
-                    ctx.build_id,
-                    status="completed" if result.success else "failed",
-                    completed_steps_json=json.dumps(result.completed_steps),
-                    error=result.error,
-                    failed_step=result.failed_step,
-                )
 
         elif agent_name == "coding" and isinstance(result, CodingResult):
             # The unified coding agent has no separate plan row, so record the
@@ -111,11 +96,6 @@ class ResultRecorder:
             )
             if result.test_cases:
                 self._db.save_test_cases(report_id, task_id, result.test_cases)
-
-        elif agent_name == "debugger" and isinstance(result, DebugResult):
-            qa_report = self._db.get_latest_qa_report(task_id)
-            qa_id = qa_report["id"] if qa_report else 0
-            self._db.create_debug_report(task_id, qa_id, result.patch_plan)
 
         elif isinstance(result, (ProductivityResult, ContentResult)):
             self._db.save_agent_result(task_id, agent_name, result.model_dump())

@@ -17,12 +17,19 @@ TOOL_GROUPS: dict[str, list[str]] = {
         "summarize_url",
         "web_search",
     ],
+    # Workspace tools are defined in utils/workspace_tools.py and gated there
+    # by WorkspaceToolRunner (see workspace_tools_for): read needs `workspace`
+    # in can_read, write needs `workspace` in can_write, and the shell tools
+    # need the `shell_exec` capability. Reading never implies running commands.
     "workspace_read": [
-        # Defined in utils/workspace_tools.py — WORKSPACE_TOOL_DEFINITIONS.
-        # Listed here so any agent whose can_read includes "workspace" picks
-        # them up via AgentCapabilities.tools() without an extra wiring step.
         "read_workspace_file",
+    ],
+    "workspace_write": [
+        "write_workspace_file",
+    ],
+    "workspace_exec": [
         "run_workspace_command",
+        "run_command",
     ],
     "dep_read": [
         "resolve_dependency",
@@ -48,6 +55,7 @@ CAPABILITY_TOOL_MAP: dict[str, list[str]] = {
     "external": ["github_read", "web_read"],
     "github_review": ["github_write"],
     "workspace": ["workspace_read"],
+    "shell_exec": ["workspace_exec"],
     "dependency_resolver": ["dep_read"],
     "local_files": ["local_fs_read"],
     "local_files_write": ["local_fs_write"],

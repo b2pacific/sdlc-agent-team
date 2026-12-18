@@ -11,9 +11,9 @@ from config import (
     REFLECTION_INTERVAL, SCHEDULER_ENABLED, MONITOR_CHECK_INTERVAL, KNOWLEDGE_DIR,
     MEMORY_SUCCESS_BOOST, MEMORY_FAILURE_DECAY,
     AUDIT_ANALYSIS_INTERVAL, AUDIT_RULE_APPROVAL_THRESHOLD, AUDIT_MIN_TRIGGER_COUNT,
-    TASK_STALE_TIMEOUT, COMPARISON_ENABLED, SELF_MONITOR_INTERVAL,
+    COMPARISON_ENABLED, SELF_MONITOR_INTERVAL, TASK_STALE_TIMEOUT,
 )
-from db.manager import DatabaseManager
+from db.manager import DatabaseManager, is_valid_task_id
 from utils.result_types import ResearchNeeded
 from utils.capabilities import can_trigger_research
 from utils.contracts import filter_context
@@ -145,12 +145,17 @@ class Orchestrator:
         self._reflections_since_audit = 0
         self._reflection_lock = threading.Lock()
         self._last_monitor_check: float = 0.0
+        self._monitor_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="monitor")
+        self._monitor_future = None
         self._last_self_monitor_check: float = 0.0
 
     def start(self):
         stale = self.db.reset_stale_tasks(wipe_workspace_fn=self._wipe_workspace)
         if stale:
             logger.warning("Recovered %d stale task(s) from previous run: %s", len(stale), stale)
+        expired = self.db.expire_stale_approvals()
+        if expired:
+            logger.warning("Expired %d approval request(s) left by the previous run", expired)
         self.db.ensure_system_monitor()  # reserved row self-monitor alerts hang off
         from utils import sandbox
         sandbox.log_startup_status()
@@ -171,6 +176,7 @@ class Orchestrator:
         except KeyboardInterrupt:
             logger.info("Orchestrator shutting down...")
             self._pool.shutdown(wait=True)
+            self._monitor_pool.shutdown(wait=False, cancel_futures=True)
 
     # -------------------------------------------------------------------------
     # Task ingestion
@@ -195,6 +201,12 @@ class Orchestrator:
             description = data.get("description")
             if not task_id or not description:
                 logger.warning(f"Skipping malformed task file {fname}")
+                continue
+            if not is_valid_task_id(task_id):
+                logger.warning(
+                    f"Skipping task file {fname}: task_id {task_id!r} must use only "
+                    f"letters, digits, '.', '_' or '-' and start with a letter or digit"
+                )
                 continue
 
             if self.db.task_exists(task_id):
@@ -527,6 +539,7 @@ class Orchestrator:
                 except Exception as cb_err:
                     logger.debug(f"on_status_change callback failed for {task_id}: {cb_err}")
         finally:
+            self._stop_sandbox_processes(task_id)
             # Post-pipeline: extract memories and optionally run reflection
             self._post_pipeline(task_id)
             with self._active_lock:
@@ -551,9 +564,21 @@ class Orchestrator:
     # -------------------------------------------------------------------------
 
     def _check_monitors(self):
+        """Start a monitor sweep in the background when one is due.
+
+        A sweep fetches every due URL/feed (10 s timeout each) and may call the
+        LLM for custom_query monitors; run inline it would hold up task
+        dispatch for that long. It gets its own single thread so it never
+        takes a task worker, and a sweep still running is never doubled.
+        """
         if time.time() - self._last_monitor_check < MONITOR_CHECK_INTERVAL:
             return
+        if self._monitor_future is not None and not self._monitor_future.done():
+            return
         self._last_monitor_check = time.time()
+        self._monitor_future = self._monitor_pool.submit(self._run_monitor_sweep)
+
+    def _run_monitor_sweep(self):
         try:
             result = self._monitor.run(action="check_all")
             if result.alerts_fired > 0:
@@ -596,10 +621,25 @@ class Orchestrator:
     # Post-pipeline: memory extraction + reflection
     # -------------------------------------------------------------------------
 
+    def _stop_sandbox_processes(self, task_id: str):
+        """A server one task's tests left running must not answer the next
+        task's tests (or hold its port)."""
+        try:
+            from utils import sandbox
+            from utils.workspace import resolve_task_workspace
+            workspace, _ = resolve_task_workspace(self.db.get_task(task_id) or {"task_id": task_id})
+            sandbox.stop_processes(workspace)
+        except Exception as e:
+            logger.debug(f"[{task_id}] could not stop sandbox processes: {e}")
+
     def _post_pipeline(self, task_id: str):
         try:
             task = self.db.get_task(task_id)
             if task is None:
+                return
+            # Paused (needs_input) or re-queued by the tech-lead decider
+            # (pending): the run is not over, so there is nothing to learn yet.
+            if task.get("status") in (TaskStatus.PENDING, TaskStatus.NEEDS_INPUT):
                 return
 
             # Extract memories from this pipeline run
@@ -835,6 +875,12 @@ class Orchestrator:
             logger.debug(f"Reset external workspace for {task_id} ({workspace})")
             return
 
+        # Last line of defence for rows created before task ids were validated:
+        # only ever delete a direct child of WORKSPACE_DIR.
+        from config import WORKSPACE_DIR
+        if os.path.dirname(os.path.realpath(workspace)) != os.path.realpath(WORKSPACE_DIR):
+            logger.error(f"Refusing to wipe {workspace!r}: not a task folder inside {WORKSPACE_DIR}")
+            return
         if os.path.exists(workspace):
             shutil.rmtree(workspace)
             logger.debug(f"Wiped workspace for {task_id}")

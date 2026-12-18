@@ -28,6 +28,13 @@ from utils.tool_runner import tool_runner, _is_module_cache_path
 
 logger = logging.getLogger(__name__)
 
+# The descriptions below name Unix tools, which cmd.exe doesn't have.
+_SHELL_NOTE = (
+    " This is Windows cmd.exe: use dir, type, findstr, copy, move, del, mkdir instead of "
+    "ls, cat, grep, cp, mv, rm, mkdir -p; quote with double quotes only; run venv programs "
+    "as .venv\\Scripts\\python. No bash."
+) if os.name == "nt" else ""
+
 WORKSPACE_TOOL_DEFINITIONS = [
     {
         "type": "function",
@@ -65,7 +72,7 @@ WORKSPACE_TOOL_DEFINITIONS = [
                 "properties": {
                     "command": {
                         "type": "string",
-                        "description": "Shell command to run with cwd=workspace.",
+                        "description": "Shell command to run with cwd=workspace." + _SHELL_NOTE,
                     },
                 },
                 "required": ["command"],
@@ -114,7 +121,7 @@ WORKSPACE_TOOL_DEFINITIONS = [
                 "properties": {
                     "command": {
                         "type": "string",
-                        "description": "Shell command to run with cwd=workspace.",
+                        "description": "Shell command to run with cwd=workspace." + _SHELL_NOTE,
                     },
                 },
                 "required": ["command"],
@@ -125,6 +132,32 @@ WORKSPACE_TOOL_DEFINITIONS = [
 
 # Definitions exposed only to agents that can mutate the workspace (CodingAgent).
 CODING_TOOL_DEFINITIONS = WORKSPACE_TOOL_DEFINITIONS
+
+_ALL_WORKSPACE_TOOLS = frozenset(d["function"]["name"] for d in WORKSPACE_TOOL_DEFINITIONS)
+
+
+def workspace_tools_for(agent) -> frozenset:
+    """Workspace tools *agent* may use, from its capabilities.
+
+    read needs `workspace` in can_read, write needs `workspace` in can_write,
+    the shell tools need `shell_exec`. Outside a pipeline stage (no agent:
+    unit tests, eval scripts) every tool is available, as before.
+    """
+    from utils.capabilities import CAPABILITY_MATRIX
+    from utils.tool_groups import TOOL_GROUPS
+    if not agent:
+        return _ALL_WORKSPACE_TOOLS
+    caps = CAPABILITY_MATRIX.get(agent)
+    if caps is None:
+        return frozenset()
+    names: set = set()
+    if "workspace" in caps.can_read:
+        names.update(TOOL_GROUPS["workspace_read"])
+    if "workspace" in caps.can_write:
+        names.update(TOOL_GROUPS["workspace_write"])
+    if "shell_exec" in caps.can_read | caps.can_write:
+        names.update(TOOL_GROUPS["workspace_exec"])
+    return frozenset(names)
 
 _WORKSPACE_FILE_MAX = 12_000   # chars per read_workspace_file call
 _WORKSPACE_CMD_MAX = 6_000     # chars per run_workspace_command stdout
@@ -174,10 +207,16 @@ class WorkspaceToolRunner:
         self._workspace = workspace
         self._base = base_runner if base_runner is not None else tool_runner
         self._call_log: list[dict] = []
+        stage = get_stage()
+        self._agent = stage.agent if stage else ""
+        self._allowed = workspace_tools_for(self._agent)
 
     @property
     def definitions(self) -> list:
-        return self._base.definitions + WORKSPACE_TOOL_DEFINITIONS
+        return self._base.definitions + [
+            d for d in WORKSPACE_TOOL_DEFINITIONS
+            if d["function"]["name"] in self._allowed
+        ]
 
     @property
     def call_log(self) -> list[dict]:
@@ -201,13 +240,8 @@ class WorkspaceToolRunner:
         }
         self._call_log.append(entry)
 
-    _WORKSPACE_TOOLS = frozenset({
-        "read_workspace_file", "run_workspace_command",
-        "write_workspace_file", "run_command",
-    })
-
     def execute(self, name: str, args: dict) -> dict:
-        if name in self._WORKSPACE_TOOLS and is_cancelled():
+        if name in _ALL_WORKSPACE_TOOLS and is_cancelled():
             # The stage that owns this call blew its wall-clock budget and a
             # retry may already be working in this workspace. Refuse.
             result = {
@@ -217,6 +251,8 @@ class WorkspaceToolRunner:
             }
             self._record(name, args, result)
             return result
+        if name in _ALL_WORKSPACE_TOOLS and name not in self._allowed:
+            return {"error": f"Tool '{name}' is not available to agent '{self._agent}'."}
         if name == "read_workspace_file":
             result = self._read_file(args.get("path", ""))
         elif name == "run_workspace_command":

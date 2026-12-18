@@ -83,7 +83,7 @@ class DeliveryAgent:
         env = get_github_client()._build_gh_env()
         env["GH_PROMPT_DISABLED"] = "1"
         return subprocess.run(["gh"] + args, capture_output=True, text=True,
-                              env=env, timeout=120)
+                              encoding="utf-8", errors="replace", env=env, timeout=120)
 
     @staticmethod
     def _git_local(args: list[str], cwd: str) -> subprocess.CompletedProcess:
@@ -120,7 +120,15 @@ class DeliveryAgent:
         full = f"{owner}/{repo}"
 
         branch = self._git_local(["rev-parse", "--abbrev-ref", "HEAD"], workspace).stdout.strip()
-        default = self._default_branch(full) or "main"
+        default = self._default_branch(full)
+        if not default:
+            # Guessing "main" would let a push land on a differently named
+            # default branch (e.g. develop) whenever `gh` is not logged in.
+            return DeliveryResult(
+                status="error", remote_repo=full, branch=branch,
+                error=f"Could not read the default branch of {full} with `gh` "
+                      f"(is `gh` logged in?); refusing to push without knowing it.",
+            )
         if branch in _PROTECTED or branch == default:
             return DeliveryResult(
                 status="error", remote_repo=full, branch=branch,
@@ -203,7 +211,8 @@ class DeliveryAgent:
             if prs:
                 return prs[0]["url"], int(prs[0]["number"]), None
         body = self._pr_body(task, workspace, qa, ver, base_branch=base)
-        with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False) as f:
+        with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False,
+                                         encoding="utf-8") as f:
             f.write(body)
             body_file = f.name
         try:

@@ -25,9 +25,10 @@ from __future__ import annotations
 import logging
 import os
 import re
-import shlex
 import tempfile
 from dataclasses import dataclass
+
+from utils.risk_checker import _split_command
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +50,14 @@ DEFAULT_RISK_RULES = [
      "SQL DROP TABLE — destructive database operation"),
     ("command_pattern", r"DROP\s+DATABASE",
      "SQL DROP DATABASE — destructive database operation"),
+    # Windows: agent commands run through cmd.exe, where rm/rmdir are not the
+    # usual delete commands. These always ask (no agent-created-file shortcut).
+    ("command_pattern", r"(^|[\s;&|(])(del|erase)\s",
+     "Windows del/erase — may delete pre-existing files"),
+    ("command_pattern", r"(^|[\s;&|(])rd\s",
+     "Windows rd — may delete pre-existing directories"),
+    ("command_pattern", r"\bRemove-Item\b",
+     "PowerShell Remove-Item — may delete pre-existing files"),
 ]
 
 # Patterns of rules that protect against irreversible damage. The audit loop
@@ -102,7 +111,8 @@ _REDIRECT_RE = re.compile(r"(?<![<>])\d*>>?(?!&)\s*([^\s;&|()<>]+)")
 _TEE_RE = re.compile(r"\btee\s+(?:-a\s+|--append\s+)*([^\s;&|()]+)")
 _RM_RE = re.compile(r"(?:^|[\s;&|(`])(rm|rmdir)\s+([^;&|]*)")
 
-_SPECIAL_TARGETS = frozenset({"/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty"})
+_SPECIAL_TARGETS = frozenset({"/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty"}
+                             | ({"nul", "NUL"} if os.name == "nt" else set()))
 
 
 def _allowed_roots(workspace: str) -> list[str]:
@@ -122,6 +132,8 @@ def _resolve(target: str, workspace: str) -> str:
     # Expand ~ and $VARS the way the shell would (against the real env, which
     # still has HOME etc.). An unknown $VAR is left as-is and resolves inside
     # the workspace, which is what the shell would do for an empty prefix too.
+    # Windows normally has no HOME variable, so treat it as ~ everywhere.
+    target = re.sub(r"^\$(HOME\b|\{HOME\})", "~", target)
     target = os.path.expanduser(os.path.expandvars(target))
     if not os.path.isabs(target):
         target = os.path.join(workspace or os.getcwd(), target)
@@ -129,7 +141,10 @@ def _resolve(target: str, workspace: str) -> str:
 
 
 def _inside(path: str, roots: list[str]) -> bool:
-    return any(path == r or path.startswith(r.rstrip(os.sep) + os.sep) for r in roots)
+    # normcase: Windows paths are case-insensitive (no-op elsewhere).
+    path = os.path.normcase(path)
+    return any(path == r or path.startswith(r.rstrip(os.sep) + os.sep)
+               for r in map(os.path.normcase, roots))
 
 
 def _write_targets(command: str) -> list[str]:
@@ -142,9 +157,11 @@ def _rm_targets(command: str) -> list[str]:
     out: list[str] = []
     for m in _RM_RE.finditer(command):
         try:
-            toks = shlex.split(m.group(2))
+            toks = _split_command(m.group(2))
         except ValueError:
             toks = m.group(2).split()
+        if os.name == "nt":  # cmd.exe switches: rmdir /s /q
+            toks = [t for t in toks if not re.fullmatch(r"/[A-Za-z]", t)]
         out.extend(t for t in toks if not t.startswith("-"))
     return out
 
@@ -172,6 +189,12 @@ def _hard_deny(command: str, workspace: str) -> PolicyDecision:
 
 _MUTATING = [
     (re.compile(r"(^|[\s;&|(`])(rm|rmdir|mv|cp|mkdir|touch|chmod|chown|ln|truncate|unlink)\s"),
+     "file-mutating command"),
+    # cmd.exe / PowerShell equivalents, only at the start of a command so that
+    # `findstr del file` is still a read.
+    (re.compile(r"(?:^|[;&|(])\s*(del|erase|rd|md|move|copy|xcopy|robocopy|ren|rename|mklink|"
+                r"Remove-Item|Move-Item|Copy-Item|New-Item|Set-Content|Add-Content|Out-File)\s",
+                re.IGNORECASE),
      "file-mutating command"),
     (re.compile(r"\bsed\s+(-\w*i|--in-place)"), "in-place edit (sed -i)"),
     (re.compile(r"\bperl\s+-\w*i"), "in-place edit (perl -i)"),

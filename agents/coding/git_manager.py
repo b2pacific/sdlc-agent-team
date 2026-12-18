@@ -1,7 +1,6 @@
 from __future__ import annotations
 import logging
 import os
-import shlex
 import subprocess
 import tempfile
 from typing import Optional
@@ -86,19 +85,19 @@ def _local_git_env() -> dict:
 _GIT_TIMEOUT = 120  # seconds — a local git op should never take this long
 
 
-def _run(cmd, cwd=None, env=None):
+def _run(cmd: list, cwd=None, env=None):
     """Run a *local* git command inside the command sandbox.
 
-    ``cmd`` may be a list (preferred: no shell parsing of its arguments) or a
-    string. Local git ops never need credentials, so they always get
+    ``cmd`` is an argument list, never a shell string: commit messages and
+    branch names come from the LLM, and quotes, backticks or $(...) in them must
+    stay plain text. Local git ops never need credentials, so they default to
     ``_local_git_env()`` and run sandboxed: even if something in the repo makes
     git execute a program, it is confined and has no secrets to leak.
     """
     from utils import sandbox
-    command = shlex.join(cmd) if isinstance(cmd, (list, tuple)) else cmd
     try:
         return sandbox.run(
-            command, cwd=cwd or os.getcwd(),
+            cmd, cwd=cwd or os.getcwd(),
             timeout=_GIT_TIMEOUT, env=env if env is not None else _local_git_env(),
             trusted=True,
         )
@@ -145,9 +144,9 @@ def _generate_commit_message(task_id: str, description: str, diff: str) -> str:
 
 def commit_changes(task_id, workspace, branch_name=None, task_description: str = ""):
     env = _local_git_env()
-    _run("git add -A", cwd=workspace, env=env)
+    _run(["git", "add", "-A"], cwd=workspace, env=env)
 
-    diff = _run("git diff --cached --no-ext-diff --no-textconv", cwd=workspace, env=env)
+    diff = _run(["git", "diff", "--cached", "--no-ext-diff", "--no-textconv"], cwd=workspace, env=env)
     if not diff.stdout.strip():
         logger.info(f"No changes to commit for {task_id}")
         return
@@ -202,8 +201,8 @@ def ensure_workspace_repo(workspace) -> str | None:
 
 def capture_repo_state(workspace) -> tuple[str | None, str | None]:
     env = _local_git_env()
-    branch = _run("git rev-parse --abbrev-ref HEAD", cwd=workspace, env=env)
-    commit = _run("git rev-parse HEAD", cwd=workspace, env=env)
+    branch = _run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=workspace, env=env)
+    commit = _run(["git", "rev-parse", "HEAD"], cwd=workspace, env=env)
     return (
         branch.stdout.strip() if branch.returncode == 0 else None,
         commit.stdout.strip() if commit.returncode == 0 else None,
@@ -217,7 +216,7 @@ def branch_exists(workspace, name) -> bool:
 
 
 def _find_stash_ref(workspace, label, env) -> str | None:
-    result = _run("git stash list --format=%gd\\ %s", cwd=workspace, env=env)
+    result = _run(["git", "stash", "list", "--format=%gd %s"], cwd=workspace, env=env)
     if result.returncode != 0:
         return None
     for line in result.stdout.splitlines():
@@ -250,7 +249,7 @@ def unstash_preexisting_changes(workspace, task_id) -> bool:
 
 def stash_preexisting_changes(workspace, task_id) -> str | None:
     env = _local_git_env()
-    status = _run("git status --porcelain", cwd=workspace, env=env)
+    status = _run(["git", "status", "--porcelain"], cwd=workspace, env=env)
     if status.returncode != 0:
         return None
     if not status.stdout.strip():

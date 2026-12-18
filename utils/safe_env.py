@@ -21,7 +21,7 @@ adds the filesystem/network confinement (hiding files like ``~/.netrc``).
 
 The orchestrator's own local git operations use ``trusted_git_env()`` (also
 credential-free). Only ``git_manager._git_env()`` carries credentials, for
-operations that genuinely need them (remote pushes in a future delivery stage).
+operations that genuinely need them (remote pushes in the delivery stage).
 """
 from __future__ import annotations
 
@@ -84,6 +84,23 @@ def _identity() -> tuple[str, str]:
     return GIT_AUTHOR_NAME, GIT_AUTHOR_EMAIL
 
 
+def _autocrlf() -> str:
+    """The user's effective core.autocrlf.
+
+    The scrubbed env ignores the user's and system git config. Git for Windows
+    sets autocrlf=true there; without it every CRLF file in a repo the user
+    cloned looks modified, and agents would commit whole-file line-ending diffs.
+    """
+    try:
+        r = subprocess.run(["git", "config", "--get", "core.autocrlf"],
+                           cwd=tempfile.gettempdir(),
+                           capture_output=True, text=True, timeout=5)
+        value = r.stdout.strip().lower()
+    except Exception:
+        value = ""
+    return value if value in ("true", "input", "false") else "false"
+
+
 def _scrubbed_git_config() -> str:
     global _git_config_path
     with _lock:
@@ -99,6 +116,7 @@ def _scrubbed_git_config() -> str:
             "[core]\n"
             "\thooksPath = /dev/null\n"
             "\taskPass = \n"
+            f"\tautocrlf = {_autocrlf()}\n"
             "[init]\n"
             "\tdefaultBranch = main\n"
         )

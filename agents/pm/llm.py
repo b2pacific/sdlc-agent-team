@@ -17,8 +17,8 @@ a ticket — use the available tools to fetch its details before writing the spe
 reflects the actual requirements rather than assumptions.
 
 If the task message indicates a LOCAL WORKSPACE (an absolute path on this machine pointing at a real repo
-already on disk), the `read_workspace_file` and `run_workspace_command` tools are available. Use them to
-read actual source files / route definitions / DTOs before writing the spec. Do NOT call `fetch_url` with
+already on disk), the `read_workspace_file` tool is available (and `list_local_dir` with the absolute path
+to see what files exist). Use them to read actual source files / route definitions / DTOs before writing the spec. Do NOT call `fetch_url` with
 file:// URLs — that is unsupported. Do NOT search GitHub for the repo — it is on disk; just read it.
 
 If the task references any local file or directory path (e.g. /Users/.../file.md or /home/.../repo/) that
@@ -79,7 +79,7 @@ def generate_spec(task: dict, extra_instruction: str = "") -> dict:
         user_content += (
             f"\n\nLOCAL WORKSPACE: {workspace_path}\n"
             "This task targets a repository already on disk at that path. "
-            "Use `read_workspace_file` and `run_workspace_command` to inspect "
+            "Use `list_local_dir` (absolute path) and `read_workspace_file` to inspect "
             "the actual source before writing the spec. Do not call fetch_url "
             "with file:// URLs and do not search GitHub for the repo."
         )
