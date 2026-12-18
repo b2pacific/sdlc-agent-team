@@ -1,5 +1,6 @@
 from __future__ import annotations
 import math
+import re
 import sqlite3
 import json
 import threading
@@ -14,6 +15,12 @@ from db.pool import ConnectionPool
 logger = logging.getLogger(__name__)
 
 from utils.task_status import TERMINAL_STATUSES, IN_PROGRESS_STATUSES
+
+_TASK_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}")
+
+
+def is_valid_task_id(task_id) -> bool:
+    return isinstance(task_id, str) and _TASK_ID_RE.fullmatch(task_id) is not None
 
 
 def _runtime_success_statuses() -> frozenset[str]:
@@ -131,6 +138,15 @@ class DatabaseManager:
                     spec: Optional[dict] = None,
                     workspace_path: Optional[str] = None,
                     metadata: Optional[dict] = None) -> dict:
+        # task_id becomes a folder name (workspace/<task_id>, wiped with
+        # rmtree on retry) and a file name (outputs/<task_id>.json). An id such
+        # as ".." or "C:\\Users\\me" would point those at the project root or
+        # the home folder, so only plain slug ids are accepted.
+        if not is_valid_task_id(task_id):
+            raise ValueError(
+                f"Invalid task_id {task_id!r}: use letters, digits, '.', '_' or '-', "
+                f"starting with a letter or digit (max 200 characters)."
+            )
         # If the caller didn't supply an explicit workspace_path, scan the
         # description for an absolute path that points to a real git repo.
         # Lets a user write "fix the parser bug in /Users/me/code/foo" and
@@ -605,16 +621,6 @@ class DatabaseManager:
     # Debug Reports
     # -------------------------------------------------------------------------
 
-    def create_debug_report(self, task_id: str, qa_report_id: int,
-                            patch_plan: list) -> int:
-        cur = self._execute(
-            "INSERT INTO debug_reports (task_id, qa_report_id, patch_plan_json, created_at) "
-            "VALUES (?, ?, ?, ?)",
-            (task_id, qa_report_id, json.dumps(patch_plan), _now()),
-        )
-        self._commit()
-        return cur.lastrowid
-
     # -------------------------------------------------------------------------
     # Generic agent results (productivity, content, etc.)
     # -------------------------------------------------------------------------
@@ -670,12 +676,13 @@ class DatabaseManager:
             return None
         r = dict(row)
         if max_age is not None:
-            import datetime as _dt
             cached_at_str = r.get("cached_at") or r.get("created_at")
             if cached_at_str:
                 try:
-                    cached_at = _dt.datetime.fromisoformat(cached_at_str)
-                    age = (_dt.datetime.utcnow() - cached_at).total_seconds()
+                    cached_at = datetime.fromisoformat(cached_at_str)
+                    if cached_at.tzinfo is None:  # SQLite datetime('now') is UTC
+                        cached_at = cached_at.replace(tzinfo=timezone.utc)
+                    age = (datetime.now(timezone.utc) - cached_at).total_seconds()
                     if age > max_age:
                         return None
                 except ValueError:
@@ -877,25 +884,6 @@ class DatabaseManager:
         row = self._execute("SELECT COUNT(*) AS cnt FROM memories").fetchone()
         return row["cnt"] if row else 0
 
-    def store_memory_summary(self, summary_text: str, memory_ids: list) -> int:
-        cur = self._execute(
-            "INSERT INTO memory_summaries (summary_text, memory_ids_json, created_at) "
-            "VALUES (?, ?, ?)",
-            (summary_text, json.dumps(memory_ids), _now()),
-        )
-        self._commit()
-        return cur.lastrowid
-
-    def delete_old_memories(self, older_than_days: int = 30,
-                            min_access_count: int = 0) -> int:
-        cutoff = (datetime.now(timezone.utc) - timedelta(days=older_than_days)).isoformat()
-        cur = self._execute(
-            "DELETE FROM memories WHERE created_at < ? AND access_count <= ?",
-            (cutoff, min_access_count),
-        )
-        self._commit()
-        return cur.rowcount
-
     # -------------------------------------------------------------------------
     # Memory access tracking & relevance
     # -------------------------------------------------------------------------
@@ -957,13 +945,6 @@ class DatabaseManager:
     def get_qa_reports_for_task(self, task_id: str) -> list:
         rows = self._execute(
             "SELECT * FROM qa_reports WHERE task_id = ? ORDER BY id",
-            (task_id,),
-        ).fetchall()
-        return [dict(r) for r in rows]
-
-    def get_debug_reports_for_task(self, task_id: str) -> list:
-        rows = self._execute(
-            "SELECT * FROM debug_reports WHERE task_id = ? ORDER BY id",
             (task_id,),
         ).fetchall()
         return [dict(r) for r in rows]
@@ -1082,9 +1063,11 @@ class DatabaseManager:
         self._commit()
         return cur.lastrowid
 
-    def risk_rules_exist(self) -> bool:
-        row = self._execute("SELECT COUNT(*) AS cnt FROM risk_rules").fetchone()
-        return row["cnt"] > 0
+    def risk_rule_patterns(self) -> set:
+        """Every stored pattern, enabled or not (so seeding never re-adds a
+        default rule the user disabled)."""
+        rows = self._execute("SELECT pattern FROM risk_rules").fetchall()
+        return {r["pattern"] for r in rows}
 
     # -------------------------------------------------------------------------
     # Workspace Files
@@ -1230,6 +1213,21 @@ class DatabaseManager:
                     d["payload"] = {}
             result.append(d)
         return result
+
+    def expire_stale_approvals(self) -> int:
+        """Mark approvals left pending by a previous run as expired.
+
+        The stage waiting on an approval lives in memory; after a restart
+        nothing waits any more, so an Approve click would do nothing.
+        Clarifications are kept: escalated tasks resume from the DB.
+        """
+        cur = self._execute(
+            "UPDATE approvals SET status = 'expired', responded_at = ? "
+            "WHERE status = 'pending' AND action_type != 'clarification'",
+            (_now(),),
+        )
+        self._commit()
+        return cur.rowcount
 
     def save_clarification_answer(self, approval_id: int, answer: str) -> None:
         self._execute(

@@ -308,7 +308,7 @@ class ContextBundle(_Strict):
 class PipelineStage(_Strict):
     agent: str
     on_failure: Optional[str] = None       # Stage to jump to when this stage fails
-    on_success_loop: Optional[str] = None  # Stage to loop back to after a successful recovery (e.g. debugger → qa retest)
+    on_success_loop: Optional[str] = None  # Legacy (removed debugger loop); ignored, kept so pipelines saved by older versions still load
     max_retries: int = 0
     trigger_on_failure_only: bool = False  # If True, skip this stage unless reached via an on_failure jump
     skip_if: Optional[str] = None          # Name of a predicate in orchestrator.skip_predicates.SKIP_PREDICATES; if it returns True, this stage is skipped

@@ -4,8 +4,8 @@ import logging
 from db.manager import DatabaseManager
 from utils.retry import retry
 from utils.result_types import MemoryEntry, MemoryStoreResult, MemoryQueryResult
-from agents.memory.llm import extract_learnings, summarize_memories
-from config import MEMORY_SUMMARIZE_THRESHOLD, MEMORY_MAX_QUERY_RESULTS
+from agents.memory.llm import extract_learnings
+from config import MEMORY_MAX_QUERY_RESULTS
 
 logger = logging.getLogger(__name__)
 
@@ -28,8 +28,6 @@ class MemoryAgent:
                 limit=kwargs.get("limit", MEMORY_MAX_QUERY_RESULTS),
                 min_score=kwargs.get("min_score", 0.0),
             )
-        elif action == "summarize":
-            return self._summarize()
         else:
             raise ValueError(f"Unknown memory action: {action}")
 
@@ -63,13 +61,6 @@ class MemoryAgent:
 
         logger.info(f"Stored {len(entries)} memories for task {task.get('task_id')}")
 
-        # Trigger summarization if over threshold
-        if self._db.get_memory_count() >= MEMORY_SUMMARIZE_THRESHOLD:
-            try:
-                self._summarize()
-            except Exception as e:
-                logger.warning(f"Memory summarization failed: {e}")
-
         return MemoryStoreResult(stored_count=len(entries), memories=entries)
 
     def _query(self, keywords: list, memory_type: str = None,
@@ -99,33 +90,6 @@ class MemoryAgent:
                 logger.warning(f"Failed to parse memory row: {e}")
 
         return MemoryQueryResult(memories=memories)
-
-    def _summarize(self) -> MemoryStoreResult:
-        count = self._db.get_memory_count()
-        if count < MEMORY_SUMMARIZE_THRESHOLD:
-            return MemoryStoreResult(stored_count=0)
-
-        # Fetch oldest low-access memories to condense
-        rows = self._db.query_memories(keywords=[], limit=MEMORY_SUMMARIZE_THRESHOLD)
-        if not rows:
-            return MemoryStoreResult(stored_count=0)
-
-        memories_data = [
-            {"content": r["content"], "category": r["category"],
-             "memory_type": r["memory_type"]}
-            for r in rows
-        ]
-        try:
-            raw = retry(lambda: summarize_memories(memories_data))
-        except Exception as e:
-            logger.warning(f"Memory summarization LLM failed: {e}")
-            return MemoryStoreResult(stored_count=0)
-
-        memory_ids = [r["id"] for r in rows]
-        self._db.store_memory_summary(raw.get("summary", ""), memory_ids)
-        deleted = self._db.delete_old_memories(older_than_days=0, min_access_count=1)
-        logger.info(f"Summarized {len(memory_ids)} memories, deleted {deleted} old ones")
-        return MemoryStoreResult(stored_count=1)
 
     def _store_single(self, memory_type: str, category: str, content: str,
                       tags: list, source_task_id: str = ""):

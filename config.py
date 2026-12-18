@@ -313,7 +313,6 @@ GIT_AUTHOR_EMAIL = os.environ.get("GIT_AUTHOR_EMAIL", "agent@localhost")
 GIT_IDENTITY = os.environ.get("GIT_IDENTITY", "bot").strip().lower()
 
 # Memory Agent
-MEMORY_SUMMARIZE_THRESHOLD = 50
 MEMORY_MAX_QUERY_RESULTS = 10
 MEMORY_SUCCESS_BOOST = 0.1
 MEMORY_FAILURE_DECAY = -0.05
@@ -361,16 +360,12 @@ SCHEDULER_MAX_RECURRING = 50
 CHAT_HOST = os.getenv("CHAT_HOST", "127.0.0.1")
 CHAT_PORT = int(os.getenv("CHAT_PORT", "8000"))
 APPROVAL_TIMEOUT_SECONDS = int(os.getenv("APPROVAL_TIMEOUT_SECONDS", "600"))
-# When an approval needs a human but nobody can answer (no chat UI connected
-# and no Slack notification configured), deny at once instead of blocking the
-# stage for APPROVAL_TIMEOUT_SECONDS and then denying anyway.
+# When an approval needs a human but nobody can answer (no chat UI connected),
+# deny at once instead of blocking the stage for APPROVAL_TIMEOUT_SECONDS and
+# then denying anyway.
 APPROVAL_FAIL_FAST_UNATTENDED = (
     os.getenv("APPROVAL_FAIL_FAST_UNATTENDED") or "true"
 ).lower() == "true"
-# Email address (Slack DM target) to notify when a require_human approval has no
-# WebSocket client connected, or when a notify-policy action fires.
-# Leave empty to disable Slack notifications for approvals.
-SLACK_APPROVAL_NOTIFY_EMAIL = os.getenv("SLACK_APPROVAL_NOTIFY_EMAIL", "")
 # Chat auth is always on. Set CHAT_SECRET to choose the secret; when empty a
 # random one is generated once and stored in .chat_secret (see chat/auth.py).
 CHAT_SECRET = os.getenv("CHAT_SECRET", "")
@@ -401,8 +396,7 @@ NEEDS_INPUT_TIMEOUT_HOURS = float(os.getenv("NEEDS_INPUT_TIMEOUT_HOURS") or "24"
 # When the LLM account hits its usage limit and the message has no parseable
 # reset time, pause all agent work for this many minutes.
 USAGE_LIMIT_FALLBACK_PAUSE_MIN = int(os.getenv("USAGE_LIMIT_FALLBACK_PAUSE_MIN") or "30")
-# macOS desktop notification when a task needs a human (in addition to Slack
-# via SLACK_APPROVAL_NOTIFY_EMAIL and the chat UI).
+# macOS desktop notification when a task needs a human (in addition to the chat UI).
 NOTIFY_DESKTOP = (os.getenv("NOTIFY_DESKTOP") or "true").lower() == "true"
 # Shown as the notification title so you can tell who is notifying you
 # (macOS labels osascript notifications with "Script Editor" regardless).
@@ -438,6 +432,7 @@ SANDBOX_MODE = os.getenv("SANDBOX_MODE", "false").lower() == "true"
 # ---------------------------------------------------------------------------
 # auto     — use the best backend for this OS (macOS: seatbelt); none → see REQUIRED
 # seatbelt — macOS sandbox-exec
+# appcontainer — Windows AppContainer (auto picks it there)
 # off      — no OS isolation (policy + scrubbed env still apply)
 COMMAND_SANDBOX = (os.getenv("COMMAND_SANDBOX") or "auto").strip().lower()
 # When true and no sandbox backend is available, agent commands are refused
@@ -480,6 +475,14 @@ SANDBOX_DENY_READ_EXTRA = [
 SANDBOX_STATE_DIR = os.path.abspath(os.path.expanduser(
     os.getenv("SANDBOX_STATE_DIR") or os.path.join(WORKSPACE_DIR, "_sandbox")
 ))
+# Windows: extra toolchain folders (a JDK, Rust, ...) to make readable inside the
+# sandbox; Python, Node and Go are found automatically. Copies of toolchains whose
+# permissions we can't change (Program Files) are kept in SANDBOX_TOOLS_CACHE.
+SANDBOX_TOOL_DIRS = [
+    os.path.expanduser(p.strip()) for p in os.getenv("SANDBOX_TOOL_DIRS", "").split(",")
+    if p.strip()
+]
+SANDBOX_TOOLS_CACHE = os.path.join(WORKSPACE_DIR, "_sandbox_tools")
 SANDBOX_ALLOW_WRITE_EXTRA = [
     os.path.expanduser(p.strip()) for p in os.getenv("SANDBOX_ALLOW_WRITE_EXTRA", "").split(",")
     if p.strip()

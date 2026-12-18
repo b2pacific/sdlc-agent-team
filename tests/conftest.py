@@ -16,6 +16,7 @@ Tests that need a flag ON set it explicitly (via monkeypatch) and reload
 config/router themselves; they are responsible for restoring it to "false".
 """
 import os
+import sys
 import tempfile
 
 # Pin autonomy opt-in flags to their documented defaults for the whole session.
@@ -28,7 +29,11 @@ os.environ["AUTONOMY_LEVEL"] = "supervised"
 # Never deliver real notifications from the suite. Escalation tests used to pop
 # real macOS notifications (tasks "t1", "rz", "esc", ...) on every run.
 os.environ["NOTIFY_DESKTOP"] = "false"
-os.environ["SLACK_APPROVAL_NOTIFY_EMAIL"] = ""
+
+# No sandbox backend on Linux yet: the product refuses agent commands there by
+# default, but the suite's own fixed commands must still run.
+if sys.platform not in ("darwin", "win32"):
+    os.environ["SANDBOX_REQUIRED"] = "false"
 
 # Sandbox install state (pip --user etc.) for commands the tests run must not
 # accumulate under the real workspace/ directory.

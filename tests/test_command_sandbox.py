@@ -10,6 +10,7 @@ import http.server
 import os
 import socket
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -57,6 +58,7 @@ class TestStatus:
         monkeypatch.setattr(config, "COMMAND_SANDBOX", "auto")
         monkeypatch.setattr(config, "SANDBOX_REQUIRED", True)
         monkeypatch.setattr(sandbox, "_probe_seatbelt", lambda: (False, "nope"))
+        monkeypatch.setattr(sandbox, "_probe_appcontainer", lambda: (False, "nope"))
         st = sandbox.status()
         assert st.refuse and not st.active
         r = sandbox.run("echo ran > marker", cwd=str(tmp_path))
@@ -68,6 +70,7 @@ class TestStatus:
         monkeypatch.setattr(config, "COMMAND_SANDBOX", "auto")
         monkeypatch.setattr(config, "SANDBOX_REQUIRED", True)
         monkeypatch.setattr(sandbox, "_probe_seatbelt", lambda: (False, "nope"))
+        monkeypatch.setattr(sandbox, "_probe_appcontainer", lambda: (False, "nope"))
         r = sandbox.run("echo ok", cwd=str(tmp_path), trusted=True)
         assert r.returncode == 0 and r.stdout.strip() == "ok"
 
@@ -76,6 +79,7 @@ class TestStatus:
         monkeypatch.setattr(config, "COMMAND_SANDBOX", "auto")
         monkeypatch.setattr(config, "SANDBOX_REQUIRED", False)
         monkeypatch.setattr(sandbox, "_probe_seatbelt", lambda: (False, "nope"))
+        monkeypatch.setattr(sandbox, "_probe_appcontainer", lambda: (False, "nope"))
         assert sandbox.run("echo ok", cwd=str(tmp_path)).stdout.strip() == "ok"
 
     def test_unknown_backend_fails_closed(self, monkeypatch, fresh_status):
@@ -91,9 +95,9 @@ class TestProfile:
         prof = sandbox.build_profile(str(ws_root / "task_a"))
         home = os.path.realpath(os.path.expanduser("~"))
         for p in (".ssh", ".aws", ".config/gh", ".netrc", "Library/Keychains", ".claude"):
-            assert f'(deny file-read* (subpath "{os.path.join(home, p)}"))' in prof
-        assert os.path.join(os.path.realpath(config.BASE_DIR), ".env") in prof
-        assert os.path.join(os.path.realpath(config.BASE_DIR), ".chat_secret") in prof
+            assert f'(deny file-read* (subpath {sandbox._q(os.path.join(home, p))}))' in prof
+        assert sandbox._q(os.path.join(os.path.realpath(config.BASE_DIR), ".env")) in prof
+        assert sandbox._q(os.path.join(os.path.realpath(config.BASE_DIR), ".chat_secret")) in prof
         assert f'localhost:{config.CHAT_PORT}' in prof
         assert "docker\\.sock$" in prof
         assert '(deny mach-lookup (global-name "com.apple.SecurityServer"))' in prof
@@ -103,8 +107,8 @@ class TestProfile:
         (ws / ".git" / "hooks").mkdir(parents=True)
         prof = sandbox.build_profile(str(ws))
         gd = os.path.realpath(ws / ".git")
-        assert f'(deny file-write* (literal "{gd}/config"))' in prof
-        assert f'(deny file-write* (subpath "{gd}/hooks"))' in prof
+        assert f'(deny file-write* (literal {sandbox._q(os.path.join(gd, "config"))}))' in prof
+        assert f'(deny file-write* (subpath {sandbox._q(os.path.join(gd, "hooks"))}))' in prof
 
     @pytest.mark.parametrize("mode,denies_net", [("allowlist", True), ("none", True), ("open", False)])
     def test_network_modes(self, ws_root, monkeypatch, mode, denies_net):
@@ -113,6 +117,7 @@ class TestProfile:
         prof = sandbox.build_profile(str(ws_root / "task_a"))
         assert ("(deny network-outbound)\n" in prof) is denies_net
 
+    @pytest.mark.skipif(os.name == "nt", reason="Windows forbids quotes in file names")
     def test_quotes_are_escaped(self, tmp_path, monkeypatch):
         import config
         weird = tmp_path / 'we"ird\\ws'
@@ -434,5 +439,32 @@ class TestTaskWorkspaceRepo:
         (ws / "lru.py").write_text("code\n")
         git_manager.commit_changes("t1", str(ws))   # must not commit into proj
         r = sandbox.run("git status --porcelain", cwd=str(ws))
-        assert r.returncode != 0 and "not a git repository" in r.stderr.lower()
+        # On Windows the parent isn't even visible: "failed to stat '..'".
+        assert r.returncode != 0 and ("not a git repository" in r.stderr.lower()
+                                      or "failed to stat" in r.stderr.lower())
         self._parent_untouched(proj, head)
+
+
+# --------------------------------------------------------------------------- execution
+class TestRun:
+    def test_list_command_is_not_shell_parsed(self, tmp_path):
+        text = 'a "b" & echo `c` $(d) %PATH%'
+        r = sandbox.run([sys.executable, "-c", "import sys;print(sys.argv[1])", text],
+                        cwd=str(tmp_path), trusted=True)
+        assert r.stdout.strip() == text
+
+    @pytest.mark.skipif(os.name != "nt", reason="Windows only")
+    def test_windows_python3_and_chaining(self, tmp_path):
+        r = sandbox.run("echo one&& python3 -c \"print('two')\"", cwd=str(tmp_path), trusted=True)
+        assert r.stdout.split() == ["one", "two"], r.stderr
+
+    @pytest.mark.skipif(os.name != "nt", reason="Windows only")
+    def test_windows_timeout_kills_child_processes(self, tmp_path):
+        (tmp_path / "child.py").write_text(
+            "import time\ntime.sleep(4)\nopen('survived', 'w').close()\n")
+        started = time.time()
+        with pytest.raises(subprocess.TimeoutExpired):
+            sandbox.run("python child.py", cwd=str(tmp_path), timeout=1, trusted=True)
+        assert time.time() - started < 4
+        time.sleep(4)
+        assert not (tmp_path / "survived").exists()

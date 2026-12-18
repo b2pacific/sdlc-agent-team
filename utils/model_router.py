@@ -23,12 +23,10 @@ from config import (
 AGENT_TIERS: dict[str, str] = {
     # SMART — reasoning, judgment, multi-step synthesis
     "pm":                  "fast",
-    "planner":             "smart",
     "coding":              "smart",
     "reviewer":            "smart",
     "evidence_collector":  "smart",
     "review_synthesizer":  "smart",
-    "debugger":            "smart",
     "test_designer":       "fast",
     "verifier":            "smart",
     "context_scout":       "smart",

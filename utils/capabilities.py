@@ -22,21 +22,9 @@ class AgentCapabilities:
 CAPABILITY_MATRIX: dict[str, AgentCapabilities] = {
     "pm": AgentCapabilities(
         agent_type="pm",
-        can_read=frozenset(["tasks", "external", "local_files", "repo_discovery", "task_inbox"]),
+        can_read=frozenset(["tasks", "workspace", "external", "local_files", "repo_discovery", "task_inbox"]),
         can_write=frozenset(["spec"]),
         can_trigger=frozenset(["research"]),
-    ),
-    "planner": AgentCapabilities(
-        agent_type="planner",
-        can_read=frozenset(["tasks", "workspace", "memories", "external", "local_files", "task_inbox"]),
-        can_write=frozenset(["plans"]),
-        can_trigger=frozenset(["research"]),
-    ),
-    "builder": AgentCapabilities(
-        agent_type="builder",
-        can_read=frozenset(["plans", "workspace", "local_files", "task_inbox"]),
-        can_write=frozenset(["workspace"]),
-        can_trigger=frozenset(),
     ),
     "coding": AgentCapabilities(
         agent_type="coding",
@@ -44,7 +32,7 @@ CAPABILITY_MATRIX: dict[str, AgentCapabilities] = {
             "tasks", "workspace", "plans", "qa_reports", "memories",
             "external", "local_files", "dependency_resolver", "task_inbox",
         ]),
-        can_write=frozenset(["workspace"]),
+        can_write=frozenset(["shell_exec", "workspace"]),
         can_trigger=frozenset(["research"]),
     ),
     "reviewer": AgentCapabilities(
@@ -59,7 +47,7 @@ CAPABILITY_MATRIX: dict[str, AgentCapabilities] = {
             "local_mcp_servers", "local_skills", "dependency_resolver",
             "task_inbox",
         ]),
-        can_write=frozenset(["reviews", "github_review"]),
+        can_write=frozenset(["shell_exec", "reviews", "github_review"]),
         can_trigger=frozenset(),
     ),
     "evidence_collector": AgentCapabilities(
@@ -69,7 +57,7 @@ CAPABILITY_MATRIX: dict[str, AgentCapabilities] = {
             "repo_discovery", "local_mcp_servers", "local_skills",
             "dependency_resolver", "task_inbox",
         ]),
-        can_write=frozenset(["artifacts"]),
+        can_write=frozenset(["shell_exec", "artifacts"]),
         can_trigger=frozenset(["research"]),
     ),
     "review_synthesizer": AgentCapabilities(
@@ -78,7 +66,7 @@ CAPABILITY_MATRIX: dict[str, AgentCapabilities] = {
             "plans", "workspace", "artifacts", "local_files", "dependency_resolver",
             "task_inbox",
         ]),
-        can_write=frozenset(["reviews", "github_review"]),
+        can_write=frozenset(["shell_exec", "reviews", "github_review"]),
         can_trigger=frozenset(),
     ),
     "test_designer": AgentCapabilities(
@@ -94,7 +82,8 @@ CAPABILITY_MATRIX: dict[str, AgentCapabilities] = {
         can_read=frozenset([
             "workspace", "plans", "test_designs", "local_files", "dependency_resolver", "task_inbox",
         ]),
-        can_write=frozenset(["qa_reports"]),
+        # workspace write: QA writes its generated test files (write_workspace_file).
+        can_write=frozenset(["shell_exec", "workspace", "qa_reports"]),
         can_trigger=frozenset(),
     ),
     "context_scout": AgentCapabilities(
@@ -127,7 +116,7 @@ CAPABILITY_MATRIX: dict[str, AgentCapabilities] = {
             "tasks", "workspace", "plans", "qa_reports", "memories",
             "local_files", "task_inbox",
         ]),
-        can_write=frozenset(["workspace"]),
+        can_write=frozenset(["shell_exec", "workspace"]),
         can_trigger=frozenset(),
     ),
     "deliver": AgentCapabilities(
@@ -137,16 +126,6 @@ CAPABILITY_MATRIX: dict[str, AgentCapabilities] = {
         can_read=frozenset(["tasks", "workspace", "qa_reports", "task_inbox"]),
         can_write=frozenset(["external"]),
         can_trigger=frozenset(),
-    ),
-    "debugger": AgentCapabilities(
-        agent_type="debugger",
-        can_read=frozenset([
-            "workspace", "qa_reports", "memories", "external", "local_files",
-            "local_mcp_servers", "local_skills", "dependency_resolver",
-            "task_inbox",
-        ]),
-        can_write=frozenset(["workspace"]),
-        can_trigger=frozenset(["research"]),
     ),
     "research": AgentCapabilities(
         agent_type="research",
@@ -253,7 +232,7 @@ CAPABILITY_MATRIX: dict[str, AgentCapabilities] = {
     "reference_agent": AgentCapabilities(
         agent_type="reference_agent",
         can_read=frozenset(["external", "workspace", "local_files"]),
-        can_write=frozenset(["artifacts"]),
+        can_write=frozenset(["shell_exec", "artifacts"]),
         can_trigger=frozenset(),
     ),
     "comparator": AgentCapabilities(

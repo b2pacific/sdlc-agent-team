@@ -154,7 +154,7 @@ class VerifierAgent:
 
             try:
                 os.makedirs(os.path.dirname(dest), exist_ok=True)
-                with open(dest, "w") as f:
+                with open(dest, "w", encoding="utf-8") as f:
                     f.write(content)
                 run_command = self._normalize_oracle_command(run_command, workspace)
                 try:

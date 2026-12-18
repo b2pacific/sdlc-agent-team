@@ -158,6 +158,10 @@ class LlmUsageLimitError(LlmError):
     utils.usage_pause has already paused all agent work."""
 
 
+class LlmAuthError(LlmError):
+    """The Claude CLI is not logged in, or its login expired. A retry can't help."""
+
+
 class LlmTruncatedError(LlmError):
     """The SDK terminated the stream before the model finished naturally:
     max_turns, max_budget, max_tokens, or error_during_execution. Salvaged
@@ -357,6 +361,10 @@ async def _collect_final_text(stream, hard_timeout: int, idle_timeout: int,
     final_text = ""
     last_assistant_text = ""
     first_message_seen = False
+    # The CLI reports failures such as an expired login as ordinary text with
+    # only a flag set. Without this, that text was used as the model's answer
+    # (it once became a git commit message).
+    sdk_error = ""
     logger.info(
         f"{prefix}sdk:stream_started hard_timeout={hard_timeout}s "
         f"first_message_timeout={first_message_timeout}s idle_timeout={idle_timeout}s"
@@ -377,6 +385,7 @@ async def _collect_final_text(stream, hard_timeout: int, idle_timeout: int,
                     elapsed = time.monotonic() - t0
 
                     if isinstance(message, AssistantMessage):
+                        sdk_error = getattr(message, "error", None) or ""
                         for block in message.content:
                             if isinstance(block, TextBlock):
                                 last_assistant_text = block.text
@@ -391,6 +400,8 @@ async def _collect_final_text(stream, hard_timeout: int, idle_timeout: int,
                                 )
                     elif isinstance(message, ResultMessage):
                         final_text = message.result or last_assistant_text
+                        if getattr(message, "is_error", False) is True:
+                            sdk_error = sdk_error or "error"
                         usage = getattr(message, "usage", None) or {}
                         cost = getattr(message, "total_cost_usd", None)
                         cache_read = usage.get("cache_read_input_tokens", 0)
@@ -499,14 +510,18 @@ async def _collect_final_text(stream, hard_timeout: int, idle_timeout: int,
         raise LlmEmptyResponseError(
             "SDK stream ended without producing any assistant text"
         )
-    return check_result_text(result)
+    return check_result_text(result, sdk_error)
 
 
-def check_result_text(result: str) -> str:
+def check_result_text(result: str, sdk_error: str = "") -> str:
     """Turn backend errors that arrive as ordinary assistant text into exceptions.
 
     Network failures and API rate limits (transient), and the account usage
     limit, which also pauses all agent work until the reset (utils.usage_pause).
+
+    *sdk_error* is the error code the SDK attached to the message, if any. The
+    usage limit is checked before it: the SDK can tag that message as a plain
+    rate limit, which would be retried instead of waited out.
     """
     if "ZlibError" in result or ("API Error:" in result and "fetch" in result):
         raise LlmError(f"SDK network error: {result[:200]}")
@@ -516,6 +531,16 @@ def check_result_text(result: str) -> str:
     if usage_pause.looks_like_usage_limit(result):
         usage_pause.trip(result)
         raise LlmUsageLimitError(f"LLM usage limit reached: {result[:200]}")
+    if sdk_error:
+        if sdk_error == "rate_limit":
+            raise LlmRateLimitError(f"Anthropic API rate limit: {result[:200]}")
+        if sdk_error == "authentication_failed" or "authenticate" in result.lower() \
+                or "/login" in result:
+            raise LlmAuthError(
+                f"Claude is not logged in. Run `claude` in a terminal, type /login, "
+                f"then restart the app. ({result[:200]})"
+            )
+        raise LlmError(f"Claude SDK error ({sdk_error}): {result[:200]}")
     return result
 
 

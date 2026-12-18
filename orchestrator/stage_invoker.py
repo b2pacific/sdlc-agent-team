@@ -11,9 +11,9 @@ from utils.stage_context import StageContext, current_stage
 logger = logging.getLogger(__name__)
 
 _AGENT_DISPLAY = {
-    "pm": "PM", "planner": "Planner", "builder": "Builder",
+    "pm": "PM", "coding": "Coding",
     "reviewer": "Reviewer", "test_designer": "Test Designer",
-    "qa": "QA", "debugger": "Debugger", "research": "Research",
+    "qa": "QA", "research": "Research",
     "productivity": "Productivity", "content": "Content",
     "knowledge": "Knowledge", "synthesis": "Synthesis",
     "monitor": "Monitor", "memory": "Memory", "reflection": "Reflection",
@@ -22,8 +22,8 @@ _AGENT_DISPLAY = {
 }
 
 _STAGE_ICONS = {
-    "pm": "📋", "planner": "📐", "builder": "🔧", "reviewer": "🔍",
-    "test_designer": "📝", "qa": "🧪", "debugger": "🐛",
+    "pm": "📋", "coding": "🔧", "reviewer": "🔍",
+    "test_designer": "📝", "qa": "🧪",
     "research": "🔬", "productivity": "📅", "content": "✍",
     "knowledge": "🧠", "synthesis": "📊", "monitor": "👁",
     "memory": "💾", "reflection": "🪞",
@@ -42,13 +42,7 @@ def stage_done_label(agent_name: str, result) -> str:
     icon = _STAGE_ICONS.get(agent_name, "✓")
     display = _AGENT_DISPLAY.get(agent_name, agent_name.title())
     extra = ""
-    if agent_name == "planner" and hasattr(result, "steps"):
-        n = len(result.steps)
-        extra = f" — {n} step{'s' if n != 1 else ''}"
-    elif agent_name == "builder" and hasattr(result, "completed_steps"):
-        n = len(result.completed_steps)
-        extra = f" — {n} step{'s' if n != 1 else ''} done"
-    elif agent_name == "reviewer" and hasattr(result, "verdict"):
+    if agent_name == "reviewer" and hasattr(result, "verdict"):
         extra = f" — {result.verdict}"
     elif agent_name == "qa" and hasattr(result, "overall_status"):
         extra = f" — {result.overall_status}"
@@ -109,8 +103,7 @@ class StageInvoker:
         agent = self._agents[agent_name]
 
         _AGENT_READ_RESOURCE = {
-            "planner": "tasks", "builder": "plans", "reviewer": "workspace",
-            "test_designer": "workspace", "qa": "workspace", "debugger": "workspace",
+            "reviewer": "workspace", "test_designer": "workspace", "qa": "workspace",
             "evidence_collector": "tasks",
             "review_synthesizer": "artifacts",
         }
@@ -124,12 +117,12 @@ class StageInvoker:
                 )
                 raise
 
-        if agent_name in ("research", "builder"):
+        if agent_name == "research":
             return agent.run(**inputs)
 
         if reg and reg.research_eligible:
             extra_context = {}
-            if agent_name in ("planner", "debugger", "coding") and self._memory_agent:
+            if agent_name == "coding" and self._memory_agent:
                 try:
                     enforce_capability(agent_name, "read", "memories")
                     task = inputs.get("task", {})

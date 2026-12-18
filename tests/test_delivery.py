@@ -171,6 +171,21 @@ class TestDeliveryAgent:
                                     "workspace_path": str(ws)})
         assert res.status == "skipped" and "no GitHub 'origin' remote" in res.summary
 
+    def test_refuses_when_default_branch_unknown(self, repo):
+        """`gh` failing must not mean "assume main": the branch could be the
+        real default (develop) and the push would land on it."""
+        _git(repo["ws"], "checkout", "-q", "-b", "develop")
+        gh = FakeGH()
+        orig = gh.__call__
+
+        def failing(args):
+            if args[:2] == ["repo", "view"]:
+                return subprocess.CompletedProcess(args, 1, "", "gh: not logged in")
+            return orig(args)
+        res = _agent(failing).run(repo["task"])
+        assert res.status == "error" and "default branch" in res.error
+        assert repo["pushes"] == []
+
     def test_refuses_default_branch(self, repo):
         _git(repo["ws"], "checkout", "-q", "main")
         gh = FakeGH()
@@ -190,7 +205,7 @@ class TestDeliveryAgent:
             verifier_summary={"verdict": "verified", "summary": "ok"})
         assert res.status == "delivered" and res.ci_status == "passed"
         assert res.pr_url.endswith("/pull/7") and res.pr_number == 7
-        assert _git(repo["bare"], "log", "--format=%s", "-1", "feat/lru") == "feat: add LRU cache"
+        assert _git(repo["bare"], "--git-dir=.", "log", "--format=%s", "-1", "feat/lru") == "feat: add LRU cache"
         assert "## Decisions made without a human" in gh.body
         assert "treat capacity=0 as no-op" in gh.body and "**passed**" in gh.body
         assert "will not be merged automatically" in gh.body
@@ -266,7 +281,7 @@ class TestDeliveryAgent:
         (repo["ws"] / "extra.py").write_text("x = 1\n")
         res = _agent(FakeGH(checks=[[{"name": "ci", "bucket": "pass"}]])).run(repo["task"])
         assert res.status == "delivered" and res.warnings
-        assert _git(repo["bare"], "log", "--format=%s", "-1", "feat/lru") == "chore: pending"
+        assert _git(repo["bare"], "--git-dir=.", "log", "--format=%s", "-1", "feat/lru") == "chore: pending"
 
     def test_real_push_argv_has_no_force(self, monkeypatch, tmp_path):
         seen = {}
@@ -337,3 +352,23 @@ class TestDeliveryInPipeline:
         assert agents["deliver"].calls == 0
         out = json.load(open(tmp_path / "out" / "d2.json"))
         assert out["result"]["verdict"] == "verified"       # not blanked by skipped deliver
+
+
+def test_pr_body_file_is_utf8(tmp_path, monkeypatch):
+    """Windows defaults to a legacy code page, which can't write an emoji and
+    would garble the dashes every PR body contains."""
+    seen = {}
+
+    def gh(args):
+        if args[:2] == ["pr", "create"]:
+            with open(args[args.index("--body-file") + 1], "rb") as f:
+                seen["body"] = f.read().decode("utf-8")
+            return subprocess.CompletedProcess(args, 0, "https://github.com/o/r/pull/7\n", "")
+        return subprocess.CompletedProcess(args, 0, "[]", "")
+
+    agent = DeliveryAgent(gh=gh)
+    monkeypatch.setattr(agent, "_pr_body", lambda *a, **k: "Add caf\u00e9 \u2014 \U0001f680")
+    _, number, err = agent._ensure_draft_pr(
+        {"task_id": "t1", "description": "x"}, "o/r", "main", "b", "b", str(tmp_path), None, None)
+    assert (number, err) == (7, None)
+    assert seen["body"] == "Add caf\u00e9 \u2014 \U0001f680"

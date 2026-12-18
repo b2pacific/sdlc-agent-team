@@ -34,11 +34,16 @@ from utils.command_policy import DEFAULT_RISK_RULES  # noqa: E402  (re-exported 
 
 
 def seed_risk_rules(db: DatabaseManager):
-    if db.risk_rules_exist():
-        return
+    """Add any default rule not stored yet. Existing databases pick up rules
+    added in later versions; rules the user changed or disabled are kept."""
+    existing = db.risk_rule_patterns()
+    added = 0
     for condition_type, pattern, description in DEFAULT_RISK_RULES:
-        db.add_risk_rule(condition_type, pattern, description, created_by="system")
-    logger.info(f"Seeded {len(DEFAULT_RISK_RULES)} default risk rules")
+        if pattern not in existing:
+            db.add_risk_rule(condition_type, pattern, description, created_by="system")
+            added += 1
+    if added:
+        logger.info(f"Seeded {added} default risk rule(s)")
 
 
 def run_orchestrator(db: DatabaseManager):

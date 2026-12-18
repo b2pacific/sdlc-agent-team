@@ -5,11 +5,12 @@
 *what the running process can touch*, so a command that slips past the policy
 (or a build script, test or git hook it triggers) is still confined.
 
-Backend: macOS Seatbelt (``sandbox-exec``). ``COMMAND_SANDBOX=auto`` picks it
-on macOS; there is no Linux backend yet, so with ``SANDBOX_REQUIRED=true``
-(the default) agent commands are refused there rather than run unconfined.
+Backends: macOS Seatbelt (``sandbox-exec``) and Windows AppContainer
+(``utils/win_sandbox``); ``COMMAND_SANDBOX=auto`` picks the one for this OS.
+There is no Linux backend yet, so with ``SANDBOX_REQUIRED=true`` (the default)
+agent commands are refused there rather than run unconfined.
 
-The profile:
+The Seatbelt profile (the Windows rules are described in ``win_sandbox``):
 
 - **Writes** only to the command's workspace, a per-workspace state dir
   (pip/npm/go/cargo/gem install locations are redirected there), temp dirs,
@@ -35,8 +36,10 @@ command and probe it in the next.)
 from __future__ import annotations
 
 import hashlib
+import locale
 import logging
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -50,7 +53,7 @@ SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 
 @dataclass(frozen=True)
 class SandboxStatus:
-    backend: str          # "seatbelt" | "none"
+    backend: str          # "seatbelt" | "appcontainer" | "none"
     active: bool          # commands will run confined
     refuse: bool          # commands must be refused (required but unavailable)
     reason: str = ""
@@ -77,6 +80,13 @@ def _probe_seatbelt() -> tuple[bool, str]:
     return True, ""
 
 
+def _probe_appcontainer() -> tuple[bool, str]:
+    if os.name != "nt":
+        return False, "AppContainer is Windows-only"
+    from utils import win_sandbox
+    return win_sandbox.probe()
+
+
 def status(refresh: bool = False) -> SandboxStatus:
     """Resolve (and cache) which backend agent commands run under."""
     global _status
@@ -87,10 +97,12 @@ def status(refresh: bool = False) -> SandboxStatus:
         mode = COMMAND_SANDBOX
         if mode == "off":
             _status = SandboxStatus("none", False, False, "COMMAND_SANDBOX=off")
-        elif mode in ("auto", "seatbelt"):
-            ok, why = _probe_seatbelt()
+        elif mode in ("auto", "seatbelt", "appcontainer"):
+            backend = mode if mode != "auto" else (
+                "appcontainer" if os.name == "nt" else "seatbelt")
+            ok, why = (_probe_appcontainer if backend == "appcontainer" else _probe_seatbelt)()
             if ok:
-                _status = SandboxStatus("seatbelt", True, False)
+                _status = SandboxStatus(backend, True, False)
             else:
                 _status = SandboxStatus(
                     "none", False, SANDBOX_REQUIRED,
@@ -143,9 +155,21 @@ def state_dir(workspace: str) -> str:
     return path
 
 
+def stop_processes(workspace: str) -> None:
+    """Stop whatever a finished run left running in *workspace*'s sandbox
+    (dev servers started in the background, the proxy relay). Installed
+    packages stay. Windows only: elsewhere nothing is tracked."""
+    if os.name == "nt":
+        from utils import win_sandbox
+        win_sandbox.forget(_state_path(workspace))
+
+
 def remove_state(workspace: str) -> None:
     """Delete a workspace's install state (called when the workspace is wiped)."""
     import shutil
+    if os.name == "nt":
+        from utils import win_sandbox
+        win_sandbox.forget(_state_path(workspace))
     shutil.rmtree(_state_path(workspace), ignore_errors=True)
 
 
@@ -316,18 +340,21 @@ def sandbox_env(base_env: dict, workspace: str, proxy_port: int | None) -> dict:
         "pyuser/bin", "npm-global/bin", "gobin", "cargo/bin", "gem/bin",
     )]
     env["PATH"] = os.pathsep.join(bins + [env.get("PATH", os.defpath)])
-    if proxy_port:
-        url = f"http://127.0.0.1:{proxy_port}"
-        for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy",
-                    "ALL_PROXY", "all_proxy", "npm_config_proxy",
-                    "npm_config_https_proxy"):
-            env[key] = url
-        env["NO_PROXY"] = env["no_proxy"] = "localhost,127.0.0.1,::1"
-        java = (f"-Dhttp.proxyHost=127.0.0.1 -Dhttp.proxyPort={proxy_port} "
-                f"-Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort={proxy_port} "
-                f"-Dhttp.nonProxyHosts=localhost|127.0.0.1")
-        env["MAVEN_OPTS"] = (env.get("MAVEN_OPTS", "") + " " + java).strip()
-        env["GRADLE_OPTS"] = (env.get("GRADLE_OPTS", "") + " " + java).strip()
+    return _with_proxy(env, proxy_port) if proxy_port else env
+
+
+def _with_proxy(env: dict, proxy_port: int) -> dict:
+    url = f"http://127.0.0.1:{proxy_port}"
+    for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy",
+                "ALL_PROXY", "all_proxy", "npm_config_proxy",
+                "npm_config_https_proxy"):
+        env[key] = url
+    env["NO_PROXY"] = env["no_proxy"] = "localhost,127.0.0.1,::1"
+    java = (f"-Dhttp.proxyHost=127.0.0.1 -Dhttp.proxyPort={proxy_port} "
+            f"-Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort={proxy_port} "
+            f"-Dhttp.nonProxyHosts=localhost|127.0.0.1")
+    env["MAVEN_OPTS"] = (env.get("MAVEN_OPTS", "") + " " + java).strip()
+    env["GRADLE_OPTS"] = (env.get("GRADLE_OPTS", "") + " " + java).strip()
     return env
 
 
@@ -335,16 +362,62 @@ def sandbox_env(base_env: dict, workspace: str, proxy_port: int | None) -> dict:
 # Execution
 # ---------------------------------------------------------------------------
 
+# python.org / Store installs on Windows have no python3.exe; the name resolves to
+# a stub that only prints "Python was not found". Agents write python3 by habit.
+_WIN_PYTHON3 = re.compile(r"(^|[;&|(]\s*)python3(?=\s|$)")
+
+
 def _kill_group(proc: subprocess.Popen) -> None:
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                       capture_output=True)
+        return
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
         pass
 
 
-def run(command: str, cwd: str, timeout: float | None = None,
+def _workspace_root(cwd: str) -> str:
+    """The task workspace *cwd* is in, or *cwd* itself outside WORKSPACE_DIR."""
+    from config import WORKSPACE_DIR
+    cwd, root = _real(cwd), _real(WORKSPACE_DIR)
+    if cwd.startswith(root + os.sep):
+        name = cwd[len(root) + 1:].split(os.sep)[0]
+        if not name.startswith("_"):  # _repo_cache, _sandbox: not task workspaces
+            return os.path.join(root, name)
+    return cwd
+
+
+def _run_windows(command: str | list, cwd: str, timeout: float | None, env: dict,
+                 proxy_port: int | None) -> subprocess.CompletedProcess:
+    from config import SANDBOX_NETWORK
+    from utils import win_sandbox
+    if isinstance(command, list):
+        cmdline, encoding = subprocess.list2cmdline(command), "utf-8"
+    else:
+        cmdline = win_sandbox.shell_command(_WIN_PYTHON3.sub(r"\1python", command))
+        encoding = locale.getpreferredencoding(False)
+    workspace = _workspace_root(cwd)
+    try:
+        code, out, err = win_sandbox.run(
+            cmdline, _real(cwd), workspace, state_dir(workspace),
+            sandbox_env(env, workspace, None), SANDBOX_NETWORK, proxy_port, _with_proxy, timeout)
+    except win_sandbox.SandboxError as e:
+        # Never fall back to running unconfined.
+        return subprocess.CompletedProcess(command, 126, "", f"Refused by the sandbox: {e}")
+    out, err = (b.decode(encoding, "replace").replace("\r\n", "\n") for b in (out, err))
+    if code is None:
+        raise subprocess.TimeoutExpired(command, timeout, output=out, stderr=err)
+    return subprocess.CompletedProcess(command, code, out, err)
+
+
+def run(command: str | list, cwd: str, timeout: float | None = None,
         env: dict | None = None, trusted: bool = False) -> subprocess.CompletedProcess:
-    """Run *command* via ``/bin/sh -c`` inside the sandbox.
+    """Run *command* inside the sandbox.
+
+    A string goes through the shell (``/bin/sh -c``, or cmd.exe on Windows); a
+    list is executed directly, with no shell parsing of its arguments.
 
     Mirrors ``subprocess.run(command, shell=True, capture_output=True,
     text=True, cwd=cwd, timeout=timeout, env=env)``: returns a
@@ -370,16 +443,29 @@ def run(command: str, cwd: str, timeout: float | None = None,
         if SANDBOX_NETWORK == "allowlist":
             from utils import egress_proxy
             proxy_port = egress_proxy.start(SANDBOX_ALLOWED_DOMAINS)
+        if st.backend == "appcontainer":
+            return _run_windows(command, cwd, timeout, base, proxy_port)
         full_env = sandbox_env(base, cwd, proxy_port)
-        argv = [SANDBOX_EXEC, "-p", build_profile(cwd),
-                "/bin/sh", "-c", command]
+        argv = [SANDBOX_EXEC, "-p", build_profile(cwd)]
     else:
         full_env = with_git_ceiling(dict(base), cwd)
-        argv = ["/bin/sh", "-c", command]
+        argv = []
+
+    shell = False
+    if isinstance(command, list):
+        argv += command
+    elif os.name == "nt":
+        argv, shell = _WIN_PYTHON3.sub(r"\1python", command), True
+    else:
+        argv += ["/bin/sh", "-c", command]
 
     proc = subprocess.Popen(
-        argv, cwd=cwd, env=full_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        argv, shell=shell, cwd=cwd, env=full_env,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         stdin=subprocess.DEVNULL, text=True, errors="replace", start_new_session=True,
+        # Lists are the orchestrator's own git calls: git speaks UTF-8 everywhere,
+        # while Windows would decode it with the legacy code page.
+        encoding="utf-8" if isinstance(command, list) else None,
     )
     try:
         out, err = proc.communicate(timeout=timeout)

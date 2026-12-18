@@ -265,7 +265,6 @@ class TestNotify:
         """conftest must keep every test from notifying the developer's machine."""
         import config
         assert config.NOTIFY_DESKTOP is False
-        assert config.SLACK_APPROVAL_NOTIFY_EMAIL == ""
 
     def test_disabled_sends_nothing(self, monkeypatch):
         import config
