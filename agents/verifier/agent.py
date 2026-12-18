@@ -133,6 +133,16 @@ class VerifierAgent:
             content = spec.get("content", "")
             run_command = spec.get("run_command", "")
             dest = self._safe_join(workspace, path)
+            if dest is not None and os.path.exists(dest):
+                # Never clobber a real file (the model sometimes reuses the name
+                # of an existing test); the oracle is a throwaway probe.
+                results.append({
+                    "criterion": criterion, "feasible": True, "executed": False,
+                    "passed": None, "run_command": run_command,
+                    "skip_reason": f"oracle path {path!r} already exists; not overwritten",
+                    "output": "",
+                })
+                continue
             if dest is None or not content or not run_command:
                 results.append({
                     "criterion": criterion, "feasible": True, "executed": False,
@@ -147,7 +157,15 @@ class VerifierAgent:
                 with open(dest, "w") as f:
                     f.write(content)
                 run_command = self._normalize_oracle_command(run_command, workspace)
-                res = run_shell(run_command, cwd=workspace)
+                try:
+                    res = run_shell(run_command, cwd=workspace)
+                finally:
+                    # The oracle is the verifier's probe, not a deliverable:
+                    # remove it so it is never committed or pushed.
+                    try:
+                        os.remove(dest)
+                    except OSError:
+                        pass
                 results.append({
                     "criterion": criterion, "feasible": True, "executed": True,
                     "passed": res.ok, "run_command": res.command,

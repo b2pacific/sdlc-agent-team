@@ -12,14 +12,14 @@ When a task is picked up, the router LLM classifies it and selects a pipeline te
 
 | Template | Stages | Use Case |
 |----------|--------|----------|
-| `full_sdlc` | PM → Builder → Reviewer → TestDesigner → QA → Verifier | Building new code from a description (Verifier gates the terminal status on acceptance-criteria + independent oracles) |
+| `full_sdlc` | PM → Builder → Reviewer → TestDesigner → QA → Verifier → (Deliver, opt-in) | Building new code from a description (Verifier gates the terminal status on acceptance-criteria + independent oracles) |
 | `research_only` | Research | Knowledge queries, explanations, summaries |
 | `spec_only` | PM | Requirements / user stories only |
 | `review_only` | Reviewer | Reviewing existing code |
 | `qa_only` | TestDesigner → QA | Testing existing code (lists cases AND runs them) |
 | `test_design` | TestDesigner | List test cases for existing code without executing them |
 | `plan_and_build` | Planner → Builder | Quick prototypes, no review/test |
-| `build_and_test` | Builder → TestDesigner → QA → Verifier | Code + tests + acceptance verification, no formal review |
+| `build_and_test` | Builder → TestDesigner → QA → Verifier → (Deliver, opt-in) | Code + tests + acceptance verification, no formal review |
 | `productivity` | Productivity | Email and calendar management |
 | `content_create` | Content | Draft or publish social content |
 | `curate` | Research | Fetch and summarise RSS feeds / URLs |
@@ -63,6 +63,7 @@ A task can pin its routing by including a `Pipeline type: <name>` line anywhere 
 | TestDesigner | `agents/test_designer/agent.py` | LLM-powered: builds a structured code inventory and lists prioritised test cases (no test code, no execution). Output feeds the QA agent or stands alone as the `test_design` pipeline result |
 | QA/SDET | `agents/qa/agent.py` | LLM-powered: takes test cases from TestDesigner, generates executable test code, self-reviews assertions, runs them in chunks, analyses coverage |
 | Verifier | `agents/verifier/agent.py` | LLM-powered (gap 5): when the pipeline has no PM spec (`build_and_test`, `plan_and_build`) it first derives acceptance criteria from the task description, so it never silently passes through; maps each acceptance criterion → satisfying test/code (traceability), and generates + runs **independent** property/golden oracle tests against the real implementation to break the LLM-checks-LLM circularity. `unmet` verdict loops back to `coding` (`VERIFIER_MAX_RETRIES`), then escalates. Runs after QA in `full_sdlc`/`build_and_test` |
+| Delivery | `agents/delivery/agent.py` | Phase 3, opt-in per task: pushes the agent branch, opens a **draft** PR (task, commits, QA/verifier results, autonomous decisions), waits for CI; a CI failure loops back to coding with the failing logs (no workspace wipe), bounded by `DELIVERY_MAX_CI_FIXES`. Never merges, never force-pushes, never pushes the default branch. The only stage that uses credentials, via fixed trusted commands |
 | Debugger | `agents/debugger/agent.py` | LLM-powered with tool use: fetches external context to research failures, generates patch plans; applies via Builder |
 | SelfMonitor | `agents/self_monitor/agent.py` | Watches the team's own vital signs (gap 2): rolling success rate, stuck-task count, escalation backlog. Fires `monitor_alerts` (reusing the external monitor's alert table + WebSocket push) on threshold trips, deduped by `[kind]` prefix. Runs on a periodic orchestrator sweep (`SELF_MONITOR_INTERVAL`) |
 | Research | `agents/research/agent.py` | LLM-powered: answers queries with insights, sources, and summaries; cached in DB |
@@ -240,6 +241,10 @@ The planner generates plans using these step types, executed sequentially by the
 | `SANDBOX_ALLOWED_DOMAINS` / `SANDBOX_EXTRA_DOMAINS` | registries + GitHub | Domains sandboxed commands may reach (subdomains included); `EXTRA` appends to the default list |
 | `SANDBOX_DENY_READ_EXTRA` / `SANDBOX_ALLOW_WRITE_EXTRA` | `""` | Extra comma-separated paths to hide from / make writable for sandboxed commands |
 | `SANDBOX_STATE_DIR` | `workspace/_sandbox` | Per-workspace redirected install dirs; removed when a task workspace is wiped |
+| `DELIVERY_DEFAULT` | `false` | Deliver (push + draft PR + CI watch) every code task, not just opted-in ones |
+| `DELIVERY_CI_TIMEOUT_SEC` / `DELIVERY_CI_POLL_SEC` | `1200` / `20` | How long / how often the deliver stage waits on PR checks |
+| `DELIVERY_NO_CI_GRACE_SEC` | `90` | No checks after this long = the repo has no CI |
+| `DELIVERY_MAX_CI_FIXES` | `2` | CI failures sent back to coding before giving up |
 | `AUTONOMY_LEVEL` | `autonomous` | `supervised` (humans answer everything), `autonomous` (tech-lead decider answers what a human doesn't own), `unattended` (also times out human-owned questions) |
 | `MAX_AUTONOMOUS_DECISIONS` | `3` | Escalations the decider may resolve per task before a human is required |
 | `NEEDS_INPUT_TIMEOUT_HOURS` | `24` | `unattended` only: fail a task parked in `needs_input` this long, with a report |
@@ -251,6 +256,20 @@ The planner generates plans using these step types, executed sequentially by the
 | `KNOWLEDGE_EMBEDDING_MODEL` | `text-embedding-3-small` | OpenAI embedding model used by the knowledge agent |
 | `MONITOR_CHECK_INTERVAL` | `300` | Seconds between monitor sweep runs in the orchestrator loop |
 | `BRIEFING_LOOKBACK_HOURS` | `24` | Hours of task history included in a daily briefing |
+
+## Delivery (Phase 3)
+
+Opt in per task with `"deliver": true` in the task JSON (stored as task metadata) or a `Deliver: pr` line in the description; `DELIVERY_DEFAULT=true` delivers every code task. The `deliver` stage (`skip_if="delivery_not_requested"`) runs after the verifier:
+
+1. Skips (recorded, not a failure) when the workspace has no GitHub `origin` — internal task workspaces are local-only.
+2. Refuses to deliver from the default branch / `main` / `master` / a detached HEAD; commits any pending agent changes.
+3. `git push --set-upstream origin HEAD:refs/heads/<branch>` with `git_manager._git_env()` (never a force flag). On a permission denial with `GITHUB_USERNAME` set, forks via `gh repo fork` and pushes there (PR head `user:branch`).
+4. Reuses an open PR for the branch, else `gh pr create --draft` with a body listing the task, commits, QA/verifier verdicts and every decision made without a human.
+5. Polls `gh pr checks` until done (`DELIVERY_CI_TIMEOUT_SEC`; no checks within `DELIVERY_NO_CI_GRACE_SEC` = no CI). On failure, `gh run view --log-failed` tails become the coding agent's `last_error` (`delivery_ci_failed` predicate); fix commits are pushed to the same PR on the next pass.
+
+Live test against real GitHub: `python eval/delivery_live.py` uses the private fixture repo `b2pacific/sdlc-agent-delivery-test` (no CI; never push to its `main`); details in `eval/RUNBOOK.md` §9.
+
+GitHub calls use the `gh` CLI with `GIT_IDENTITY` (your own login for `user`, the bot token for `bot`). The output JSON carries the delivery result (PR URL, CI status) plus the verifier/QA verdict. Verifier oracle files are deleted after running (and may never overwrite an existing file), so they are never pushed.
 
 ## Task workspaces
 
