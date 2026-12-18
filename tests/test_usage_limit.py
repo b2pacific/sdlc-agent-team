@@ -168,3 +168,13 @@ def test_code_intent_guard_leaves_research_alone(desc):
     from orchestrator.router import PIPELINE_TEMPLATES, _enforce_code_intent
     routed = _enforce_code_intent(PIPELINE_TEMPLATES["research_quick"], desc)
     assert routed.pipeline_type == "research_quick"
+
+
+@pytest.mark.parametrize("desc,expected", [
+    ("Create flatten.py with flatten(d). Include pytest tests.", "build_and_test"),
+    ("Parser must raise ValueError on bad input", "build_and_test"),
+    ("Hack together a throwaway script that prints the date", "plan_and_build"),
+])
+def test_verification_guard(desc, expected):
+    from orchestrator.router import PIPELINE_TEMPLATES, _enforce_verification
+    assert _enforce_verification(PIPELINE_TEMPLATES["plan_and_build"], desc).pipeline_type == expected
