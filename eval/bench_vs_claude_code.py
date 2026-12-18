@@ -27,6 +27,8 @@ time, final status, and whether a human was needed (team: needs_input).
     python eval/bench_vs_claude_code.py                    # all tasks, both systems
     python eval/bench_vs_claude_code.py --only lru_cache   # one task
     python eval/bench_vs_claude_code.py --systems claude_code
+    python eval/bench_vs_claude_code.py --max-runs 1       # one piece, then stop
+    python eval/bench_vs_claude_code.py --resume latest --max-runs 1   # the next piece
 
 Writes eval/bench/runs/<timestamp>/{REPORT.md,results.json} and keeps each
 system's final workspace for inspection.
@@ -227,6 +229,19 @@ def _wait_for_reset() -> None:
         time.sleep(min(60, max(1, until - time.time())))
 
 
+def load_run(name: str) -> tuple[str, list[dict]]:
+    """An earlier run's folder and its valid results."""
+    if name == "latest":
+        name = max((d for d in os.listdir(RUNS_DIR)
+                    if os.path.isdir(os.path.join(RUNS_DIR, d))), default="")
+    run_dir = os.path.join(RUNS_DIR, os.path.basename(name.rstrip("/")))
+    if not name or not os.path.isdir(run_dir):
+        raise SystemExit(f"no such run: {name or 'latest'}")
+    path = os.path.join(run_dir, "results.json")
+    results = json.load(open(path)) if os.path.exists(path) else []
+    return run_dir, [r for r in results if not r.get("invalid")]
+
+
 # --------------------------------------------------------------------------- report
 def _report(results: list[dict], run_dir: str, model: str) -> str:
     def agg(system):
@@ -280,6 +295,12 @@ def main() -> int:
     ap.add_argument("--cc-timeout", type=int, default=1800)
     ap.add_argument("--limit-retries", type=int, default=1,
                     help="re-runs of a task after waiting out a usage limit")
+    ap.add_argument("--resume", metavar="RUN",
+                    help="continue an earlier run (its folder name, or 'latest'): "
+                         "finished task/system pairs are kept, the rest are run")
+    ap.add_argument("--max-runs", type=int, default=0,
+                    help="stop after this many task/system runs (0 = no limit); "
+                         "continue later with --resume")
     args = ap.parse_args()
 
     _unlock()       # in case an earlier run was killed while they were locked
@@ -289,12 +310,19 @@ def main() -> int:
              for t in sorted(os.listdir(TASKS_DIR))
              if os.path.isdir(os.path.join(TASKS_DIR, t)) and (not args.only or t in args.only)]
     systems = [s.strip() for s in args.systems.split(",") if s.strip()]
-    run_dir = os.path.join(RUNS_DIR, time.strftime("%Y%m%d-%H%M%S"))
-    os.makedirs(run_dir)
-    results = []
+    if args.resume:
+        run_dir, results = load_run(args.resume)
+    else:
+        run_dir, results = os.path.join(RUNS_DIR, time.strftime("%Y%m%d-%H%M%S")), []
+        os.makedirs(run_dir)
+    done = {(r["task"], r["system"]) for r in results}
+    runs = 0
     for task in tasks:
         expected = expected_total(task["id"])
         for system in systems:
+            if (task["id"], system) in done or (args.max_runs and runs >= args.max_runs):
+                continue
+            runs += 1
             for attempt in range(1, args.limit_retries + 2):
                 from utils import usage_pause
                 if usage_pause.is_paused():
@@ -325,6 +353,7 @@ def main() -> int:
                 break
             score = run_hidden_tests(ws, os.path.join(TASKS_DIR, task["id"], "hidden"))
             score["total"] = max(score["total"], expected)
+            shutil.rmtree(wsdir, ignore_errors=True)    # left by an interrupted run
             shutil.copytree(scratch, wsdir, symlinks=True)
             shutil.rmtree(scratch, ignore_errors=True)
             results.append({"task": task["id"], "difficulty": task["difficulty"],

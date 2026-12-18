@@ -88,3 +88,41 @@ def test_answers_are_unreadable_while_a_system_works(tmp_path, monkeypatch):
                 secret.read_text()
             raise RuntimeError("system crashed")
     assert secret.read_text() == "answer"
+
+
+def test_resume_runs_only_what_is_missing(tmp_path, monkeypatch):
+    from eval import bench_vs_claude_code as bench
+    tasks, runs = tmp_path / "tasks", tmp_path / "runs"
+    for t in ("a", "b"):
+        (tasks / t).mkdir(parents=True)
+        (tasks / t / "task.json").write_text(json.dumps(
+            {"id": t, "difficulty": "easy", "description": t}))
+    calls = []
+
+    def system(name):
+        def run(task, ws, *_):
+            calls.append((task["id"], name))
+            return {"status": "completed", "cost_usd": 1.0}
+        return run
+    monkeypatch.setattr(bench, "TASKS_DIR", str(tasks))
+    monkeypatch.setattr(bench, "RUNS_DIR", str(runs))
+    monkeypatch.setattr(bench, "expected_total", lambda t: 1)
+    monkeypatch.setattr(bench, "run_hidden_tests", lambda *a, **k: {
+        "passed": 1, "failed": 0, "total": 1, "error": "", "output": ""})
+    monkeypatch.setattr(bench, "run_team", system("team"))
+    monkeypatch.setattr(bench, "run_claude_code", system("claude_code"))
+
+    def main(*argv):
+        monkeypatch.setattr(sys, "argv", ["bench", *argv])
+        assert bench.main() == 0
+    main("--max-runs", "1")
+    assert calls == [("a", "team")]
+    # An invalid (usage limit) result is run again.
+    path = next(runs.iterdir()) / "results.json"
+    saved = json.loads(path.read_text())
+    path.write_text(json.dumps(saved + [{**saved[0], "system": "claude_code", "invalid": True}]))
+    main("--resume", "latest")
+    assert calls == [("a", "team"), ("a", "claude_code"), ("b", "team"), ("b", "claude_code")]
+    assert len(list(runs.iterdir())) == 1 and len(json.loads(path.read_text())) == 4
+    main("--resume", "latest")
+    assert len(calls) == 4
