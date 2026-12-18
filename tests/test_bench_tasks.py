@@ -69,3 +69,22 @@ def test_seed_tests_pass_before_and_after_reference(tmp_path, task_id, with_refe
     r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests"],
                        cwd=ws, capture_output=True, text=True)
     assert r.returncode == 0, r.stdout + r.stderr
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX permissions")
+def test_answers_are_unreadable_while_a_system_works(tmp_path, monkeypatch):
+    from eval import bench_vs_claude_code as bench
+    answers = tmp_path / "tasks"
+    (answers / "t" / "hidden").mkdir(parents=True)
+    secret = answers / "t" / "hidden" / "x.py"
+    secret.write_text("answer")
+    monkeypatch.setattr(bench, "TASKS_DIR", str(answers))
+    monkeypatch.setattr(bench, "RUNS_DIR", str(tmp_path / "runs"))
+    with pytest.raises(RuntimeError):
+        with bench.answers_locked():
+            with pytest.raises(PermissionError):
+                os.listdir(answers)
+            with pytest.raises(PermissionError):
+                secret.read_text()
+            raise RuntimeError("system crashed")
+    assert secret.read_text() == "answer"

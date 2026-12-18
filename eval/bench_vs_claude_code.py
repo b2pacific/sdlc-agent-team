@@ -10,6 +10,7 @@ starting point, and scored the same way:
 - seed/       optional starting repository (bug-fix / add-to-existing tasks)
 - hidden/     acceptance tests NEITHER system ever sees; they are copied in
               only after the system finishes, and run in the command sandbox
+- neither system can read this folder or earlier runs while it works
 - reference/  a known-good solution; the hidden tests are validated against it
               (tests/test_bench_tasks.py) and it fixes each task's test count
 
@@ -33,6 +34,7 @@ system's final workspace for inspection.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import shutil
@@ -120,6 +122,29 @@ def expected_total(task_id: str) -> int:
     if r["failed"] or not r["total"]:
         raise RuntimeError(f"{task_id}: hidden tests don't pass on the reference: {r}")
     return r["total"]
+
+
+# --------------------------------------------------------------------------- isolation
+def _unlock(mode: int = 0o755) -> None:
+    for d in (TASKS_DIR, RUNS_DIR):
+        if os.path.isdir(d):
+            os.chmod(d, mode)
+
+
+@contextlib.contextmanager
+def answers_locked():
+    """Make the task set and all earlier runs unreadable while a system works.
+
+    Both systems may read files outside their workspace, and they do: the
+    team's context scout once found the task folder, which also holds the
+    hidden tests and the reference solution. Workspaces live outside the repo
+    for the same reason.
+    """
+    _unlock(0o000)
+    try:
+        yield
+    finally:
+        _unlock()
 
 
 # --------------------------------------------------------------------------- systems
@@ -257,6 +282,7 @@ def main() -> int:
                     help="re-runs of a task after waiting out a usage limit")
     args = ap.parse_args()
 
+    _unlock()       # in case an earlier run was killed while they were locked
     import config
     model = config.CLAUDE_CODE_SMART_MODEL if hasattr(config, "CLAUDE_CODE_SMART_MODEL") else ""
     tasks = [json.load(open(os.path.join(TASKS_DIR, t, "task.json")))
@@ -274,13 +300,17 @@ def main() -> int:
                 if usage_pause.is_paused():
                     _wait_for_reset()
                 wsdir = os.path.join(run_dir, task["id"], system + (f"_try{attempt}" if attempt > 1 else ""))
-                ws = _fresh_workspace(task["id"], wsdir)
+                # Outside the repo, so neither the answers nor this project's own
+                # CLAUDE.md are in a parent folder. Moved to run_dir afterwards.
+                scratch = os.path.realpath(tempfile.mkdtemp(prefix="work-"))
+                ws = _fresh_workspace(task["id"], os.path.join(scratch, task["id"]))
                 print(f"[bench] {task['id']} / {system} …", flush=True)
                 t0 = time.time()
                 started = time.time()
                 try:
-                    meta = (run_team(task, ws, run_dir) if system == "team" else
-                            run_claude_code(task, ws, run_dir, model, args.cc_budget, args.cc_timeout))
+                    with answers_locked():
+                        meta = (run_team(task, ws, scratch) if system == "team" else
+                                run_claude_code(task, ws, scratch, model, args.cc_budget, args.cc_timeout))
                 except Exception as e:  # noqa: BLE001 — a crash is a scored failure
                     meta = {"status": "crashed", "cost_usd": 0.0, "error": repr(e)[:500]}
                 wall = time.time() - t0
@@ -295,6 +325,8 @@ def main() -> int:
                 break
             score = run_hidden_tests(ws, os.path.join(TASKS_DIR, task["id"], "hidden"))
             score["total"] = max(score["total"], expected)
+            shutil.copytree(scratch, wsdir, symlinks=True)
+            shutil.rmtree(scratch, ignore_errors=True)
             results.append({"task": task["id"], "difficulty": task["difficulty"],
                             "system": system, "expected": expected, "score": score,
                             "meta": meta, "wall_s": round(wall, 1),
