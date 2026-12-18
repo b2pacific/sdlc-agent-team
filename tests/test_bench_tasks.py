@@ -1,0 +1,66 @@
+"""The head-to-head benchmark must itself be trustworthy.
+
+For every task in eval/bench/tasks:
+- its hidden acceptance tests PASS against the reference solution (a wrong
+  hidden test would unfairly fail both systems), and
+- they FAIL against the untouched starting point (the task isn't pre-solved).
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+
+import pytest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TASKS = os.path.join(ROOT, "eval", "bench", "tasks")
+TASK_IDS = sorted(d for d in os.listdir(TASKS) if os.path.isdir(os.path.join(TASKS, d)))
+
+
+def _workspace(tmp_path, task_id, with_reference: bool):
+    ws = tmp_path / "ws"
+    seed = os.path.join(TASKS, task_id, "seed")
+    if os.path.isdir(seed):
+        shutil.copytree(seed, ws)
+    else:
+        ws.mkdir()
+    if with_reference:
+        shutil.copytree(os.path.join(TASKS, task_id, "reference"), ws, dirs_exist_ok=True)
+    return ws
+
+
+def _run_hidden(ws, task_id):
+    from eval.bench_vs_claude_code import run_hidden_tests
+    return run_hidden_tests(str(ws), os.path.join(TASKS, task_id, "hidden"),
+                            python=sys.executable, sandboxed=False)
+
+
+def test_tasks_present():
+    assert len(TASK_IDS) >= 6
+    for t in TASK_IDS:
+        spec = json.load(open(os.path.join(TASKS, t, "task.json")))
+        assert spec["id"] == t and spec["description"] and spec["difficulty"]
+        assert os.listdir(os.path.join(TASKS, t, "hidden"))
+
+
+@pytest.mark.parametrize("task_id", TASK_IDS)
+def test_hidden_tests_pass_on_reference(tmp_path, task_id):
+    r = _run_hidden(_workspace(tmp_path, task_id, with_reference=True), task_id)
+    assert r["total"] > 0 and r["failed"] == 0 and r["passed"] == r["total"], r
+
+
+@pytest.mark.parametrize("task_id", TASK_IDS)
+def test_hidden_tests_fail_on_starting_point(tmp_path, task_id):
+    r = _run_hidden(_workspace(tmp_path, task_id, with_reference=False), task_id)
+    assert r["passed"] < r["total"] or r["total"] == 0 or r["error"], r
+
+
+def test_seed_tests_still_pass_on_reference(tmp_path):
+    """inventory_feature's existing tests must keep passing (the task says so)."""
+    ws = _workspace(tmp_path, "inventory_feature", with_reference=True)
+    r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests"],
+                       cwd=ws, capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr

@@ -1,0 +1,5 @@
+{
+  "id": "token_bucket",
+  "difficulty": "medium",
+  "description": "Create rate_limiter.py with a class TokenBucket(capacity, refill_rate, clock=time.monotonic).\n- capacity: max tokens (int > 0, else ValueError). refill_rate: tokens added per second (float >= 0, else ValueError).\n- clock: a zero-argument callable returning seconds; used for all time measurements (tests inject a fake clock).\n- The bucket starts full.\n- allow(tokens=1) -> bool: if at least `tokens` tokens are available, consume them and return True; otherwise consume nothing and return False. tokens <= 0 raises ValueError.\n- available() -> float: the current number of tokens.\n- Tokens refill continuously (fractional tokens accumulate) at refill_rate per elapsed second, never exceeding capacity.\nInclude pytest tests."
+}

@@ -26,11 +26,12 @@ build/
 workspace/
 outputs/
 eval/runs/
+eval/bench/runs/
 plans/
 code_reviews/
 qa_reports/
 locks/
-tasks/
+/tasks/
 
 # Local tool state (editor/assistant settings, code graph cache)
 .claude/

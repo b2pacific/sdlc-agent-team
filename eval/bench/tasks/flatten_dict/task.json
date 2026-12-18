@@ -1,0 +1,5 @@
+{
+  "id": "flatten_dict",
+  "difficulty": "hard",
+  "description": "Create flatten.py with flatten(d: dict, sep: str = '.') -> dict.\n- Nested dict keys are joined with sep: {'a': {'b': 1}} -> {'a.b': 1}.\n- Lists are flattened using the element index as the key segment: {'a': [10, {'b': 2}]} -> {'a.0': 10, 'a.1.b': 2}.\n- Empty dicts and empty lists are kept as leaf values: {'a': {}, 'b': []} -> {'a': {}, 'b': []}.\n- Non-string keys are converted with str(): {1: {2: 'x'}} -> {'1.2': 'x'}.\n- If any key (after str()) contains sep, raise ValueError.\n- An empty top-level dict returns {}. The input must not be mutated.\n- Scalars (including None) are leaves.\nInclude pytest tests."
+}

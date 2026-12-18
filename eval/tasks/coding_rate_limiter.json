@@ -1,0 +1,8 @@
+{
+  "task_id": "eval_coding_rate_limiter",
+  "workflow": "coding",
+  "difficulty": "medium",
+  "expect_pipeline": null,
+  "description": "Create a Python module `token_bucket.py` implementing a thread-safe TokenBucket rate limiter. Constructor takes `capacity` (max burst) and `refill_rate` (tokens added per second). Provide `try_acquire(tokens=1) -> bool` (non-blocking) and `acquire(tokens=1)` (blocks until enough tokens). Tokens refill continuously based on elapsed wall-clock time, capped at capacity. Include pytest unit tests covering: burst up to capacity, refill over time, try_acquire returning False when empty, and thread-safety under concurrent acquirers.",
+  "status": "pending"
+}

@@ -1,0 +1,8 @@
+{
+  "task_id": "eval_pm_decompose_todo_cli",
+  "workflow": "pm",
+  "difficulty": "medium",
+  "expect_pipeline": "decompose",
+  "description": "Build a command-line todo application in Python with commands to add, list, complete, and delete tasks, JSON-file persistence, and unit tests. Break this into a dependency-ordered set of sub-tasks suitable for independent execution.\n\nPipeline type: decompose",
+  "status": "pending"
+}

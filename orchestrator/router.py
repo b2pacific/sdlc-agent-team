@@ -558,9 +558,9 @@ def _gate_decompose(defn: PipelineDefinition, task: dict) -> PipelineDefinition:
 # the deliverable is changed code, which needs a workspace + shell regardless of
 # which pipeline the router LLM picks for itself.
 _CODE_INTENT_VERBS = (
-    "implement", "build a", "build an", "create a", "create an", "write a",
-    "write the", "add ", "fix ", "refactor", "patch", "rewrite", "extend the",
-    "modify", "debug", "make it pass", "make the test", "get the test",
+    "implement", "build ", "create ", "write ", "add ", "fix ", "refactor",
+    "patch", "rewrite", "extend the", "modify", "debug", "make it pass",
+    "make the test", "get the test",
 )
 # Objects that mark the work as code (not prose/spec/research). Kept tight to
 # avoid substring false positives (e.g. "function" matches "non-functional
@@ -685,6 +685,11 @@ def route_task(task: dict, model: str = None) -> PipelineDefinition:
     except PipelineMismatch:
         raise
     except Exception as e:
+        from utils import usage_pause
+        if usage_pause.is_paused():
+            # Don't persist a keyword-fallback route chosen only because the
+            # LLM is unavailable; the task is re-queued and routed after reset.
+            raise
         fallback = keyword_router(description)
         logger.error(
             f"Router LLM failed, falling back to keyword_router "

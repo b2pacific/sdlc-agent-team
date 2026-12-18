@@ -22,7 +22,7 @@ def _is_non_transient(e: Exception) -> bool:
     # LlmTruncatedError is also non-retryable: retrying just burns the
     # already-exhausted budget again. The caller (research agent etc.)
     # surfaces the truncation with a helpful message.
-    if type(e).__name__ in ("LlmCircuitOpen", "LlmTruncatedError"):
+    if type(e).__name__ in ("LlmCircuitOpen", "LlmTruncatedError", "LlmUsageLimitError"):
         return True
     msg = str(e)
     return any(m in msg for m in _NON_TRANSIENT_MARKERS)

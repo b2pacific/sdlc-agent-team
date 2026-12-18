@@ -1,0 +1,8 @@
+{
+  "task_id": "eval_pm_ratelimit_criteria",
+  "workflow": "pm",
+  "difficulty": "easy",
+  "expect_pipeline": "spec_only",
+  "description": "Write detailed acceptance criteria and edge cases for adding rate-limiting middleware to an existing REST API. Consider per-user vs per-IP limits, burst vs sustained limits, the response when a limit is exceeded (status code, headers), configuration, and observability.\n\nPipeline type: spec_only",
+  "status": "pending"
+}

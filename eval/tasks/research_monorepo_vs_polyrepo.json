@@ -1,0 +1,8 @@
+{
+  "task_id": "eval_research_monorepo_vs_polyrepo",
+  "workflow": "research",
+  "difficulty": "medium",
+  "expect_pipeline": null,
+  "description": "Compare monorepo vs polyrepo for a mid-size engineering organisation (say 50-150 engineers). Cover trade-offs in build/CI tooling, dependency management, code ownership and review, and scaling. Conclude with a decision framework describing which contexts favour each. Cite sources.",
+  "status": "pending"
+}
