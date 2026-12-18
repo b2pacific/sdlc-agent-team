@@ -12,6 +12,9 @@ unit suite missed. Needs network access to the package registries.
 
     python eval/sandbox_smoke.py      # from the repo root; exit 1 on any FAIL
 
+The commands are written for a Unix shell, so on Windows run
+tests/test_win_sandbox.py instead.
+
 Language sections whose toolchain isn't installed are skipped.
 """
 import json
@@ -52,7 +55,7 @@ def check(name, ok, detail=""):
 
 
 def ws_for(kind):
-    tid = f"_scenario_{kind}_{uuid.uuid4().hex[:6]}"
+    tid = f"scenario_{kind}_{uuid.uuid4().hex[:6]}"
     path = os.path.join(config.WORKSPACE_DIR, tid)
     os.makedirs(path)
     db.create_task(tid, f"scenario {kind}", workspace_path="")
