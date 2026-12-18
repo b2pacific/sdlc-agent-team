@@ -1,0 +1,8 @@
+{
+  "task_id": "eval_coding_bugfix_flatten",
+  "workflow": "coding",
+  "difficulty": "easy",
+  "expect_pipeline": null,
+  "description": "The following module `flatten.py` has a bug: it should recursively flatten arbitrarily nested lists into a single flat list, but it drops elements at depth > 2 and crashes on non-list scalars at the top level. Fix `flatten.py` so it correctly flattens any nesting depth and handles a scalar input by returning a single-element list. Then add pytest tests proving it works for deep nesting, mixed types, empty lists, and scalar input.\n\n```python\n# flatten.py\ndef flatten(items):\n    result = []\n    for x in items:\n        if isinstance(x, list):\n            for y in x:\n                result.append(y)\n        else:\n            result.append(x)\n    return result\n```",
+  "status": "pending"
+}

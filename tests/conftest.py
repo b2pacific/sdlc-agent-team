@@ -38,3 +38,15 @@ if sys.platform not in ("darwin", "win32"):
 # Sandbox install state (pip --user etc.) for commands the tests run must not
 # accumulate under the real workspace/ directory.
 os.environ.setdefault("SANDBOX_STATE_DIR", tempfile.mkdtemp(prefix="sbx-state-test-"))
+
+
+import pytest  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _reset_usage_pause():
+    """A test that trips the LLM usage-limit pause must not leak it."""
+    from utils import usage_pause
+    usage_pause.reset_for_tests()
+    yield
+    usage_pause.reset_for_tests()

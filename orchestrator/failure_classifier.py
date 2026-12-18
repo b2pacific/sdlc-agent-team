@@ -51,6 +51,11 @@ def classify_stage_failure(exc: Exception) -> Tuple[FailureKind, float]:
     if name in ("LlmCircuitOpen", "LlmAuthError"):
         return FailureKind.ABORT, 0.0
 
+    if name == "LlmUsageLimitError":
+        # Handled before classification by the executor (task re-queued to
+        # resume after the reset); never burn retries on it.
+        return FailureKind.ABORT, 0.0
+
     if name == "LlmRateLimitError":
         return FailureKind.RETRY_WITH_BACKOFF, _RATE_LIMIT_BACKOFF_SEC
 

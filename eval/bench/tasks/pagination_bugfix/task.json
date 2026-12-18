@@ -1,0 +1,5 @@
+{
+  "id": "pagination_bugfix",
+  "difficulty": "medium",
+  "description": "paginate.py has bugs. Fix paginate(items, page, per_page) so that it behaves as documented below, and add regression tests.\n- Returns a tuple (page_items, total_pages).\n- Pages are 1-indexed. total_pages = ceil(len(items) / per_page); for an empty list total_pages is 0.\n- A page outside 1..total_pages returns ([], total_pages); this includes page 1 of an empty list.\n- per_page <= 0 or page <= 0 raises ValueError.\n- The last page contains the remaining items (it may be shorter than per_page).\nDo not change the function's signature."
+}

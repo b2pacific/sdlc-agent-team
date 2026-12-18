@@ -55,7 +55,7 @@ def check(name, ok, detail=""):
 
 
 def ws_for(kind):
-    tid = f"_scenario_{kind}_{uuid.uuid4().hex[:6]}"
+    tid = f"scenario_{kind}_{uuid.uuid4().hex[:6]}"
     path = os.path.join(config.WORKSPACE_DIR, tid)
     os.makedirs(path)
     db.create_task(tid, f"scenario {kind}", workspace_path="")

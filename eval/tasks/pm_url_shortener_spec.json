@@ -1,0 +1,8 @@
+{
+  "task_id": "eval_pm_url_shortener_spec",
+  "workflow": "pm",
+  "difficulty": "medium",
+  "expect_pipeline": "spec_only",
+  "description": "Write a product specification for a URL shortener service (like bit.ly). Include: user stories, detailed acceptance criteria, edge cases (collisions, custom aliases, expiry, malicious URLs), and non-functional requirements (latency, availability, rate limiting, analytics).\n\nPipeline type: spec_only",
+  "status": "pending"
+}

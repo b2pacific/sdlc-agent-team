@@ -300,6 +300,16 @@ class Orchestrator:
     # -------------------------------------------------------------------------
 
     def _dispatch_ready_tasks(self):
+        from utils import usage_pause
+        if usage_pause.is_paused():
+            # LLM usage limit: dispatching would only fail tasks. Wait for reset.
+            if not getattr(self, "_pause_logged", False):
+                self._pause_logged = True
+                st = usage_pause.status()
+                logger.warning(f"Dispatch paused (LLM usage limit) until "
+                               f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(st['until']))}")
+            return
+        self._pause_logged = False
         pending = self.db.get_tasks_by_status("pending")
         for task in pending:
             task_id = task["task_id"]
@@ -514,6 +524,13 @@ class Orchestrator:
                     logger.debug(f"on_status_change callback failed for {task_id}: {cb_err}")
 
         except Exception as e:
+            from utils import usage_pause
+            if usage_pause.is_paused():
+                # Routing (or setup) hit the usage limit: try again after reset.
+                logger.warning(f"[{task_id}] LLM usage limit before the pipeline "
+                               f"started — re-queued: {e}")
+                self.db.update_task_fields(task_id, status="pending", dispatched_at=None)
+                return
             logger.error(f"Pipeline error for {task_id}: {e}", exc_info=True)
             self.db.update_task_fields(task_id, status="failed", last_error=str(e))
             if self._on_task_status_change:

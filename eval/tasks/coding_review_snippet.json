@@ -1,0 +1,8 @@
+{
+  "task_id": "eval_coding_review_snippet",
+  "workflow": "coding",
+  "difficulty": "medium",
+  "expect_pipeline": "review_only",
+  "description": "Review the following Python function for correctness, security, and code quality. Report concrete findings with severity and suggested fixes.\n\n```python\nimport sqlite3, hashlib\n\ndef authenticate(db_path, username, password):\n    conn = sqlite3.connect(db_path)\n    cur = conn.cursor()\n    query = \"SELECT password_hash FROM users WHERE username = '\" + username + \"'\"\n    cur.execute(query)\n    row = cur.fetchone()\n    if row is None:\n        return False\n    return hashlib.md5(password.encode()).hexdigest() == row[0]\n```\n\nPipeline type: review_only",
+  "status": "pending"
+}

@@ -1,0 +1,5 @@
+{
+  "id": "duration_parser",
+  "difficulty": "medium",
+  "description": "Create durations.py with two functions.\nparse_duration(s: str) -> int returns a number of seconds. The input is one or more components <number><unit> with units d, h, m, s (days, hours, minutes, seconds), in that order, each at most once, e.g. '1h30m', '2d', '45s', '1d2h3m4s'. Numbers are non-negative integers. Leading/trailing whitespace is allowed and units are case-insensitive ('1H30M'). Anything else raises ValueError: empty or blank input, unknown unit, out-of-order or repeated units, a unit without a number, a number without a unit, spaces between components, signs or decimals.\nformat_duration(seconds: int) -> str returns the canonical form: units in d,h,m,s order, omitting zero components, lower case, with '0s' for 0 (e.g. 5400 -> '1h30m'). Negative input raises ValueError.\nInclude pytest tests."
+}

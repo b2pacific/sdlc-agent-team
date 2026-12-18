@@ -153,6 +153,11 @@ class LlmRateLimitError(LlmError):
     """Anthropic API rate limit hit — transient, safe to retry with backoff."""
 
 
+class LlmUsageLimitError(LlmError):
+    """The account's usage limit was reached. Not retryable until the reset;
+    utils.usage_pause has already paused all agent work."""
+
+
 class LlmAuthError(LlmError):
     """The Claude CLI is not logged in, or its login expired. A retry can't help."""
 
@@ -505,10 +510,27 @@ async def _collect_final_text(stream, hard_timeout: int, idle_timeout: int,
         raise LlmEmptyResponseError(
             "SDK stream ended without producing any assistant text"
         )
+    return check_result_text(result, sdk_error)
+
+
+def check_result_text(result: str, sdk_error: str = "") -> str:
+    """Turn backend errors that arrive as ordinary assistant text into exceptions.
+
+    Network failures and API rate limits (transient), and the account usage
+    limit, which also pauses all agent work until the reset (utils.usage_pause).
+
+    *sdk_error* is the error code the SDK attached to the message, if any. The
+    usage limit is checked before it: the SDK can tag that message as a plain
+    rate limit, which would be retried instead of waited out.
+    """
     if "ZlibError" in result or ("API Error:" in result and "fetch" in result):
         raise LlmError(f"SDK network error: {result[:200]}")
     if result.startswith("API Error:") or "Server is temporarily limiting requests" in result:
         raise LlmRateLimitError(f"Anthropic API rate limit: {result[:200]}")
+    from utils import usage_pause
+    if usage_pause.looks_like_usage_limit(result):
+        usage_pause.trip(result)
+        raise LlmUsageLimitError(f"LLM usage limit reached: {result[:200]}")
     if sdk_error:
         if sdk_error == "rate_limit":
             raise LlmRateLimitError(f"Anthropic API rate limit: {result[:200]}")

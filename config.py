@@ -393,6 +393,9 @@ AUTONOMY_LEVEL = (os.getenv("AUTONOMY_LEVEL") or "autonomous").strip().lower()
 # (bounds decide → resume → fail → decide loops).
 MAX_AUTONOMOUS_DECISIONS = int(os.getenv("MAX_AUTONOMOUS_DECISIONS") or "3")
 NEEDS_INPUT_TIMEOUT_HOURS = float(os.getenv("NEEDS_INPUT_TIMEOUT_HOURS") or "24")
+# When the LLM account hits its usage limit and the message has no parseable
+# reset time, pause all agent work for this many minutes.
+USAGE_LIMIT_FALLBACK_PAUSE_MIN = int(os.getenv("USAGE_LIMIT_FALLBACK_PAUSE_MIN") or "30")
 # macOS desktop notification when a task needs a human (in addition to the chat UI).
 NOTIFY_DESKTOP = (os.getenv("NOTIFY_DESKTOP") or "true").lower() == "true"
 # Shown as the notification title so you can tell who is notifying you

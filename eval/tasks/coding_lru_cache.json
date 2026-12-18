@@ -1,0 +1,8 @@
+{
+  "task_id": "eval_coding_lru_cache",
+  "workflow": "coding",
+  "difficulty": "medium",
+  "expect_pipeline": "build_and_test",
+  "description": "Implement an LRU (least-recently-used) cache in Python as a class `LRUCache(capacity)` with O(1) `get(key)` and `put(key, value)`. `get` on a missing key returns None and does not create an entry; `get`/`put` mark a key most-recently-used; inserting beyond capacity evicts the least-recently-used key. Include pytest tests covering eviction order, update-on-access, overwriting an existing key, and capacity=1 / capacity=0 edge cases.\n\nPipeline type: build_and_test",
+  "status": "pending"
+}

@@ -1,0 +1,8 @@
+{
+  "task_id": "eval_research_asyncio_vs_threading",
+  "workflow": "research",
+  "difficulty": "medium",
+  "expect_pipeline": null,
+  "description": "Explain when to use asyncio vs threading vs multiprocessing in Python. Cover the GIL, I/O-bound vs CPU-bound workloads, and give concrete decision guidance with realistic examples. Cite authoritative sources.",
+  "status": "pending"
+}
