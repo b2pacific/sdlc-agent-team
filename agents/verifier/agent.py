@@ -13,6 +13,7 @@ Verdict ``unmet`` is routed back to coding by the ``verifier_unmet`` predicate
 """
 import logging
 import os
+import re
 
 from utils.retry import retry
 from utils.result_types import VerificationResult
@@ -22,7 +23,7 @@ from utils.workspace import (
     read_workspace_files, filter_workspace_to_plan, resolve_task_workspace,
     _TEST_PREFIXES, _TEST_SUFFIXES,
 )
-from agents.verifier.llm import verify
+from agents.verifier.llm import verify, derive_acceptance_criteria
 
 logger = logging.getLogger(__name__)
 
@@ -38,8 +39,28 @@ class VerifierAgent:
         plan_steps = plan_steps or []
         qa_summary = qa_summary or {}
 
-        # No acceptance criteria to check against → nothing to verify. Pass
-        # through rather than block (e.g. a task with no formal spec).
+        # Pipelines without a PM stage (build_and_test, plan_and_build) have no
+        # spec. Passing through there made the verifier a no-op on exactly the
+        # unattended coding runs it exists to gate, so derive the criteria from
+        # the task description instead.
+        derived = False
+        if not acceptance_criteria:
+            try:
+                acceptance_criteria = derive_acceptance_criteria(
+                    task, model=model_for("verifier"),
+                )
+                derived = bool(acceptance_criteria)
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[{task_id}] verifier: deriving criteria failed: {e}")
+                acceptance_criteria = []
+            if derived:
+                logger.info(
+                    f"[{task_id}] verifier: no spec — derived "
+                    f"{len(acceptance_criteria)} criteria from the task description"
+                )
+
+        # Still nothing checkable → nothing to verify. Pass through rather than
+        # block (e.g. a task whose description states no testable requirement).
         if not acceptance_criteria:
             logger.info(f"[{task_id}] verifier: no acceptance criteria — passing through")
             return VerificationResult(
@@ -76,6 +97,8 @@ class VerifierAgent:
         verdict = "verified" if not unmet else "unmet"
 
         summary = parsed.get("summary", "")
+        if derived:
+            summary = "(criteria derived from the task description) " + summary
         summary = (
             f"{verdict.upper()}: {len(criteria)} criteria checked, "
             f"{len([o for o in oracles if o['executed']])} oracle(s) run, "
@@ -123,6 +146,7 @@ class VerifierAgent:
                 os.makedirs(os.path.dirname(dest), exist_ok=True)
                 with open(dest, "w") as f:
                     f.write(content)
+                run_command = self._normalize_oracle_command(run_command, workspace)
                 res = run_shell(run_command, cwd=workspace)
                 results.append({
                     "criterion": criterion, "feasible": True, "executed": True,
@@ -134,6 +158,13 @@ class VerifierAgent:
                     f"[{task_id}] oracle '{path}' → "
                     f"{'PASS' if res.ok else 'FAIL'} (criterion: {criterion[:60]})"
                 )
+                if not res.ok:
+                    # Without the output a failing oracle is undiagnosable
+                    # (an infra error looks exactly like a real defect).
+                    logger.info(
+                        f"[{task_id}] oracle '{path}' command={res.command[:200]!r} "
+                        f"rc={res.returncode} output={(res.output or '')[-400:]!r}"
+                    )
             except Exception as e:  # a broken oracle must not sink verification
                 logger.warning(f"[{task_id}] oracle '{path}' errored: {e}")
                 results.append({
@@ -169,6 +200,29 @@ class VerifierAgent:
             if o.get("executed") and o.get("passed") is True
         }
         return [c for c in unmet if c not in passed_oracle_criteria]
+
+    _LEADING_CD = re.compile(r"""^\s*cd\s+('[^']*'|"[^"]*"|[^\s;&|]+)\s*(&&|;)\s*""")
+
+    @classmethod
+    def _normalize_oracle_command(cls, command: str, workspace: str) -> str:
+        """Drop leading ``cd <dir> &&`` hops that leave the workspace.
+
+        Oracles are written into, and run from, the workspace root. A live eval
+        showed the model prefixing ``cd '<project root>' &&``, which moved the
+        command away from the oracle file ("file or directory not found") and
+        failed every oracle. A ``cd`` into a subdirectory of the workspace is
+        kept.
+        """
+        ws = os.path.realpath(workspace)
+        while True:
+            m = cls._LEADING_CD.match(command)
+            if not m:
+                return command
+            target = m.group(1).strip("'\"")
+            full = os.path.realpath(os.path.join(ws, os.path.expanduser(target)))
+            if full != ws and full.startswith(ws + os.sep):
+                return command  # legitimate hop into a workspace subdirectory
+            command = command[m.end():]
 
     @staticmethod
     def _safe_join(workspace: str, rel_path: str) -> "str | None":

@@ -24,7 +24,38 @@ def _patch_verify(monkeypatch, payload):
 
 
 class TestVerdict:
-    def test_no_criteria_passes_through(self, tmp_path):
+    def test_no_criteria_and_nothing_derivable_passes_through(self, tmp_path, monkeypatch):
+        import agents.verifier.agent as mod
+        monkeypatch.setattr(mod, "derive_acceptance_criteria", lambda *a, **k: [])
+        res = VerifierAgent().run(_task(tmp_path), acceptance_criteria=[])
+        assert res.verdict == "verified"
+
+    def test_no_spec_derives_criteria_and_verifies(self, tmp_path, monkeypatch):
+        """build_and_test has no PM stage: criteria come from the description."""
+        import agents.verifier.agent as mod
+        monkeypatch.setattr(mod, "derive_acceptance_criteria",
+                            lambda *a, **k: ["get on missing key returns None"])
+        seen = {}
+
+        def fake_verify(task, criteria, *a, **k):
+            seen["criteria"] = criteria
+            return {"criteria": [{"criterion": criteria[0], "status": "unmet"}],
+                    "oracles": []}
+
+        _patch_verify(monkeypatch, None)
+        monkeypatch.setattr(mod, "verify", fake_verify)
+        res = VerifierAgent().run(_task(tmp_path), acceptance_criteria=[])
+        assert seen["criteria"] == ["get on missing key returns None"]
+        assert res.verdict == "unmet"
+        assert "derived from the task description" in res.summary
+
+    def test_derivation_failure_passes_through(self, tmp_path, monkeypatch):
+        import agents.verifier.agent as mod
+
+        def boom(*a, **k):
+            raise ValueError("bad json")
+
+        monkeypatch.setattr(mod, "derive_acceptance_criteria", boom)
         res = VerifierAgent().run(_task(tmp_path), acceptance_criteria=[])
         assert res.verdict == "verified"
 
@@ -123,3 +154,34 @@ class TestPredicate:
         assert verifier_unmet(VerificationResult(verdict="unmet")) is True
         assert verifier_unmet(VerificationResult(verdict="verified")) is False
         assert verifier_unmet("not a result") is False
+
+
+class TestOracleCommandNormalization:
+    """Live eval: the model wrote `cd '<project root>' && pytest …` for every oracle."""
+
+    @pytest.mark.parametrize("cmd,expected", [
+        ("cd '/elsewhere/project' && python3 -m pytest -q o.py", "python3 -m pytest -q o.py"),
+        ('cd "/a b/c" && cd /tmp && pytest o.py', "pytest o.py"),
+        ("cd .. ; pytest o.py", "pytest o.py"),
+        ("python3 -m pytest -q o.py", "python3 -m pytest -q o.py"),
+    ])
+    def test_strips_hops_out_of_workspace(self, tmp_path, cmd, expected):
+        assert VerifierAgent._normalize_oracle_command(cmd, str(tmp_path)) == expected
+
+    def test_keeps_hop_into_workspace_subdir(self, tmp_path):
+        (tmp_path / "pkg").mkdir()
+        cmd = "cd pkg && pytest o.py"
+        assert VerifierAgent._normalize_oracle_command(cmd, str(tmp_path)) == cmd
+
+    def test_cd_to_workspace_itself_is_dropped(self, tmp_path):
+        cmd = f"cd '{tmp_path}' && pytest o.py"
+        assert VerifierAgent._normalize_oracle_command(cmd, str(tmp_path)) == "pytest o.py"
+
+    def test_oracle_with_project_root_cd_now_runs(self, tmp_path):
+        """End-to-end through _run_oracles with a real (sandboxed) shell."""
+        (tmp_path / "calc.py").write_text("def add(a, b):\n    return a + b\n")
+        spec = {"criterion": "add works", "feasible": True, "path": "verify_oracle_1.py",
+                "content": "from calc import add\nassert add(2, 3) == 5\n",
+                "run_command": "cd '/definitely/not/the/workspace' && python3 verify_oracle_1.py"}
+        res = VerifierAgent()._run_oracles("t1", str(tmp_path), [spec])
+        assert res[0]["executed"] and res[0]["passed"] is True, res[0]

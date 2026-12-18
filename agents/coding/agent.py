@@ -13,6 +13,7 @@ from agents.coding.git_manager import (
     commit_changes,
     capture_repo_state,
     create_agent_branch,
+    ensure_workspace_repo,
     stash_preexisting_changes,
 )
 
@@ -45,6 +46,13 @@ class CodingAgent:
         if not is_external:
             os.makedirs(workspace, exist_ok=True)
             self._seed_dep_workspaces(task, workspace)
+            # Give the workspace its own repo so commits land here, never in
+            # the orchestrator's checkout that contains it.
+            baseline = ensure_workspace_repo(workspace)
+            if baseline and not task.get("original_commit"):
+                task["original_commit"] = baseline
+                if self._db:
+                    self._db.update_task_fields(task_id, original_commit=baseline)
         else:
             if task.get("depends_on"):
                 logger.warning(
