@@ -1,6 +1,8 @@
 import logging
 import time
 
+from utils.stage_context import raise_if_cancelled
+
 logger = logging.getLogger(__name__)
 
 # Errors that come from the bundled Claude CLI subprocess crashing — same
@@ -22,7 +24,8 @@ def _is_non_transient(e: Exception) -> bool:
     # LlmTruncatedError is also non-retryable: retrying just burns the
     # already-exhausted budget again. The caller (research agent etc.)
     # surfaces the truncation with a helpful message.
-    if type(e).__name__ in ("LlmCircuitOpen", "LlmTruncatedError", "LlmUsageLimitError"):
+    if type(e).__name__ in ("LlmCircuitOpen", "LlmTruncatedError", "LlmUsageLimitError",
+                            "StageCancelledError"):
         return True
     msg = str(e)
     return any(m in msg for m in _NON_TRANSIENT_MARKERS)
@@ -39,6 +42,7 @@ def _is_process_error(e: Exception) -> bool:
 
 def retry(func, retries=3, delay=1):
     for i in range(retries):
+        raise_if_cancelled()
         try:
             return func()
         except Exception as e:

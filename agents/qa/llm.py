@@ -2,9 +2,13 @@ from __future__ import annotations
 import json
 import logging
 import os
-from utils.llm_client import call_llm, run_with_tools
+from utils.llm_client import (
+    call_llm, run_with_tools, LlmAuthError, LlmUsageLimitError,
+)
 from utils.llm_parsing import parse_llm_json, format_steering_block
-from config import CLAUDE_CODE_QA_LOOP_IDLE_TIMEOUT_SEC
+from utils.code_inventory import build_inventory, merge_inventories
+from utils.stage_context import StageCancelledError
+from config import CLAUDE_CODE_QA_LOOP_IDLE_TIMEOUT_SEC, CODE_ANALYSIS_TIMEOUT_SEC
 from utils.model_router import model_for
 
 logger = logging.getLogger(__name__)
@@ -15,7 +19,8 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 def _llm_json(system_prompt: str, user_content: str, model: str,
-              idle_timeout: int | None = None) -> dict | list:
+              idle_timeout: int | None = None,
+              hard_timeout: int | None = None) -> dict | list:
     content = call_llm(
         [
             {"role": "system", "content": system_prompt},
@@ -23,6 +28,7 @@ def _llm_json(system_prompt: str, user_content: str, model: str,
         ],
         model=model,
         idle_timeout=idle_timeout,
+        hard_timeout=hard_timeout,
         agent="qa",
     )
     try:
@@ -154,8 +160,29 @@ Rules:
 
 
 def analyze_code(task: dict, workspace_files: dict, model: str | None = None) -> dict:
-    context = {"task": task, "source_files": workspace_files}
-    return _llm_json(CODE_ANALYSIS_PROMPT, json.dumps(context), model or model_for("qa"))
+    """Inventory the workspace: Python by parsing, other languages by the model.
+
+    The model call is short-leashed and optional. The inventory only guides test
+    design, which also gets the source files, so a slow or failed call must not
+    cost the stage.
+    """
+    inventory, rest = build_inventory(workspace_files)
+    if not rest:
+        return inventory
+    context = {"task": task, "source_files": rest}
+    try:
+        analysis = _llm_json(CODE_ANALYSIS_PROMPT, json.dumps(context),
+                             model or model_for("qa"),
+                             hard_timeout=CODE_ANALYSIS_TIMEOUT_SEC)
+    except (LlmUsageLimitError, LlmAuthError, StageCancelledError):
+        raise
+    except Exception as e:  # noqa: BLE001 — degrade to what parsing found
+        logger.warning(f"Code analysis of {len(rest)} file(s) failed, "
+                       f"continuing without it: {e}")
+        return inventory
+    if not isinstance(analysis, dict):
+        return inventory
+    return merge_inventories(inventory, analysis)
 
 
 # ---------------------------------------------------------------------------

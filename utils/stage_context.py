@@ -13,7 +13,9 @@ stage that invoked it:
 - ``cancelled``: set by the executor when the stage blows its wall-clock budget.
   Python cannot kill the abandoned stage thread, so workspace tools check this
   flag and refuse to touch the workspace once it is set. That stops a timed-out
-  attempt from writing into the workspace the retry is already using.
+  attempt from writing into the workspace the retry is already using. LLM calls
+  check it too (before starting and while streaming), so an abandoned attempt
+  stops spending quota.
 """
 from __future__ import annotations
 
@@ -47,3 +49,9 @@ def get_stage() -> Optional[StageContext]:
 def is_cancelled() -> bool:
     stage = current_stage.get()
     return bool(stage and stage.cancelled.is_set())
+
+
+def raise_if_cancelled() -> None:
+    """Stop here if the executor has given up on the stage this code runs for."""
+    if is_cancelled():
+        raise StageCancelledError("stage was cancelled (it exceeded its time budget)")

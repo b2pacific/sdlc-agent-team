@@ -61,7 +61,7 @@ A task can pin its routing by including a `Pipeline type: <name>` line anywhere 
 | PM | `agents/pm/agent.py` | LLM-powered with tool use: fetches external context (GitHub issues, URLs), then generates a spec (user stories, acceptance criteria, edge cases) |
 | Coding | `agents/coding/agent.py` | LLM-powered reactive tool loop: explores the workspace, writes files (`write_workspace_file`), runs builds/tests (`run_command`), passes a compile gate (`utils/build_check.py`), then commits (`agents/coding/git_manager.py`). Re-entered on reviewer/QA/verifier failure with the error as context |
 | Reviewer | `agents/reviewer/agent.py` | LLM-powered: reviews correctness, security, and code quality; approves or feeds findings back into replanning; only sends plan-touched files to the LLM (falls back to all workspace files if no file steps exist) |
-| TestDesigner | `agents/test_designer/agent.py` | LLM-powered: builds a structured code inventory and lists prioritised test cases (no test code, no execution). Output feeds the QA agent or stands alone as the `test_design` pipeline result |
+| TestDesigner | `agents/test_designer/agent.py` | Builds a structured code inventory (`utils/code_inventory.py`: Python is parsed, only other languages go to the model, capped at `CODE_ANALYSIS_TIMEOUT_SEC` and optional), then lists prioritised test cases with the LLM (no test code, no execution). Output feeds the QA agent or stands alone as the `test_design` pipeline result |
 | QA/SDET | `agents/qa/agent.py` | LLM-powered: takes test cases from TestDesigner, generates executable test code, self-reviews assertions, runs them in chunks, analyses coverage |
 | Verifier | `agents/verifier/agent.py` | LLM-powered (gap 5): when the pipeline has no PM spec (`build_and_test`, `plan_and_build`) it first derives acceptance criteria from the task description, so it never silently passes through; maps each acceptance criterion → satisfying test/code (traceability), and generates + runs **independent** property/golden oracle tests against the real implementation to break the LLM-checks-LLM circularity. `unmet` verdict loops back to `coding` (`VERIFIER_MAX_RETRIES`), then escalates. Runs after QA in `full_sdlc`/`build_and_test` |
 | Delivery | `agents/delivery/agent.py` | Phase 3, opt-in per task: pushes the agent branch, opens a **draft** PR (task, commits, QA/verifier results, autonomous decisions), waits for CI; a CI failure loops back to coding with the failing logs (no workspace wipe), bounded by `DELIVERY_MAX_CI_FIXES`. Never merges, never force-pushes, never pushes the default branch. The only stage that uses credentials, via fixed trusted commands |
@@ -228,6 +228,7 @@ These step types come from the old Planner/Builder plan format. The Coding agent
 | `SELF_MONITOR_WINDOW` | `20` | Recent terminal tasks scored for the rolling success rate |
 | `SELF_MONITOR_MIN_SUCCESS_RATE` | `0.6` | Below this (with ≥ `SELF_MONITOR_MIN_SAMPLE` samples) fires a health alert |
 | `SELF_MONITOR_STUCK_THRESHOLD` | `3` | Stuck-task count that trips a health alert |
+| `CODE_ANALYSIS_TIMEOUT_SEC` | `120` | Cap on test design's optional model call that inventories non-Python files; on timeout it continues without it |
 | `QA_COMMAND_TIMEOUT` | `120` | Seconds before a QA test/command step is killed (prevents indefinite hang) |
 | `WORKER_THREADS` | `4` | Thread pool size for concurrent task pipelines |
 | `DB_PATH` | `tasks.db` | SQLite database file path |
@@ -310,7 +311,7 @@ Agents run shell commands on the host, so every agent-chosen command is constrai
   - `SANDBOX_REQUIRED=true` (default): when no backend is available (Linux) agent commands are **refused** (exit 126), so agents can't build or test. `SANDBOX_REQUIRED=false` runs them unconfined, with the policy, approvals and credential-free env still applied; the orchestrator's own fixed git commands still run, credential-free.
 - **Smoke test** (`eval/sandbox_smoke.py`): replays real agent command sequences (pip/pytest, npm, go, git, background servers, abuse attempts) through the live policy → sandbox → proxy path without LLM calls. Run it after changing any of these layers.
 - **Trusted git** (`agents/coding/git_manager.py`): local git ops use `safe_env.trusted_git_env()` (no credentials) inside the sandbox, with `GIT_SAFETY_OVERRIDES` (hooksPath=/dev/null, fsmonitor/gpgSign off, pager/editor neutered) beating any repo config; arguments are passed as argv (the LLM-written commit message never reaches a shell). Host-side read-only git (`workspace_state`, `build_check`, coding retry diff) uses the same env. Only `_git_env()` carries credentials, used only by the opt-in delivery stage.
-- **Stage cancellation** (`utils/stage_context.py`): a stage that exceeds its wall-clock budget is flagged cancelled; its abandoned thread's workspace tool calls are refused so it can't race the retry.
+- **Stage cancellation** (`utils/stage_context.py`): a stage that exceeds its wall-clock budget is flagged cancelled; its abandoned thread's workspace tool calls are refused so it can't race the retry, its running LLM call is stopped within seconds, and new LLM calls and retries are refused so it stops spending quota.
 - **Chat server** (`chat/auth.py`): secret always required; WebSocket and non-GET HTTP requests must come from an allowed Origin; Host header checked against DNS rebinding.
 - **Per-agent tools** (`workspace_tools_for`): an agent only gets the workspace tools its capabilities allow (see Capability Matrix)
 - **Approvals are human-only**: the chat AI has no tool to approve or reject; only the Approve/Reject buttons (HTTP `/tasks/{id}/approve` or the WebSocket `approve` message) can, and both check the approval exists, belongs to the task and is still pending
@@ -343,6 +344,7 @@ Agents run shell commands on the host, so every agent-chosen command is constrai
 | `utils/workspace.py` | Shared workspace file reader; per-file cap 50 KB, aggregate cap 400 KB (safety net against token overflow) |
 | `utils/risk_checker.py` | Evaluates the DB risk rules for a shell command (called by `utils/command_policy.py`) |
 | `utils/approval_gate.py` | Blocks a stage until a human approves/rejects in the chat UI |
+| `utils/code_inventory.py` | Function/class inventory parsed from Python source, for test design |
 | `utils/retry.py` | Retry wrapper with configurable attempts and delay |
 | `utils/memory_recall.py` | Recalls + injects relevant past learnings into core-agent prompts (gap 1) |
 | `utils/escalation.py` | Non-blocking, resumable human escalation for exhausted tasks (gap 6) |

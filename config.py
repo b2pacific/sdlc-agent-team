@@ -156,6 +156,9 @@ MAX_SUBTASKS = int(os.getenv("MAX_SUBTASKS", "8"))
 # Hard per-call wall-clock cap (seconds). The stream is forcibly aborted when
 # this expires so no thread can hang forever.
 CLAUDE_CODE_HARD_TIMEOUT_SEC    = int(os.getenv("CLAUDE_CODE_HARD_TIMEOUT_SEC", "600"))
+# Test design's code inventory for non-Python files. Optional input, so it gets
+# far less time than a normal call.
+CODE_ANALYSIS_TIMEOUT_SEC       = int(os.getenv("CODE_ANALYSIS_TIMEOUT_SEC", "120"))
 # Idle per-call cap (seconds). If the SDK goes silent (no new message) for
 # this long the stream is aborted — catches subprocess stalls mid-turn.
 # Raised from 180s to 300s after legitimate mid-stream stalls during
