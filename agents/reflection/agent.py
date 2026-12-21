@@ -27,13 +27,14 @@ class ReflectionAgent:
             return ReflectionResult(summary="No tasks to analyze")
 
         # 2. Gather all related artifacts
-        all_builds, all_reviews, all_qa, all_debug = [], [], [], []
+        # (The legacy debug_reports table is no longer written: the Debugger
+        # agent was folded into the coding agent, so it isn't read here.)
+        all_builds, all_reviews, all_qa = [], [], []
         for t in tasks:
             tid = t["task_id"]
             all_builds.extend(self._db.get_builds_for_task(tid))
             all_reviews.extend(self._db.get_reviews_for_task(tid))
             all_qa.extend(self._db.get_qa_reports_for_task(tid))
-            all_debug.extend(self._db.get_debug_reports_for_task(tid))
 
         # 3. Get existing memories for context (avoid re-discovering known patterns)
         existing = self._memory.run(
@@ -51,7 +52,6 @@ class ReflectionAgent:
                 builds=all_builds,
                 reviews=all_reviews,
                 qa_reports=all_qa,
-                debug_reports=all_debug,
                 existing_memories=existing_data,
             ))
         except Exception as e:

@@ -34,6 +34,16 @@ been built and QA has run tests. Your job is to decide whether the code actually
 satisfies the ACCEPTANCE CRITERIA — not merely whether the QA tests pass (those \
 tests were written by another model and may share its blind spots).
 
+Criteria starting with "Edge case:" come from the spec's edge cases (empty \
+input, invalid data, boundaries, error states). Judge them like any other \
+criterion: the code must handle that case the way the spec or task says, and an \
+edge case the code ignores or crashes on is "unmet". They are usually the best \
+candidates for an independent oracle — call the real code with exactly that \
+input and assert the stated behaviour. Where the spec names the case but not \
+the expected result, accept any sensible, documented handling (a clear error or \
+a defined value) and only mark it "unmet" for a crash, a hang, or silently \
+wrong output.
+
 Do TWO things and return STRICT JSON.
 
 1) TRACEABILITY — for every acceptance criterion, judge whether the code + the \

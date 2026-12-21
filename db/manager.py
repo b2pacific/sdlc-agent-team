@@ -919,15 +919,6 @@ class DatabaseManager:
     # Reflection batch-fetch helpers
     # -------------------------------------------------------------------------
 
-    def get_recent_terminal_tasks(self, limit: int = 20) -> list:
-        rows = self._execute(
-            "SELECT * FROM tasks WHERE status IN "
-            "('completed', 'failed', 'qa_passed', 'qa_exhausted') "
-            "ORDER BY updated_at DESC LIMIT ?",
-            (limit,),
-        ).fetchall()
-        return [dict(r) for r in rows]
-
     def get_builds_for_task(self, task_id: str) -> list:
         rows = self._execute(
             "SELECT * FROM builds WHERE task_id = ? ORDER BY id",
@@ -1564,11 +1555,12 @@ class DatabaseManager:
 
         Used by the self-monitor to score a rolling success rate over a bounded
         window rather than a time window, so low task volume doesn't produce a
-        noisy denominator.
+        noisy denominator. Reflection uses it too, so it returns whole rows
+        (description, errors), not just the status.
         """
         placeholders = ",".join("?" * len(TERMINAL_STATUSES))
         rows = self._execute(
-            f"SELECT task_id, status, updated_at FROM tasks "
+            f"SELECT * FROM tasks "
             f"WHERE status IN ({placeholders}) "
             f"ORDER BY updated_at DESC LIMIT ?",
             (*tuple(TERMINAL_STATUSES), limit),

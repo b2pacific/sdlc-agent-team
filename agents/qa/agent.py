@@ -26,7 +26,8 @@ class QAAgent:
             test_cases: list = None,
             code_analysis: dict = None,
             context: dict = None,
-            progress_callback=None) -> QAResult:
+            progress_callback=None,
+            spec: dict = None) -> QAResult:
         task_id = task["task_id"]
         logger.info(f"Running QA for {task_id}")
 
@@ -58,11 +59,13 @@ class QAAgent:
 
         result = retry(lambda: run_qa_loop(
             task, test_cases, code_analysis, workspace, runner,
-            progress_callback=progress_callback,
+            progress_callback=progress_callback, spec=spec,
         ))
 
         status = result.get("overall_status", "failed")
         summary = result.get("summary", "")
+        results = result.get("results", []) or []
+        status, summary = settle_wrong_tests(status, summary, results)
 
         if progress_callback:
             icon = "✓" if status == "passed" else "✗"
@@ -80,13 +83,49 @@ class QAAgent:
             overall_status=status,
             test_strategy=result.get("test_strategy", ""),
             summary=summary,
-            results=result.get("results", []),
+            results=results,
             test_cases=test_cases,
             code_analysis=code_analysis,
             assertion_review={},
             chunk_results=[],
             coverage=result.get("coverage", {}),
         )
+
+
+def _is_wrong_test(r: dict) -> bool:
+    """A failed result QA itself diagnosed as a bad test, backed by a spec quote.
+    Without the quote it counts as a code failure: a bare claim isn't enough to
+    stop correct-looking-but-wrong code from being questioned."""
+    return (isinstance(r, dict)
+            and r.get("status") in ("failed", "error")
+            and str(r.get("failure_cause", "")).strip().lower() == "test"
+            and bool(str(r.get("spec_reference", "")).strip()))
+
+
+def settle_wrong_tests(status: str, summary: str, results: list) -> tuple[str, str]:
+    """Don't send code back to coding for tests that contradict the spec.
+
+    When every failing result is one QA marked as a wrong test (with the spec
+    text that shows it), the code under test isn't what failed: those results
+    become "skipped" and the run passes. The verifier still checks every
+    criterion afterwards with its own independent tests, so a misjudgement here
+    is caught there. Any real implementation failure leaves the verdict alone.
+    Setup failures are never touched.
+    """
+    if status != "failed":
+        return status, summary
+    failing = [r for r in results
+               if isinstance(r, dict) and r.get("status") in ("failed", "error")]
+    if not failing or not all(_is_wrong_test(r) for r in failing):
+        return status, summary
+    for r in failing:
+        r["status"] = "skipped"
+        r["skip_reason"] = ("test contradicts the spec: "
+                            + str(r.get("spec_reference", "")).strip()[:300])
+    logger.info(f"QA: {len(failing)} failing test(s) contradict the spec; "
+                f"not sending the code back for them")
+    return "passed", (f"{summary} ({len(failing)} test(s) skipped as contradicting "
+                      f"the spec; no implementation failures)")
 
 
 def format_qa_feedback(qa_result: QAResult) -> str:
