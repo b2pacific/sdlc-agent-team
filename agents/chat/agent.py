@@ -214,11 +214,11 @@ CHAT_TOOLS = [
                     },
                     "run_at": {
                         "type": "string",
-                        "description": "ISO 8601 datetime for 'once' schedules (e.g. '2026-03-26T15:00:00Z').",
+                        "description": "ISO 8601 datetime for 'once' schedules (e.g. '2026-03-26T15:00:00'). Without a timezone it is the user's local time.",
                     },
                     "cron_expression": {
                         "type": "string",
-                        "description": "Standard 5-field cron expression for 'recurring' schedules (e.g. '0 9 * * 1-5').",
+                        "description": "Standard 5-field cron expression for 'recurring' schedules, in the user's local time (e.g. '0 9 * * 1-5' for 9:00 Monday to Friday).",
                     },
                     "task_template": {
                         "type": "object",

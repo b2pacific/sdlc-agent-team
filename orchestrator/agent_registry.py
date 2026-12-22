@@ -647,6 +647,30 @@ def _register_phase6():
     ))
 
 
+def _clean_url(url: str) -> str:
+    """Drop the punctuation of the sentence around a URL."""
+    url = url.rstrip(".,;:!?\"'>")
+    return url[:-1] if url.endswith(")") and "(" not in url else url
+
+
+def _file_path(text: str) -> str:
+    """The path at the start of *text*, which may contain spaces.
+
+    Takes the longest start that is an existing file, so words after the path are
+    ignored. Without one, it is the first word, for the "not found" message."""
+    import os
+    import re
+    if text.startswith("//"):       # file:///home/me/a.md
+        text = text[2:]
+    ends = [len(text)] + [m.start() for m in re.finditer(r"\s", text)][::-1]
+    for end in ends:
+        path = os.path.expanduser(text[:end].strip().strip("'\"").rstrip(",;"))
+        for candidate in (path, path.rstrip(".!?'\"")):
+            if os.path.isfile(candidate):
+                return candidate
+    return os.path.expanduser(text.split()[0].strip("'\"").rstrip(",;"))
+
+
 def _parse_knowledge_task(task: dict, action: str) -> dict:
     """
     Extract source_type and source_path from the task description.
@@ -663,23 +687,22 @@ def _parse_knowledge_task(task: dict, action: str) -> dict:
     # Explicit url: prefix
     m = re.search(r"\burl:\s*(https?://\S+)", description, re.IGNORECASE)
     if m:
-        return {"source_type": "url", "source_path": m.group(1).rstrip(".")}
+        return {"source_type": "url", "source_path": _clean_url(m.group(1))}
 
     # Explicit file: prefix
-    m = re.search(r"\bfile:\s*(\S+)", description, re.IGNORECASE)
+    m = re.search(r"\bfile:\s*(\S.*)", description, re.IGNORECASE)
     if m:
-        return {"source_type": "file", "source_path": m.group(1)}
+        return {"source_type": "file", "source_path": _file_path(m.group(1))}
 
     # Auto-detect bare URL
     m = re.search(r"(https?://\S+)", description)
     if m:
-        return {"source_type": "url", "source_path": m.group(1).rstrip(".")}
+        return {"source_type": "url", "source_path": _clean_url(m.group(1))}
 
     # Auto-detect file path (absolute or ~)
-    m = re.search(r"([~/][^\s,;]+\.\w+)", description)
+    m = re.search(r"(?:^|(?<=[\s'\"]))([~/][^\s,;]*.*\.\w+.*)", description)
     if m:
-        import os
-        return {"source_type": "file", "source_path": os.path.expanduser(m.group(1))}
+        return {"source_type": "file", "source_path": _file_path(m.group(1))}
 
     # Fallback: treat entire description as a text note to be stored as a temp file
     import os, tempfile, uuid

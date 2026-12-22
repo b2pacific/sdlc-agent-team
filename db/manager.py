@@ -156,6 +156,12 @@ class DatabaseManager:
             from utils.workspace import detect_external_workspace
             workspace_path = detect_external_workspace(description)
 
+        # Check first: failing on the foreign key below would leave a task that
+        # runs without waiting for anything.
+        unknown = [d for d in depends_on or [] if not self.task_exists(d)]
+        if unknown:
+            raise ValueError(f"Task {task_id} depends on unknown task(s): {', '.join(unknown)}")
+
         now = _now()
         spec_json = json.dumps(spec) if spec else None
         metadata_json = json.dumps(metadata) if metadata else None
@@ -949,12 +955,14 @@ class DatabaseManager:
                         cron_expression: str = None, run_at: str = None,
                         interval_seconds: int = None,
                         max_runs: int = None) -> dict:
-        from utils.cron import next_cron_time
+        from utils.cron import next_cron_time, to_utc
         now = _now()
         now_dt = datetime.now(timezone.utc)
 
         if schedule_type == "once":
-            next_run = run_at
+            if not run_at:
+                raise ValueError("A one-time schedule needs run_at")
+            next_run = to_utc(run_at)
         elif schedule_type == "delayed":
             secs = interval_seconds or 0
             next_run = (now_dt + timedelta(seconds=secs)).isoformat()
@@ -964,10 +972,13 @@ class DatabaseManager:
             elif interval_seconds:
                 next_run = (now_dt + timedelta(seconds=interval_seconds)).isoformat()
             else:
-                next_run = None
+                raise ValueError("A recurring schedule needs a cron expression or an interval")
         else:
-            next_run = run_at
+            raise ValueError(f"Unknown schedule type: {schedule_type!r}")
 
+        # A deleted or finished schedule keeps its row; its id may be used again.
+        self._execute("DELETE FROM scheduled_tasks WHERE schedule_id = ? AND enabled = 0",
+                      (schedule_id,))
         self._execute(
             "INSERT INTO scheduled_tasks "
             "(schedule_id, description, schedule_type, cron_expression, run_at, "
@@ -996,12 +1007,13 @@ class DatabaseManager:
             "next_run_at = ?, updated_at = ? WHERE schedule_id = ?",
             (now, next_run_at, now, schedule_id),
         )
-        # Disable if max_runs reached
+        # Disable if max_runs reached, or if it was the only run
         row = self._execute(
             "SELECT run_count, max_runs FROM scheduled_tasks WHERE schedule_id = ?",
             (schedule_id,),
         ).fetchone()
-        if row and row["max_runs"] is not None and row["run_count"] >= row["max_runs"]:
+        if row and (next_run_at is None or (
+                row["max_runs"] is not None and row["run_count"] >= row["max_runs"])):
             self._execute(
                 "UPDATE scheduled_tasks SET enabled = 0, updated_at = ? "
                 "WHERE schedule_id = ?",
@@ -1017,9 +1029,11 @@ class DatabaseManager:
         return dict(row) if row else None
 
     def delete_schedule(self, schedule_id: str):
+        # Keep the row: the schedule's file may still be in tasks/, and must not
+        # create it again.
         self._execute(
-            "DELETE FROM scheduled_tasks WHERE schedule_id = ?",
-            (schedule_id,),
+            "UPDATE scheduled_tasks SET enabled = 0, updated_at = ? WHERE schedule_id = ?",
+            (_now(), schedule_id),
         )
         self._commit()
 
@@ -1603,7 +1617,8 @@ class DatabaseManager:
         rows = self._execute(
             "SELECT * FROM monitors WHERE enabled = 1 AND "
             "(last_checked_at IS NULL OR "
-            " datetime(last_checked_at, '+' || check_interval_seconds || ' seconds') <= ?)",
+            " datetime(last_checked_at, '+' || check_interval_seconds || ' seconds') "
+            "   <= datetime(?))",
             (now,),
         ).fetchall()
         result = []
