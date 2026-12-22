@@ -148,14 +148,14 @@ class TestResearchCapabilityWiring(unittest.TestCase):
 
 
 # ===========================================================================
-# C. _sdk_call sets allowed_tools to suppress cloud MCPs
+# C. _sdk_call keeps cloud MCPs from loading
 # ===========================================================================
 
 class TestSdkCallCloudMcpSuppression(unittest.IsolatedAsyncioTestCase):
 
-    async def test_sdk_call_sets_allowed_tools_sentinel(self):
-        """_sdk_call must pass a non-empty allowed_tools so --allowedTools is
-        forwarded to the claude CLI and cloud MCPs are hidden from the model."""
+    async def test_sdk_call_loads_only_our_mcp_servers(self):
+        """_sdk_call must pass --strict-mcp-config, or the claude CLI loads the
+        user's cloud MCPs and shows them to the model."""
         from config import USE_CLAUDE_CODE
         if not USE_CLAUDE_CODE:
             self.skipTest("SDK path only runs when USE_CLAUDE_CODE=true")
@@ -193,19 +193,7 @@ class TestSdkCallCloudMcpSuppression(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(len(captured_options) > 0, "query was never called")
         opts = captured_options[0]
-        allowed = getattr(opts, "allowed_tools", None)
-        self.assertIsNotNone(allowed, "allowed_tools must be set on ClaudeAgentOptions")
-        self.assertTrue(len(allowed) > 0,
-                        "allowed_tools must be non-empty so --allowedTools is passed to the CLI")
-
-    def test_sdk_call_allowed_tools_field_value(self):
-        """Smoke-check the literal value without running the async path."""
-        import ast, inspect, textwrap
-        import utils.llm_client as mod
-        src = textwrap.dedent(inspect.getsource(mod._sdk_call))
-        # The sentinel string must appear in the source
-        self.assertIn("_no_mcp_tools_", src,
-                      "_sdk_call source must contain the sentinel allowed_tools value")
+        self.assertIn("strict-mcp-config", opts.extra_args)
 
 
 # ===========================================================================

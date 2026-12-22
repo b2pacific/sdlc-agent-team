@@ -659,6 +659,12 @@ def check_result_text(result: str, sdk_error: str = "") -> str:
 # Claude Agent SDK backend — call + run_with_tools
 # ---------------------------------------------------------------------------
 
+# Load only the MCP servers we pass. Otherwise the CLI also loads the user's
+# claude.ai connectors: the permission callback blocks calls to them, but the model
+# still sees the tools, tries one, and pays to write its whole answer twice.
+_STRICT_MCP = {"strict-mcp-config": None}
+
+
 async def _sdk_call(prompt: str, system_prompt: str, model: str, idle_timeout: int | None = None,
                     agent: str | None = None, hard_timeout: int | None = None) -> str:
     from claude_agent_sdk import query, ClaudeAgentOptions
@@ -672,10 +678,9 @@ async def _sdk_call(prompt: str, system_prompt: str, model: str, idle_timeout: i
                 f"max_turns={opts['max_turns']} budget=${opts['max_budget_usd']} "
                 f"effort={opts['effort']}")
 
-    # Install a deny-everything callback even on the no-tools path so the
-    # Claude CLI's auto-loaded cloud-connector MCPs (Slack, Atlassian, etc.)
-    # cannot be invoked by the model. ``allowed_servers=set()`` denies every
-    # ``mcp__<server>__*`` call; ``skills_enabled=False`` denies the Skill tool.
+    # Second line of defence behind _STRICT_MCP: deny everything, so no
+    # cloud-connector MCP (Slack, Atlassian, etc.) can be invoked.
+    # ``allowed_servers=set()`` denies every ``mcp__<server>__*`` call; ``skills_enabled=False`` denies the Skill tool.
     can_use_tool_cb = _build_permission_callback(
         task_id="", agent=current_agent.get() or "agent",
         allowed_servers=set(), db=None, skills_enabled=False,
@@ -688,10 +693,7 @@ async def _sdk_call(prompt: str, system_prompt: str, model: str, idle_timeout: i
         tools=[],                    # disable Claude Code built-ins (Bash/Read/Edit/etc.)
         permission_mode="default",   # required for can_use_tool to fire
         can_use_tool=can_use_tool_cb,
-        # Non-empty allowed_tools forces --allowedTools onto the CLI subprocess,
-        # hiding all auto-loaded cloud MCPs (Slack, Asana, etc.) from the model.
-        # Empty list (SDK default) skips that flag and exposes every OAuth MCP.
-        allowed_tools=["_no_mcp_tools_"],
+        extra_args=dict(_STRICT_MCP),
         effort=opts["effort"],
         max_budget_usd=_call_budget(opts["max_budget_usd"]),
         stderr=_log_sdk_stderr,
@@ -756,12 +758,10 @@ def _build_permission_callback(task_id: str, agent: str,
     """Return an async ``can_use_tool`` callback that gates MCP tool use.
 
     Installed on every SDK invocation regardless of whether the task requested
-    local MCP servers. The default-deny posture is deliberate: the underlying
-    ``claude`` CLI subprocess auto-loads Claude.ai cloud-connector MCPs (Slack,
-    Atlassian, Linear, etc.) from the user's authenticated account, and
-    ``setting_sources=[]`` does *not* suppress those. Without this callback,
-    a background agent running under ``bypassPermissions`` could silently call
-    e.g. ``mcp__claude_ai_Slack__slack_search_public`` with no human in the loop.
+    local MCP servers. ``_STRICT_MCP`` keeps the ``claude`` CLI from loading the
+    user's Claude.ai cloud connectors (Slack, Atlassian, Linear, etc.); this
+    default-deny callback makes sure none could be called with no human in the
+    loop if one were loaded anyway.
 
     Decision rules:
     - ``mcp__agent_tools__*``: always allow — those are our own in-process tools.
@@ -892,11 +892,8 @@ async def _sdk_run_with_tools(
             f"task_id={local.get('task_id', '')!r}"
         )
 
-    # Always install a permission callback, even when no local MCPs were
-    # requested. Without it, ``bypassPermissions`` lets the model call any
-    # MCP tool the Claude CLI subprocess auto-loaded — including Claude.ai
-    # cloud connectors (Slack, Atlassian, Linear, etc.) that we never
-    # explicitly mounted. ``setting_sources=[]`` does not suppress those.
+    # Always install the permission callback, even when no local MCPs were
+    # requested: only servers the task asked for may be called.
     task_id = local.get("task_id", "")
     agent = current_agent.get() or "agent"
     db = local.get("db")
@@ -915,6 +912,7 @@ async def _sdk_run_with_tools(
         permission_mode=permission_mode,
         mcp_servers=mcp_servers,
         allowed_tools=allowed,
+        extra_args=dict(_STRICT_MCP),
         skills=skills_arg,
         can_use_tool=can_use_tool_cb,
         max_turns=opts["max_turns"],
