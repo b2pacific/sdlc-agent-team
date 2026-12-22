@@ -24,7 +24,7 @@ from utils.result_types import (
     BriefingResult, KnowledgeIngestResult, KnowledgeQueryResult,
     ReviewPlan, ReviewPlanStep, EvidenceBundle, CodingResult,
     VerificationResult,
-    DeliveryResult, ContextBundle, DecompositionResult,
+    DeliveryResult, ContextBundle, DecompositionResult, MonitorCheckResult,
 )
 
 
@@ -291,6 +291,13 @@ def _qa_inputs(task, stage_outputs, db=None):
     return inputs
 
 
+def _case_titles(cases) -> list:
+    """What each test case covers. The verifier sees the test files themselves;
+    the full designs were a large part of its input and repeat them."""
+    return [{k: c[k] for k in ("case_id", "scenario", "target") if c.get(k)}
+            for c in cases or [] if isinstance(c, dict)]
+
+
 def _verifier_inputs(task, stage_outputs, db=None):
     """Inputs for the acceptance-criteria verifier.
 
@@ -312,7 +319,7 @@ def _verifier_inputs(task, stage_outputs, db=None):
         qa_summary = {
             "overall_status": qa_out.overall_status,
             "summary": getattr(qa_out, "summary", ""),
-            "test_cases": getattr(qa_out, "test_cases", []),
+            "test_cases": _case_titles(getattr(qa_out, "test_cases", [])),
         }
     elif db is not None:
         import json as _json
@@ -321,7 +328,7 @@ def _verifier_inputs(task, stage_outputs, db=None):
             qa_summary = {
                 "overall_status": rep.get("overall_status", ""),
                 "summary": rep.get("summary", ""),
-                "test_cases": _json.loads(rep.get("test_cases_json") or "[]"),
+                "test_cases": _case_titles(_json.loads(rep.get("test_cases_json") or "[]")),
             }
 
     coding_result = stage_outputs.get("coding") or stage_outputs.get("planner")
@@ -598,6 +605,19 @@ def _register_phase6():
         status_label="briefing",
         resolve_inputs=lambda task, outputs, db=None: {"task": task},
         is_failure=lambda result: False,
+        research_eligible=False,
+    ))
+
+    registry.register(AgentRegistration(
+        name="monitor",
+        output_type=MonitorCheckResult,
+        status_label="registering_monitor",
+        resolve_inputs=lambda task, outputs, db=None: {
+            "action": "register_from_text",
+            "text": task.get("description", ""),
+            "monitor_id": f"mon-{task['task_id']}",
+        },
+        is_failure=lambda result: not isinstance(result, MonitorCheckResult),
         research_eligible=False,
     ))
 

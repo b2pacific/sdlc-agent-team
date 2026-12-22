@@ -225,7 +225,7 @@ CAPABILITY_MATRIX: dict[str, AgentCapabilities] = {
     "monitor": AgentCapabilities(
         agent_type="monitor",
         can_read=frozenset(["external", "local_files"]),
-        can_write=frozenset(["monitor_alerts"]),
+        can_write=frozenset(["monitor_alerts", "monitors"]),
         can_trigger=frozenset(),
     ),
     # Comparison harness agents

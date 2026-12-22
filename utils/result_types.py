@@ -460,6 +460,8 @@ class MonitorCheckResult(_Strict):
     checked_count: int = 0
     alerts_fired: int = 0
     alerts: list[MonitorAlert] = Field(default_factory=list)
+    monitor_id: str = ""        # set when a monitor was registered
+    summary: str = ""
 
 
 # ---------------------------------------------------------------------------

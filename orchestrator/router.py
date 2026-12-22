@@ -272,6 +272,12 @@ PIPELINE_TEMPLATES: dict[str, PipelineDefinition] = {
         terminal_status="completed",
         requires=["external_read", "knowledge_rw"],
     ),
+    "monitor": PipelineDefinition(
+        pipeline_type="monitor",
+        stages=[PipelineStage(agent="monitor")],
+        terminal_status="completed",
+        requires=["external_read", "internal_state_read"],
+    ),
     # Comparison harness — spawned automatically when compare=true on a task
     "reference_agent": PipelineDefinition(
         pipeline_type="reference_agent",
@@ -356,6 +362,7 @@ Available pipeline types:
 - content_create: Draft or publish content (tweets, LinkedIn posts, blog posts, articles). Use when the task involves writing, drafting, or publishing social media content or blog posts.
 - curate: Fetch and summarise content from RSS feeds, YouTube, or URLs. Use for content curation, daily digests, or summarising multiple sources.
 - briefing: Generate a synthesised personal daily briefing. Use when the user asks for a summary of their day, morning briefing, status overview, or "what should I focus on".
+- monitor: Set up ongoing watching of a GitHub repo or issue, an RSS feed or a web page, with an alert when it changes. Use when the user says "monitor X", "watch X for", "alert me when", "let me know if X changes". For a one-time summary use curate; to write monitoring software use a build pipeline.
 - knowledge_ingest: Add a document, note, URL, or file to the personal knowledge base. Use when the user says "remember this", "add this to my notes", "ingest this document", "save this URL", or wants to store information for later retrieval.
 - knowledge_query: Search or query the personal knowledge base. Use when the user asks "what do I know about X", "search my notes", "recall...", or wants to retrieve previously ingested information.
 
@@ -485,6 +492,9 @@ _KEYWORD_RULES: list[tuple[tuple[str, ...], str]] = [
       "write a class", "write a script", "add a feature", "add feature",
       "fix the bug", "fix bug", "refactor", "add support for",
       "new feature", "new endpoint", "new api"), "full_sdlc"),
+    # Ongoing watching (after the build rules: "build a service to monitor the ...")
+    (("monitor the", "alert me when", "alert me if", "notify me when",
+      "notify me if", "watch the"), "monitor"),
     # Deep research — investigation that must not hallucinate gaps
     (("gap analysis", "find all gaps", "before and after", "does it have tests",
       "does x have tests", "coverage analysis", "dependency audit",

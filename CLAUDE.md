@@ -28,6 +28,7 @@ When a task is picked up, the router LLM classifies it and selects a pipeline te
 | `briefing` | Synthesis | Personal daily briefing across all sources |
 | `knowledge_ingest` | Knowledge | Ingest a document/URL into the second brain |
 | `knowledge_query` | Knowledge | Query the second brain with semantic search |
+| `monitor` | Monitor | Register a monitor from a plain request ("Monitor acme/api for new issues") |
 | `decompose` | Decomposer | Split one large, multi-part task into a dependency DAG of sub-tasks (opt-in; `DECOMPOSITION_ENABLED`) |
 
 Falls back to `full_sdlc` if the router LLM call fails.
@@ -46,7 +47,7 @@ Dependencies are satisfied only by a **successful** terminal status (`qa_passed`
 
 Crash recovery resumes, not restarts: the executor records `checkpoint_stage` at every stage start, and `db.reset_stale_tasks` turns it into `resume_from` for resumable stages (`coding`, `reviewer`, `test_designer`, `verifier`; `qa` steps back to `test_designer`). The orphan sweep only resets tasks that are **not** owned by a live worker thread; slow-but-alive tasks are left alone (wedged stages are bounded by `STAGE_WALLCLOCK_BUDGET_SEC`).
 
-Per-stage statuses: `decomposing`, `scouting_context`, `spec_generation`, `coding`, `reviewing`, `designing_tests`, `qa_running`, `verifying`, `debugging`, `researching`, `briefing`, `knowledge_ingesting`, `knowledge_querying`.
+Per-stage statuses: `decomposing`, `scouting_context`, `spec_generation`, `coding`, `reviewing`, `designing_tests`, `qa_running`, `verifying`, `debugging`, `researching`, `briefing`, `knowledge_ingesting`, `knowledge_querying`, `registering_monitor`.
 
 `needs_input` is a **paused** status (not terminal, not in-progress): crash recovery (`reset_stale_tasks`) leaves it alone and dependents keep waiting until it resumes. It is set when a stage exhausts its retry budget and the team escalates for human input (see **Self-Reliability**). Answering re-queues the task (`resume_from` set) and it resumes from the stuck stage rather than re-running from scratch.
 
@@ -106,7 +107,7 @@ Agents have restricted read/write/trigger permissions (`utils/capabilities.py`).
 | Reflection | tasks, builds, reviews, qa_reports, debug_reports, memories | memories | no |
 | Synthesis | tasks, memories, productivity_results, monitor_alerts, knowledge | briefings | no |
 | Knowledge | external | knowledge | no |
-| Monitor | external | monitor_alerts | no |
+| Monitor | external | monitors, monitor_alerts | no |
 
 ### Pipeline Execution
 
@@ -302,10 +303,10 @@ Agents run shell commands on the host, so every agent-chosen command is constrai
 - **Command policy** (`utils/command_policy.py`), applied before `run_command` / `run_workspace_command` and `utils/step_executor.run_shell` (QA/verifier test runs) execute:
   1. *Hard deny* (no approval possible): `sudo`/`su`, force / mirror / delete pushes (incl. `+ref` and `:ref`), piping downloads into a shell or interpreter, `rm` or redirects targeting paths outside the workspace / temp / `DEV_ROOTS` allowlist, `DROP DATABASE`, dumping the environment, `gh auth|secret|repo delete`.
   2. *Read-only mode* for `run_workspace_command`: refuses file-mutating commands, `sed -i`, state-changing git commands and redirects into the workspace. Builds, tests and clones into temp dirs are allowed.
-  3. *Risk rules* (`risk_rules` table, seeded from `DEFAULT_RISK_RULES`) via `RiskChecker` → `approval_gate.request_approval`. Without task/DB context it fails closed (deny). Includes Windows `del`/`erase`, `rd`, `Remove-Item`. `seed_risk_rules` adds missing defaults to an existing database and never re-adds one you disabled. `rm` skips approval only when every target is a plain path inside the workspace holding no pre-existing file. Commands are split the way the OS shell would (`_split_command`).
+  3. *Risk rules* (`risk_rules` table, seeded from `DEFAULT_RISK_RULES`) via `RiskChecker` → `approval_gate.request_approval`. Without task/DB context it fails closed (deny). Includes Windows `del`/`erase`, `rd`, `Remove-Item`. `seed_risk_rules` adds missing defaults to an existing database and never re-adds one you disabled. `rm` skips approval only when every target is a plain path inside the workspace holding no pre-existing file; a step that only deletes `__pycache__` / `.pytest_cache` inside the workspace never needs it, also as part of a longer command. Commands are split the way the OS shell would (`_split_command`).
 - **Credential-free environment** (`utils/safe_env.py`): agent commands, QA/verifier test runs (`utils/step_executor.run_shell`) and the compile gate get an env with API keys, tokens, cloud creds and `SSH_AUTH_SOCK` stripped, a git config with no credential helper and hooks disabled, and an empty `GH_CONFIG_DIR`. Agents can't write inside `.git/` via `write_workspace_file`.
 - **OS sandbox** (`utils/sandbox.py`; macOS Seatbelt via `sandbox-exec`, Windows AppContainer in `utils/win_sandbox.py`): every agent command, test run, compile gate **and the orchestrator's own local git operations** run confined.
-  - *Writes*: only the workspace, a per-workspace state dir (`SANDBOX_STATE_DIR`; `PYTHONUSERBASE`, `npm_config_prefix`, `GOBIN`, `CARGO_INSTALL_ROOT`, `GEM_HOME` are redirected there, so `pip install` into a system Python lands per-task), temp dirs, `/dev` and toolchain download caches. In an existing repo `.git/config` and `.git/hooks` stay read-only.
+  - *Writes*: only the workspace, a per-workspace state dir (`SANDBOX_STATE_DIR`; `PYTHONUSERBASE`, `npm_config_prefix`, `GOBIN`, `GOPATH`, `CARGO_INSTALL_ROOT`, `GEM_HOME` are redirected there, so `pip install` into a system Python lands per-task), temp dirs, `/dev` and toolchain download caches. In an existing repo `.git/config` and `.git/hooks` stay read-only.
   - *Reads*: denied for credential stores (SSH, cloud CLIs, gh, netrc, registry tokens, keychains, browser profiles, shell history, assistant configs), this project's `.env` / `.chat_secret` / task DB, and other tasks' workspaces. Keychain access via `securityd` is blocked too.
   - *Network* (`SANDBOX_NETWORK`): `allowlist` (default) permits localhost plus `SANDBOX_ALLOWED_DOMAINS` through an in-process filtering proxy (`utils/egress_proxy.py`; CONNECT/HTTP to ports 80/443 only, TLS untouched); `none` = localhost only; `open` = unrestricted. The chat port and Docker/Podman/SSH-agent/gpg-agent sockets are always blocked.
   - Timed-out commands have their whole process group killed (the whole job on Windows).
@@ -412,7 +413,7 @@ Five capabilities let the team run a single task end-to-end — gathering its ow
 ### 1. Governor (always on) — the safety floor
 - **Tool-loop cap**: the raw OpenAI `run_with_tools` loop is bounded by a per-tier `MAX_TOOL_TURNS_*`; on cap-hit it drops tools and forces a final answer (the SDK path already enforces its own `max_turns`).
 - **Usage by stage**: tokens (cache reads and writes included) and cost per agent are saved as `usage_by_stage` in the task metadata and `outputs/<task>.json`. A call killed before it reports its cost is estimated from the messages that arrived (`utils/llm_pricing.py`), a lower bound.
-- **Per-call cap**: a call may spend at most what the task has left under its ceiling (minimum $0.25), so one long loop can't overshoot it.
+- **Per-call cap**: a call may spend at most what the task has left under its ceiling (minimum $0.25), so one long loop can't overshoot it by much. `llm_client` enforces it from the token counts instead of passing it to the CLI, which would show the model its remaining money; models without a known price still use the CLI's own limit.
 - **Cost ceiling**: `pipeline_executor` checks `get_task_cost()` before each stage against `TASK_COST_CEILING_USD` and escalates (parks in `needs_input`) rather than overspending. Enforced on the SDK backend (which reports cost); the OpenAI path relies on the turn cap.
 - **Gather-before-you-ask**: the `ask_user` tool description, the escalation prompt, and the coding/evidence prompts require agents to exhaust local → GitHub → web discovery first, and to escalate only human-owned decisions (scope, credentials, irreversible actions) — never factual gaps.
 
@@ -498,7 +499,7 @@ A subscription usage limit ("You've hit your 5-hour limit · resets 11pm …") a
 {"task_id": "mon1", "description": "Monitor the anthropic/claude-code GitHub repo for new issues", "status": "pending"}
 ```
 
-Monitors are registered via the chat UI (`register_monitor` tool) or as tasks. Every `MONITOR_CHECK_INTERVAL` seconds the orchestrator starts a sweep of all due monitors on its own background thread, so slow fetches never delay task dispatch; a sweep still running is not started twice. Alerts appear in:
+Monitors are registered via the chat UI (`register_monitor` tool) or as tasks. The first check only records what is already there; a failed fetch keeps the saved state. Every `MONITOR_CHECK_INTERVAL` seconds the orchestrator starts a sweep of all due monitors on its own background thread, so slow fetches never delay task dispatch; a sweep still running is not started twice. Alerts appear in:
 - The next daily briefing
 - Immediately via WebSocket push (severity `warning`/`critical`)
 - `list_alerts` tool in the chat UI
