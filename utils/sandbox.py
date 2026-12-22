@@ -336,6 +336,9 @@ def sandbox_env(base_env: dict, workspace: str, proxy_port: int | None) -> dict:
         "CARGO_INSTALL_ROOT": os.path.join(state, "cargo"),
         "GEM_HOME": os.path.join(state, "gem"),
         "PIP_DISABLE_PIP_VERSION_CHECK": "1",
+        # Installs land in PYTHONUSERBASE above, so pip's guard for the system
+        # Python (PEP 668) protects nothing here and only makes agents build venvs.
+        "PIP_BREAK_SYSTEM_PACKAGES": "1",
     })
     # Executables installed into those redirected locations (pytest, black,
     # npm -g CLIs, go install binaries ...) must be runnable by name. Without

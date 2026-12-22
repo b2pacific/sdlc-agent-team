@@ -66,7 +66,7 @@ class QAAgent:
 
         status = result.get("overall_status", "failed")
         summary = result.get("summary", "")
-        results = result.get("results", []) or []
+        results = full_results(result, test_cases)
         status, summary = settle_wrong_tests(status, summary, results)
 
         if progress_callback:
@@ -90,8 +90,35 @@ class QAAgent:
             code_analysis=code_analysis,
             assertion_review={},
             chunk_results=[],
-            coverage=result.get("coverage", {}),
+            coverage={"gaps": gaps} if (gaps := result.get("coverage_gaps")) else {},
         )
+
+
+def full_results(report: dict, test_cases: list) -> list:
+    """One result per test case, from QA's short report.
+
+    QA lists passed cases by id only: writing a full record for each was about as
+    long as the tests themselves. A case it doesn't mention is recorded as skipped,
+    so it is never mistaken for a passed one.
+    """
+    command = report.get("command", "")
+    results = [{"command": command, **r} if isinstance(r, dict) else r
+               for r in report.get("results") or []]
+    if report.get("overall_status") == "setup_failed":
+        return results
+    names = {str(c["case_id"]): c.get("scenario", "")
+             for c in test_cases if isinstance(c, dict) and c.get("case_id")}
+    seen = {str(r.get("test_id")) for r in results if isinstance(r, dict)}
+    for case_id in map(str, report.get("passed") or []):
+        if case_id not in seen:
+            seen.add(case_id)
+            results.append({"test_id": case_id, "name": names.get(case_id, ""),
+                            "status": "passed", "command": command})
+    missing = [c for c in names if c not in seen]
+    if missing:
+        logger.warning(f"QA did not report on {len(missing)} test case(s): {missing[:20]}")
+    return results + [{"test_id": c, "name": names[c], "status": "skipped",
+                       "skip_reason": "not reported by QA"} for c in missing]
 
 
 def _is_wrong_test(r: dict) -> bool:
@@ -149,15 +176,5 @@ def format_qa_feedback(qa_result: QAResult) -> str:
     if failures:
         lines.append("\nA failing test may itself be wrong. The task description decides: "
                      "if the test contradicts it, fix the test, not the code.")
-
-    coverage = qa_result.coverage
-    if coverage and coverage.get("summary"):
-        s = coverage["summary"]
-        lines.append("")
-        lines.append(f"Coverage: {s.get('coverage_percentage', '?')}% "
-                     f"({s.get('fully_covered', 0)} fully, "
-                     f"{s.get('partially_covered', 0)} partial, "
-                     f"{s.get('not_covered', 0)} uncovered "
-                     f"out of {s.get('total_surfaces', '?')} surfaces)")
 
     return "\n".join(lines)

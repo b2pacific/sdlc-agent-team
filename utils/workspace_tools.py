@@ -34,6 +34,18 @@ _SHELL_NOTE = (
     "as .venv\\Scripts\\python. No bash."
 ) if os.name == "nt" else ""
 
+# Agents built a throwaway venv per stage and ended the test run with `rm -rf` of
+# it, which needs approval, so the whole command was refused and run again.
+_TEMP_NOTE = (
+    " Leave temporary files and folders where they are: they are cleaned up for you, and "
+    "a command that also deletes them may be refused as a whole."
+)
+_INSTALL_NOTE = (
+    " Packages you install are private to this task and stay available to later steps, so "
+    "unless the project has its own environment, install Python packages with "
+    "`python3 -m pip install <package>` and don't create a virtual environment."
+)
+
 WORKSPACE_TOOL_DEFINITIONS = [
     {
         "type": "function",
@@ -262,9 +274,18 @@ class WorkspaceToolRunner:
     @property
     def definitions(self) -> list:
         return self._base.definitions + [
-            d for d in WORKSPACE_TOOL_DEFINITIONS
+            self._with_notes(d) for d in WORKSPACE_TOOL_DEFINITIONS
             if d["function"]["name"] in self._allowed
         ]
+
+    @staticmethod
+    def _with_notes(definition: dict) -> dict:
+        fn = definition["function"]
+        if fn["name"] != "run_command":
+            return definition
+        # Only the sandbox redirects installs; without it pip changes the user's Python.
+        notes = _TEMP_NOTE + (_INSTALL_NOTE if sandbox.status().active else "")
+        return {**definition, "function": {**fn, "description": fn["description"] + notes}}
 
     @property
     def call_log(self) -> list[dict]:
