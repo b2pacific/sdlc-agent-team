@@ -228,7 +228,7 @@ class KnowledgeAgent:
         Returns (text, resolved_title).
         """
         if source_type == "url":
-            result = _tool_runner.execute("summarize_url", {"url": source_path})
+            result = _tool_runner.execute("fetch_url", {"url": source_path, "max_chars": 0})
             if "error" in result:
                 raise RuntimeError(result["error"])
             text = result.get("content", "")
