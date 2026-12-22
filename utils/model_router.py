@@ -39,6 +39,7 @@ AGENT_TIERS: dict[str, str] = {
     "comparator":          "fast",
     # FAST — mechanical, structured, bounded
     "router":              "fast",
+    "commit_message":      "fast",
     "qa":                  "fast",
     "content":             "fast",
     "productivity":        "fast",

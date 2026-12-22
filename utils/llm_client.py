@@ -101,6 +101,22 @@ def get_stage_usage() -> dict[str, dict]:
         return {name: dict(totals) for name, totals in bucket.by_stage.items()}
 
 
+def _estimated_cost(seen: dict[str, tuple[str, dict]]) -> float:
+    from utils.llm_pricing import estimate_cost
+    return sum(estimate_cost(model, usage) or 0.0 for model, usage in seen.values())
+
+
+def _budget_option(model: str, budget: float) -> dict:
+    """The CLI's own budget option, only for models we have no price for.
+
+    With it the CLI tells the model how much money is left, and a small number
+    seems to make the model hold back or return an empty answer. For known
+    prices _collect_final_text enforces the budget without the model knowing.
+    """
+    from utils.llm_pricing import estimate_cost
+    return {"max_budget_usd": budget} if estimate_cost(model, {}) is None else {}
+
+
 def _account_unreported(seen: dict[str, tuple[str, dict]]) -> None:
     """Count a call that ended without a ResultMessage (killed or crashed).
 
@@ -425,7 +441,8 @@ async def _expire_when_cancelled(deadline: asyncio.Timeout) -> None:
 
 
 async def _collect_final_text(stream, hard_timeout: int, idle_timeout: int,
-                              first_message_timeout: int) -> str:
+                              first_message_timeout: int,
+                              budget_usd: float | None = None) -> str:
     """Drain the SDK message stream and return the final assistant text.
 
     Applies three nested timeouts:
@@ -435,6 +452,10 @@ async def _collect_final_text(stream, hard_timeout: int, idle_timeout: int,
       and shouldn't be conflated with a stalled subprocess.
     - *idle_timeout*: takes over once the stream is flowing — rescheduled on
       every subsequent message; aborts if the subprocess goes silent.
+
+    *budget_usd* stops a tool loop once its estimated spend passes it, by raising
+    ``LlmTruncatedError("max_budget")``. A message without a tool call is a final
+    answer that is already paid for, so it is never thrown away.
 
     On timeout, raises ``LlmTimeoutError`` or ``LlmIdleTimeoutError``.
     On non-timeout SDK errors: salvages already-captured assistant text if
@@ -499,6 +520,13 @@ async def _collect_final_text(stream, hard_timeout: int, idle_timeout: int,
                                 logger.info(
                                     f"{prefix}sdk:tool_use name={block.name} elapsed={elapsed:.1f}s"
                                 )
+                                spent = _estimated_cost(seen_usage)
+                                if budget_usd is not None and spent > budget_usd:
+                                    logger.warning(f"{prefix}sdk:truncated reason=max_budget "
+                                                   f"spent=${spent:.2f} budget=${budget_usd:.2f}")
+                                    raise LlmTruncatedError(
+                                        reason="max_budget", salvaged=last_assistant_text,
+                                        num_turns=len(seen_usage))
                     elif isinstance(message, ResultMessage):
                         final_text = message.result or last_assistant_text
                         if getattr(message, "is_error", False) is True:
@@ -686,6 +714,7 @@ async def _sdk_call(prompt: str, system_prompt: str, model: str, idle_timeout: i
         allowed_servers=set(), db=None, skills_enabled=False,
     )
 
+    budget = _call_budget(opts["max_budget_usd"])
     options = ClaudeAgentOptions(
         model=model,
         system_prompt=system_prompt or None,
@@ -695,7 +724,7 @@ async def _sdk_call(prompt: str, system_prompt: str, model: str, idle_timeout: i
         can_use_tool=can_use_tool_cb,
         extra_args=dict(_STRICT_MCP),
         effort=opts["effort"],
-        max_budget_usd=_call_budget(opts["max_budget_usd"]),
+        **_budget_option(model, budget),
         stderr=_log_sdk_stderr,
     )
 
@@ -708,6 +737,7 @@ async def _sdk_call(prompt: str, system_prompt: str, model: str, idle_timeout: i
             hard_timeout=hard_timeout or CLAUDE_CODE_HARD_TIMEOUT_SEC,
             idle_timeout=idle_timeout if idle_timeout is not None else CLAUDE_CODE_IDLE_TIMEOUT_SEC,
             first_message_timeout=CLAUDE_CODE_FIRST_MESSAGE_TIMEOUT_SEC,
+            budget_usd=budget,
         )
     except (LlmTimeoutError, LlmIdleTimeoutError, LlmFirstMessageTimeoutError) as exc:
         _circuit_breaker.record_timeout("claude", model, role)
@@ -904,6 +934,7 @@ async def _sdk_run_with_tools(
     )
     permission_mode = "default"
 
+    budget = _call_budget(opts["max_budget_usd"])
     options = ClaudeAgentOptions(
         model=model,
         system_prompt=system_prompt or None,
@@ -917,7 +948,7 @@ async def _sdk_run_with_tools(
         can_use_tool=can_use_tool_cb,
         max_turns=opts["max_turns"],
         effort=opts["effort"],
-        max_budget_usd=_call_budget(opts["max_budget_usd"]),
+        **_budget_option(model, budget),
         stderr=_log_sdk_stderr,
     )
 
@@ -932,6 +963,7 @@ async def _sdk_run_with_tools(
             hard_timeout=CLAUDE_CODE_HARD_TIMEOUT_SEC,
             idle_timeout=idle_timeout if idle_timeout is not None else CLAUDE_CODE_IDLE_TIMEOUT_SEC,
             first_message_timeout=CLAUDE_CODE_FIRST_MESSAGE_TIMEOUT_SEC,
+            budget_usd=budget,
         )
     except (LlmTimeoutError, LlmIdleTimeoutError, LlmFirstMessageTimeoutError) as exc:
         _circuit_breaker.record_timeout("claude", model, role)
