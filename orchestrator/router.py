@@ -257,14 +257,14 @@ PIPELINE_TEMPLATES: dict[str, PipelineDefinition] = {
         pipeline_type="briefing",
         stages=[PipelineStage(agent="synthesis")],
         terminal_status="completed",
-        requires=["internal_state_read"],
+        requires=["internal_state_read", "gmail", "calendar"],
     ),
     # Phase 6 — Knowledge Base (Second Brain)
     "knowledge_ingest": PipelineDefinition(
         pipeline_type="knowledge_ingest",
         stages=[PipelineStage(agent="knowledge_ingest")],
         terminal_status="completed",
-        requires=["external_read", "knowledge_rw"],
+        requires=["external_read", "workspace_read", "knowledge_rw"],  # local files too
     ),
     "knowledge_query": PipelineDefinition(
         pipeline_type="knowledge_query",
@@ -562,8 +562,10 @@ _CODE_INTENT_VERBS = (
 # Objects that mark the work as code (not prose/spec/research). Kept tight to
 # avoid substring false positives (e.g. "function" matches "non-functional
 # requirements" in a spec) — the coding cases all hit .py / module / pytest.
+# Extensions must end there: docs.python.org, feed.rss and google.com aren't code.
+_CODE_FILE_RE = re.compile(r"\.(?:py|jsx?|tsx?|go|java|rb|rs)\b")
 _CODE_OBJECTS = (
-    ".py", ".js", ".ts", ".go", ".java", ".rb", ".rs", "module", "class ",
+    "module", "class ",
     "script", "unit test", "pytest", "test suite", "the code", "codebase",
     "the bug", "failing test",
 )
@@ -582,7 +584,7 @@ def _derive_required_resources(description: str) -> set:
     """
     d = description.lower()
     has_build_verb = any(v in d for v in _CODE_INTENT_VERBS)
-    has_code_object = any(o in d for o in _CODE_OBJECTS)
+    has_code_object = bool(_CODE_FILE_RE.search(d)) or any(o in d for o in _CODE_OBJECTS)
     if has_build_verb and has_code_object:
         return {"workspace_read", "workspace_write", "shell_exec"}
     return set()
