@@ -63,3 +63,13 @@ def test_install_note_only_when_installs_are_private(monkeypatch, tmp_path, acti
     assert "Leave temporary files" in texts["run_command"]
     assert ("don't create a virtual environment" in texts["run_command"]) is active
     assert "Leave temporary files" not in texts["run_workspace_command"]
+
+
+def test_qa_loop_uses_its_own_model(monkeypatch, tmp_path):
+    """It used the coding agent's model, which ignored QA's tier and overrides."""
+    import agents.qa.llm as qa_llm
+    seen = {}
+    monkeypatch.setattr(qa_llm, "model_for", lambda agent: f"model-for-{agent}")
+    monkeypatch.setattr(qa_llm, "run_with_tools", lambda *a, **k: seen.update(k) or "{}")
+    qa_llm.run_qa_loop({}, CASES, {}, str(tmp_path), WorkspaceToolRunner(str(tmp_path)))
+    assert seen["model"] == "model-for-qa"

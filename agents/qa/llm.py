@@ -429,7 +429,7 @@ def run_qa_loop(task: dict, test_cases: list, code_analysis: dict,
     ]
     raw = run_with_tools(
         messages, runner.definitions, runner,
-        model=model_for("coding"),  # QA loop needs reasoning parity with the coding agent
+        model=model_for("qa"),
         idle_timeout=CLAUDE_CODE_QA_LOOP_IDLE_TIMEOUT_SEC,
         agent="qa",
     )
