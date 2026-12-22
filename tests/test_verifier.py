@@ -18,9 +18,9 @@ def _task(tmp_path):
 def _patch_verify(monkeypatch, payload):
     import agents.verifier.agent as mod
     monkeypatch.setattr(mod, "verify", lambda *a, **k: payload)
+    monkeypatch.setattr(mod, "recheck_tests", lambda *a, **k: {})   # no real model call
     # avoid real FS scan overhead / interference
-    monkeypatch.setattr(mod, "read_workspace_files", lambda ws, include_tests=False: {})
-    monkeypatch.setattr(mod, "filter_workspace_to_plan", lambda files, steps: {})
+    monkeypatch.setattr(mod, "read_task_files", lambda task, include_tests=False: {})
 
 
 class TestVerdict:

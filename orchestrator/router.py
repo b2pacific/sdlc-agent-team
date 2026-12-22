@@ -98,7 +98,7 @@ PIPELINE_TEMPLATES: dict[str, PipelineDefinition] = {
                 failure_predicate="verifier_unmet",
                 on_failure="coding",
                 max_retries=VERIFIER_MAX_RETRIES,
-                preserve_outputs=["test_designer", "qa"],
+                preserve_outputs=["test_designer"],   # QA re-tests the fix
             ),
             _deliver_stage(),
         ],
@@ -224,7 +224,7 @@ PIPELINE_TEMPLATES: dict[str, PipelineDefinition] = {
                 failure_predicate="verifier_unmet",
                 on_failure="coding",
                 max_retries=VERIFIER_MAX_RETRIES,
-                preserve_outputs=["test_designer", "qa"],
+                preserve_outputs=["test_designer"],   # QA re-tests the fix
             ),
             _deliver_stage(),
         ],
@@ -257,20 +257,26 @@ PIPELINE_TEMPLATES: dict[str, PipelineDefinition] = {
         pipeline_type="briefing",
         stages=[PipelineStage(agent="synthesis")],
         terminal_status="completed",
-        requires=["internal_state_read"],
+        requires=["internal_state_read", "gmail", "calendar"],
     ),
     # Phase 6 — Knowledge Base (Second Brain)
     "knowledge_ingest": PipelineDefinition(
         pipeline_type="knowledge_ingest",
         stages=[PipelineStage(agent="knowledge_ingest")],
         terminal_status="completed",
-        requires=["external_read", "knowledge_rw"],
+        requires=["external_read", "workspace_read", "knowledge_rw"],  # local files too
     ),
     "knowledge_query": PipelineDefinition(
         pipeline_type="knowledge_query",
         stages=[PipelineStage(agent="knowledge_query")],
         terminal_status="completed",
         requires=["external_read", "knowledge_rw"],
+    ),
+    "monitor": PipelineDefinition(
+        pipeline_type="monitor",
+        stages=[PipelineStage(agent="monitor")],
+        terminal_status="completed",
+        requires=["external_read", "internal_state_read"],
     ),
     # Comparison harness — spawned automatically when compare=true on a task
     "reference_agent": PipelineDefinition(
@@ -356,6 +362,7 @@ Available pipeline types:
 - content_create: Draft or publish content (tweets, LinkedIn posts, blog posts, articles). Use when the task involves writing, drafting, or publishing social media content or blog posts.
 - curate: Fetch and summarise content from RSS feeds, YouTube, or URLs. Use for content curation, daily digests, or summarising multiple sources.
 - briefing: Generate a synthesised personal daily briefing. Use when the user asks for a summary of their day, morning briefing, status overview, or "what should I focus on".
+- monitor: Set up ongoing watching of a GitHub repo or issue, an RSS feed or a web page, with an alert when it changes. Use when the user says "monitor X", "watch X for", "alert me when", "let me know if X changes". For a one-time summary use curate; to write monitoring software use a build pipeline.
 - knowledge_ingest: Add a document, note, URL, or file to the personal knowledge base. Use when the user says "remember this", "add this to my notes", "ingest this document", "save this URL", or wants to store information for later retrieval.
 - knowledge_query: Search or query the personal knowledge base. Use when the user asks "what do I know about X", "search my notes", "recall...", or wants to retrieve previously ingested information.
 
@@ -485,6 +492,9 @@ _KEYWORD_RULES: list[tuple[tuple[str, ...], str]] = [
       "write a class", "write a script", "add a feature", "add feature",
       "fix the bug", "fix bug", "refactor", "add support for",
       "new feature", "new endpoint", "new api"), "full_sdlc"),
+    # Ongoing watching (after the build rules: "build a service to monitor the ...")
+    (("monitor the", "alert me when", "alert me if", "notify me when",
+      "notify me if", "watch the"), "monitor"),
     # Deep research — investigation that must not hallucinate gaps
     (("gap analysis", "find all gaps", "before and after", "does it have tests",
       "does x have tests", "coverage analysis", "dependency audit",
@@ -562,8 +572,10 @@ _CODE_INTENT_VERBS = (
 # Objects that mark the work as code (not prose/spec/research). Kept tight to
 # avoid substring false positives (e.g. "function" matches "non-functional
 # requirements" in a spec) — the coding cases all hit .py / module / pytest.
+# Extensions must end there: docs.python.org, feed.rss and google.com aren't code.
+_CODE_FILE_RE = re.compile(r"\.(?:py|jsx?|tsx?|go|java|rb|rs)\b")
 _CODE_OBJECTS = (
-    ".py", ".js", ".ts", ".go", ".java", ".rb", ".rs", "module", "class ",
+    "module", "class ",
     "script", "unit test", "pytest", "test suite", "the code", "codebase",
     "the bug", "failing test",
 )
@@ -582,7 +594,7 @@ def _derive_required_resources(description: str) -> set:
     """
     d = description.lower()
     has_build_verb = any(v in d for v in _CODE_INTENT_VERBS)
-    has_code_object = any(o in d for o in _CODE_OBJECTS)
+    has_code_object = bool(_CODE_FILE_RE.search(d)) or any(o in d for o in _CODE_OBJECTS)
     if has_build_verb and has_code_object:
         return {"workspace_read", "workspace_write", "shell_exec"}
     return set()

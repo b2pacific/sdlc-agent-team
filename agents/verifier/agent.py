@@ -6,7 +6,8 @@ Runs after QA. Two layers:
 - **Traceability**: maps each acceptance criterion to satisfying test/code.
 - **Independent oracle**: generates fresh property/golden tests and RUNS them
   against the real implementation, breaking the LLM-checks-LLM circularity of
-  QA self-authored tests. A failing oracle demotes its criterion to ``unmet``.
+  QA self-authored tests. A failing oracle demotes its criterion to ``unmet``,
+  unless a recheck against the task description finds the oracle itself wrong.
 
 Verdict ``unmet`` is routed back to coding by the ``verifier_unmet`` predicate
 (bounded by VERIFIER_MAX_RETRIES); on exhaustion the executor escalates (WS4).
@@ -19,11 +20,9 @@ from utils.retry import retry
 from utils.result_types import VerificationResult
 from utils.model_router import model_for
 from utils.step_executor import run_shell
-from utils.workspace import (
-    read_workspace_files, filter_workspace_to_plan, resolve_task_workspace,
-    _TEST_PREFIXES, _TEST_SUFFIXES,
-)
-from agents.verifier.llm import verify, derive_acceptance_criteria
+from utils.workspace import read_task_files, resolve_task_workspace
+from utils.workspace_tools import clip_output
+from agents.verifier.llm import verify, derive_acceptance_criteria, recheck_tests
 
 logger = logging.getLogger(__name__)
 
@@ -81,28 +80,24 @@ class VerifierAgent:
 
         workspace, _ = resolve_task_workspace(task)
         # Include delivered test files: the verifier must SEE the QA-authored
-        # test module to trace "tests are included" criteria. The plan-filter
-        # keeps the map focused on implementation files, so union the test files
-        # (which are never coding-plan steps) back in explicitly. Without this the
+        # test module to trace "tests are included" criteria. Without this the
         # verifier is structurally blind to tests and marks them "unmet" while its
-        # own oracle for the same criterion passes.
-        all_files = read_workspace_files(workspace, include_tests=True)
-        workspace_files = filter_workspace_to_plan(all_files, plan_steps)
-        for _p, _c in all_files.items():
-            _base = os.path.basename(_p)
-            if _base.startswith(_TEST_PREFIXES) or _base.endswith(_TEST_SUFFIXES):
-                workspace_files.setdefault(_p, _c)
+        # own oracle for the same criterion passes. Tests written for this task
+        # count as changed files, so they are always in.
+        workspace_files = read_task_files(task, include_tests=True)
 
+        runtime = self._runtime(workspace)
         logger.info(f"[{task_id}] verifier: checking {len(acceptance_criteria)} criteria")
         parsed = retry(lambda: verify(
             task, acceptance_criteria, qa_summary, plan_steps, workspace_files,
-            model=model_for("verifier"),
+            model=model_for("verifier"), runtime=runtime,
         ))
 
         criteria = parsed.get("criteria", []) or []
         oracle_specs = parsed.get("oracles", []) or []
-
         oracles = self._run_oracles(task_id, workspace, oracle_specs)
+        oracles = self._recheck_disputed(task, workspace, criteria, oracle_specs,
+                                         oracles, runtime)
 
         unmet = self._compute_unmet(criteria, oracles)
         verdict = "verified" if not unmet else "unmet"
@@ -149,7 +144,66 @@ class VerifierAgent:
                 break
         return out
 
+    @staticmethod
+    def _runtime(workspace: str) -> str:
+        """The Python and pytest that oracles run under. The sandbox's python3 is
+        often older than the one the model assumes, and may lack pytest."""
+        try:
+            res = run_shell("python3 --version; python3 -m pytest --version",
+                            cwd=workspace, timeout=20)
+            return " | ".join(f"{res.stdout}\n{res.stderr}".split("\n")).strip(" |")[:200]
+        except Exception:  # noqa: BLE001 — a hint, never worth failing over
+            return ""
+
     # ------------------------------------------------------------------ oracles
+    # pytest: 2 = interrupted (e.g. the test file doesn't load), 3 = internal error,
+    # 4 = usage error, 5 = no tests. None of them checked the code.
+    _NOTHING_CHECKED = {2, 3, 4, 5}
+
+    def _recheck_disputed(self, task: dict, workspace: str, criteria: list, specs: list,
+                          oracles: list, runtime: str) -> list:
+        """Settle failed oracles that the verifier's own review disagrees with.
+
+        A wrong oracle is replaced by its corrected version's result, or dropped if
+        there is none. Anything not shown to be the test's fault stays a failure."""
+        task_id = task["task_id"]
+        judged_unmet = {c.get("criterion") for c in criteria if c.get("status") == "unmet"}
+        disputed = [i for i, o in enumerate(oracles)
+                    if o.get("executed") and o.get("passed") is False
+                    and o.get("criterion") not in judged_unmet]
+        if not disputed:
+            return oracles
+        try:
+            verdicts = recheck_tests(task, [{
+                "id": i, "requirement": oracles[i]["criterion"],
+                "test_file": specs[i].get("content", ""),
+                "command": oracles[i]["run_command"], "output": oracles[i]["output"],
+            } for i in disputed], runtime=runtime, model=model_for("verifier"))
+        except Exception as e:  # noqa: BLE001 — keep the failures as they are
+            logger.warning(f"[{task_id}] verifier: rechecking failed oracles failed: {e}")
+            return oracles
+
+        oracles = list(oracles)
+        for i in disputed:
+            entry = verdicts.get(i) or {}
+            verdict, why = entry.get("verdict"), str(entry.get("working") or "")[:600]
+            old = oracles[i]
+            if verdict != "test_wrong":
+                oracles[i] = {**old, "recheck": why}
+            else:
+                new, fixed = None, entry.get("fixed_content")
+                if isinstance(fixed, str) and fixed.strip():
+                    new = self._run_oracles(
+                        task_id, workspace, [{**specs[i], "content": fixed}])[0]
+                if (new is None or not new["executed"]
+                        or new.get("returncode") in self._NOTHING_CHECKED):
+                    new = {**old, "executed": False, "passed": None,
+                           "skip_reason": "the test itself was wrong"}
+                oracles[i] = {**new, "recheck": why}
+            logger.info(f"[{task_id}] oracle for '{old['criterion'][:60]}' rechecked: "
+                        f"{verdict or 'no answer'} → passed={oracles[i]['passed']}")
+        return oracles
+
     def _run_oracles(self, task_id: str, workspace: str, specs: list) -> list:
         """Write each feasible oracle test to the workspace and execute it."""
         results = []
@@ -204,8 +258,12 @@ class VerifierAgent:
                 results.append({
                     "criterion": criterion, "feasible": True, "executed": True,
                     "passed": res.ok, "run_command": res.command,
+                    "returncode": res.returncode,
                     "skip_reason": "",
-                    "output": (res.output or "")[:1500],
+                    # Both streams: a test runner reports failures on stdout,
+                    # which res.output hides as soon as stderr has a warning.
+                    "output": clip_output(
+                        "\n".join(s for s in (res.stdout, res.stderr) if s), 1500),
                 })
                 logger.info(
                     f"[{task_id}] oracle '{path}' → "
@@ -229,30 +287,20 @@ class VerifierAgent:
 
     @staticmethod
     def _compute_unmet(criteria: list, oracles: list) -> list:
-        """Unmet = (LLM-judged unmet OR an executed oracle failed) AND no
-        executed oracle for the criterion passed.
+        """Unmet = an executed oracle failed, OR judged unmet by the LLM with no
+        executed oracle passing.
 
-        Independent execution against the real implementation is strictly
-        stronger evidence than an LLM reading files, so a criterion whose oracle
-        PASSED is met regardless of the traceability judgment. This also makes it
-        impossible for a criterion to be simultaneously oracle-PASS and unmet.
+        Independent execution against the real implementation is stronger
+        evidence than an LLM reading files, so a passing oracle overrides the
+        traceability judgment. It doesn't override another oracle's failure:
+        one good example says nothing about the input that broke.
         """
-        unmet = []
-        for c in criteria:
-            if c.get("status") == "unmet":
-                unmet.append(c.get("criterion", ""))
-        failed_oracle_criteria = {
-            o["criterion"] for o in oracles
-            if o.get("executed") and o.get("passed") is False
-        }
-        for crit in failed_oracle_criteria:
-            if crit and crit not in unmet:
-                unmet.append(crit)
-        passed_oracle_criteria = {
-            o["criterion"] for o in oracles
-            if o.get("executed") and o.get("passed") is True
-        }
-        return [c for c in unmet if c not in passed_oracle_criteria]
+        ran = [o for o in oracles if o.get("executed") and o.get("criterion")]
+        failed = [o["criterion"] for o in ran if o.get("passed") is False]
+        passed = {o["criterion"] for o in ran if o.get("passed") is True}
+        judged = [c.get("criterion", "") for c in criteria
+                  if c.get("status") == "unmet" and c.get("criterion") not in passed]
+        return list(dict.fromkeys(judged + failed))
 
     _LEADING_CD = re.compile(r"""^\s*cd\s+('[^']*'|"[^"]*"|[^\s;&|]+)\s*(&&|;)\s*""")
 
@@ -287,3 +335,26 @@ class VerifierAgent:
         if not (dest == ws or dest.startswith(ws + os.sep)):
             return None
         return dest
+
+
+def format_verifier_feedback(result: VerificationResult) -> str:
+    """What the coding agent needs to fix an ``unmet`` verdict."""
+    reasons = {c.get("criterion"): c.get("reason", "") for c in result.criteria
+               if isinstance(c, dict)}
+    lines = ["VERIFICATION FAILED: these requirements are not met."]
+    for criterion in result.unmet_criteria[:8]:
+        lines.append(f"\nUNMET: {criterion}")
+        if reasons.get(criterion):
+            lines.append(f"  reason: {reasons[criterion][:400]}")
+        for o in result.oracles:
+            if (o.get("criterion") == criterion and o.get("executed")
+                    and o.get("passed") is False):
+                lines.append("  independent test output: "
+                             + clip_output((o.get("output") or "").strip(), 900))
+                if o.get("recheck"):
+                    lines.append(f"  what the task requires here: {o['recheck']}")
+    if len(result.unmet_criteria) > 8:
+        lines.append(f"\n... and {len(result.unmet_criteria) - 8} more")
+    lines.append("\nThe independent test may itself be wrong. The task description "
+                 "decides: don't break correct code to satisfy a wrong test.")
+    return "\n".join(lines)

@@ -46,6 +46,15 @@ class GitHubClient:
             c["body"] = c["body"][:500]
         return {"repo": resolved, **data}
 
+    def list_newest_issues(self, repo: str, limit: int = 50) -> list[dict]:
+        """Open issues and PRs, newest first."""
+        repo = self.resolve_repo(repo)
+        items = self._request(
+            "GET", f"/repos/{repo}/issues?state=open&per_page={limit}&sort=created&direction=desc")
+        if not isinstance(items, list):
+            raise RuntimeError(f"unexpected response listing issues of {repo}: {str(items)[:200]}")
+        return items
+
     def get_pr(self, repo: str, number: int) -> dict:
         resolved = self.resolve_repo(repo)
         data = self._gh_json(["pr", "view", str(number), "--repo", resolved,
@@ -96,7 +105,7 @@ class GitHubClient:
     def get_url(self, url: str) -> dict:
         """Fetch a GitHub URL using the configured identity."""
         content = self._request("GET", url)
-        if isinstance(content, dict):
+        if isinstance(content, (dict, list)):
             return {"url": url, "content": json.dumps(content)[:8000]}
         return {"url": url, "content": str(content)[:8000]}
 

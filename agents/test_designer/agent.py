@@ -12,9 +12,7 @@ from __future__ import annotations
 import logging
 
 from utils.retry import retry
-from utils.workspace import (
-    read_workspace_files, filter_workspace_to_plan, resolve_task_workspace,
-)
+from utils.workspace import read_task_files
 from utils.result_types import TestDesignResult
 from utils.model_router import model_for
 from agents.qa.llm import analyze_code, generate_test_cases
@@ -33,11 +31,9 @@ class TestDesignerAgent:
         plan_steps = plan_steps or []
         logger.info(f"Designing tests for {task_id}")
 
-        workspace, _ = resolve_task_workspace(task)
-        workspace_files = read_workspace_files(workspace)
-        # Mirror what QA used to do: scope to plan-touched paths so big
-        # external repos don't blow up the LLM payload.
-        workspace_files = filter_workspace_to_plan(workspace_files, plan_steps)
+        # Changed files plus nearby context, so big repos don't blow up the
+        # LLM payload.
+        workspace_files = read_task_files(task)
         plan = {"steps": plan_steps}
 
         logger.info(f"[{task_id}] Analyzing code structure")

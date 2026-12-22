@@ -14,7 +14,7 @@ from config import (
     STAGE_WALLCLOCK_BUDGET_SEC, STAGE_WALLCLOCK_BUDGET_OVERRIDES,
 )
 from utils import task_inbox, usage_pause
-from utils.llm_client import reset_task_cost, get_task_cost
+from utils.llm_client import reset_task_cost, get_task_cost, get_stage_usage
 from utils.result_types import (
     PipelineDefinition,
     ReviewResult,
@@ -72,6 +72,7 @@ class PipelineExecutor:
             pass
         self._cost_prior = float(meta.get("cost_usd_total", 0.0) or 0.0)
         self._cost_baseline = float(meta.get("cost_baseline_usd", 0.0) or 0.0)
+        self._usage_prior = meta.get("usage_by_stage") or {}
         try:
             return self._execute(task_id, resume_from)
         finally:
@@ -84,15 +85,29 @@ class PipelineExecutor:
         try:
             meta = self._db.get_task_metadata(task_id) or {}
             meta["cost_usd_total"] = round(self._spent_total(), 6)
+            meta["usage_by_stage"] = self._usage_by_stage()
             self._db.set_task_metadata(task_id, meta)
         except Exception as e:
             logger.debug(f"[{task_id}] could not persist cost: {e}")
+
+    def _usage_by_stage(self) -> dict:
+        """Tokens and cost per agent, earlier runs of this task included."""
+        merged = {k: dict(v) for k, v in getattr(self, "_usage_prior", {}).items()}
+        for agent, totals in get_stage_usage().items():
+            row = merged.setdefault(agent, {})
+            for key, value in totals.items():
+                row[key] = round(row.get(key, 0) + value, 6)
+        return merged
 
     def _execute(self, task_id: str, resume_from: str | None = None):
         stages = self._pipeline.stages
         ctx = PipelineContext()
         reflection_triggered = False
-        reset_task_cost()
+        reset_task_cost(
+            TASK_COST_CEILING_USD
+            - (getattr(self, "_cost_prior", 0.0) - getattr(self, "_cost_baseline", 0.0))
+            if TASK_COST_CEILING_USD > 0 else None
+        )
 
         # Track steering messages applied across the run for the output JSON.
         # Each entry: {stage: <agent_name>, kind: <note|context>, content: <str>}
@@ -204,6 +219,12 @@ class PipelineExecutor:
                         )
                         stage_idx += 1
                         continue
+
+            if agent_name in ctx.reuse:
+                ctx.reuse.discard(agent_name)
+                logger.info(f"[{task_id}] reusing '{agent_name}' output from before the fix")
+                stage_idx += 1
+                continue
 
             # ----- Autonomy governor (A2): per-task cost ceiling -----------
             # Stop before spending more if this task has already hit its USD
@@ -589,9 +610,22 @@ class PipelineExecutor:
         elif agent_name == "qa":
             from utils.result_types import QAResult
             if isinstance(result, QAResult):
+                from agents.qa.agent import format_qa_feedback
                 self._db.update_task_fields(
                     task_id,
-                    last_error=result.summary,
+                    last_error=format_qa_feedback(result),
+                    last_failed_step=None,
+                    review_feedback=None,
+                )
+            self._db.increment_retry(task_id)
+
+        elif agent_name == "verifier":
+            from utils.result_types import VerificationResult
+            if isinstance(result, VerificationResult):
+                from agents.verifier.agent import format_verifier_feedback
+                self._db.update_task_fields(
+                    task_id,
+                    last_error=format_verifier_feedback(result),
                     last_failed_step=None,
                     review_feedback=None,
                 )
@@ -913,6 +947,9 @@ class PipelineExecutor:
         if decisions:
             output["autonomous_decisions"] = decisions
         output["cost_usd_total"] = round(self._spent_total(), 4)
+        usage = self._usage_by_stage()
+        if usage:
+            output["usage_by_stage"] = usage
 
         with open(output_path, "w") as f:
             json.dump(output, f, indent=2)

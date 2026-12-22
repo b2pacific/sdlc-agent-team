@@ -26,6 +26,38 @@ def _split_command(command: str) -> list[str]:
             for t in tokens]
 
 
+# `rm -rf` of nothing but Python cache folders, as a whole command of its own:
+# relative paths, no quotes, globs, variables or "..".
+_CACHE_DIR = r"(?:\./)?(?:[\w-][\w.-]*/)*(?:__pycache__|\.pytest_cache)/?"
+_CACHE_CLEANUP_RE = re.compile(
+    r"(?:^|(?<=[;\n])|(?<=&&)|(?<=\|\|))[ \t]*rm(?:[ \t]+-[rRf]+)+"
+    rf"(?P<dirs>(?:[ \t]+{_CACHE_DIR})+)(?:[ \t]+2>[ \t]*/dev/null)?[ \t]*(?=$|[;\n]|&&|\|\|)"
+)
+_CD_RE = re.compile(r"\b(?:cd|pushd|popd)\b[ \t]*([^\s;&|]*)")
+
+
+def _without_cache_cleanup(command: str, workspace: str) -> str:
+    """*command* without steps that only delete Python caches in the workspace.
+
+    Agents end test runs with `rm -rf __pycache__`; asking for approval there
+    refused the whole command, tests included, when nobody was around.
+    """
+    if not workspace:
+        return command
+    for m in _CD_RE.finditer(command):      # may delete somewhere else
+        if not re.fullmatch(r"[\w-][\w./-]*", m.group(1)) or ".." in m.group(1):
+            return command
+    root = os.path.realpath(workspace)
+
+    def drop(m: re.Match) -> str:
+        for d in m.group("dirs").split():
+            full = os.path.realpath(os.path.join(root, d))
+            if not full.startswith(root + os.sep):      # a link out of the workspace
+                return m.group(0)
+        return " "
+    return _CACHE_CLEANUP_RE.sub(drop, command)
+
+
 @dataclass
 class RiskViolation:
     description: str
@@ -46,8 +78,9 @@ class RiskChecker:
         return self._rules
 
     def check_command(self, command: str) -> Optional[RiskViolation]:
+        risky_part = _without_cache_cleanup(command, self._workspace)
         for rule in self._load_rules():
-            if not re.search(rule["pattern"], command, re.IGNORECASE):
+            if not re.search(rule["pattern"], risky_part, re.IGNORECASE):
                 continue
 
             # Deletion commands: skip approval only when every target is plainly

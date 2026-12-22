@@ -326,6 +326,8 @@ class PipelineStage(_Strict):
     # target and the failing stage. List agent names here to exempt them so
     # their results survive the retry (e.g. preserve test_designer output when
     # qa fails and jumps back to coding).
+    # The stages named here are also not run again on the way back, so only list
+    # ones whose output doesn't depend on the code that was just changed.
     preserve_outputs: list[str] = Field(default_factory=list)
     # Advisory stage: its failure_predicate may trigger a bounded repair loop
     # (via on_failure), but on retry exhaustion the pipeline PROCEEDS to the
@@ -458,6 +460,8 @@ class MonitorCheckResult(_Strict):
     checked_count: int = 0
     alerts_fired: int = 0
     alerts: list[MonitorAlert] = Field(default_factory=list)
+    monitor_id: str = ""        # set when a monitor was registered
+    summary: str = ""
 
 
 # ---------------------------------------------------------------------------

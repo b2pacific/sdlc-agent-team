@@ -24,12 +24,17 @@ from utils.stage_context import StageCancelledError, is_cancelled, raise_if_canc
 # ---------------------------------------------------------------------------
 
 class _CostBucket:
-    __slots__ = ("input_tokens", "output_tokens", "cost_usd", "lock")
+    __slots__ = ("input_tokens", "output_tokens", "cache_read_tokens",
+                 "cache_write_tokens", "cost_usd", "by_stage", "budget_usd", "lock")
 
-    def __init__(self):
+    def __init__(self, budget_usd: float | None = None):
         self.input_tokens = 0
         self.output_tokens = 0
+        self.cache_read_tokens = 0
+        self.cache_write_tokens = 0
         self.cost_usd = 0.0
+        self.by_stage: dict[str, dict] = {}   # agent name -> token/cost totals
+        self.budget_usd = budget_usd          # what this run may spend; None = no limit
         self.lock = threading.Lock()
 
 
@@ -38,11 +43,32 @@ _task_cost: contextvars.ContextVar["_CostBucket | None"] = contextvars.ContextVa
 )
 
 
-def reset_task_cost() -> None:
-    _task_cost.set(_CostBucket())
+def reset_task_cost(budget_usd: float | None = None) -> None:
+    """Start a fresh bucket. *budget_usd* is what this run may still spend."""
+    _task_cost.set(_CostBucket(budget_usd))
 
 
-def _accum_tokens(input_tok: int, output_tok: int, cost: float | None = None) -> None:
+# A call made when the budget is (nearly) gone still gets this much: the
+# escalation that asks a human for more budget is itself an LLM call.
+_MIN_CALL_BUDGET_USD = 0.25
+
+
+def _call_budget(tier_budget: float) -> float:
+    """Per-call cap: the tier's cap, or what is left of the task's if lower.
+
+    The task ceiling is only checked between stages, so without this one long
+    tool loop could overshoot it by the whole per-call cap.
+    """
+    bucket = _task_cost.get()
+    if bucket is None or bucket.budget_usd is None:
+        return tier_budget
+    with bucket.lock:
+        left = bucket.budget_usd - bucket.cost_usd
+    return min(tier_budget, max(left, _MIN_CALL_BUDGET_USD))
+
+
+def _accum_tokens(input_tok: int, output_tok: int, cost: float | None = None,
+                  cache_read: int = 0, cache_write: int = 0) -> None:
     bucket = _task_cost.get()
     if bucket is None:
         bucket = _CostBucket()
@@ -50,18 +76,86 @@ def _accum_tokens(input_tok: int, output_tok: int, cost: float | None = None) ->
     with bucket.lock:
         bucket.input_tokens += input_tok or 0
         bucket.output_tokens += output_tok or 0
+        bucket.cache_read_tokens += cache_read or 0
+        bucket.cache_write_tokens += cache_write or 0
         if cost:
             bucket.cost_usd += cost
+        stage = bucket.by_stage.setdefault(current_agent.get() or "other", {
+            "calls": 0, "input_tokens": 0, "output_tokens": 0,
+            "cache_read_tokens": 0, "cache_write_tokens": 0, "cost_usd": 0.0,
+        })
+        stage["calls"] += 1
+        stage["input_tokens"] += input_tok or 0
+        stage["output_tokens"] += output_tok or 0
+        stage["cache_read_tokens"] += cache_read or 0
+        stage["cache_write_tokens"] += cache_write or 0
+        stage["cost_usd"] += cost or 0.0
+
+
+def get_stage_usage() -> dict[str, dict]:
+    """Token and cost totals per agent since reset_task_cost()."""
+    bucket = _task_cost.get()
+    if bucket is None:
+        return {}
+    with bucket.lock:
+        return {name: dict(totals) for name, totals in bucket.by_stage.items()}
+
+
+def _estimated_cost(seen: dict[str, tuple[str, dict]]) -> float:
+    from utils.llm_pricing import estimate_cost
+    return sum(estimate_cost(model, usage) or 0.0 for model, usage in seen.values())
+
+
+def _budget_option(model: str, budget: float) -> dict:
+    """The CLI's own budget option, only for models we have no price for.
+
+    With it the CLI tells the model how much money is left, and a small number
+    seems to make the model hold back or return an empty answer. For known
+    prices _collect_final_text enforces the budget without the model knowing.
+    """
+    from utils.llm_pricing import estimate_cost
+    return {"max_budget_usd": budget} if estimate_cost(model, {}) is None else {}
+
+
+def _account_unreported(seen: dict[str, tuple[str, dict]]) -> None:
+    """Count a call that ended without a ResultMessage (killed or crashed).
+
+    *seen* maps message id -> (model, usage) for the messages that did arrive.
+    Tokens of a message still being generated when the call was killed are
+    unknown, so this is a lower bound; before, such calls counted as free.
+    """
+    if not seen:
+        return
+    from utils.llm_pricing import estimate_cost
+    total = {"in": 0, "out": 0, "read": 0, "write": 0}
+    cost = 0.0
+    for model, usage in seen.values():
+        total["in"] += usage.get("input_tokens") or 0
+        total["out"] += usage.get("output_tokens") or 0
+        total["read"] += usage.get("cache_read_input_tokens") or 0
+        total["write"] += usage.get("cache_creation_input_tokens") or 0
+        price = estimate_cost(model, usage)
+        if price is None:
+            logger.warning(f"{_agent_prefix()}no price known for model {model!r}; "
+                           f"its unreported spend is not counted")
+        cost += price or 0.0
+    _accum_tokens(total["in"], total["out"], cost,
+                  cache_read=total["read"], cache_write=total["write"])
+    logger.warning(f"{_agent_prefix()}sdk:no_result estimated cost=${cost:.4f} "
+                   f"from {len(seen)} message(s)")
 
 
 def get_task_cost() -> dict:
     bucket = _task_cost.get()
     if bucket is None:
-        return {"input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0}
+        return {"input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0,
+                "cache_write_tokens": 0, "cost_usd": 0.0}
     with bucket.lock:
         return {
             "input_tokens": bucket.input_tokens,
             "output_tokens": bucket.output_tokens,
+            "cache_read_tokens": bucket.cache_read_tokens,
+            "cache_write_tokens": bucket.cache_write_tokens,
             "cost_usd": bucket.cost_usd,
         }
 
@@ -347,7 +441,8 @@ async def _expire_when_cancelled(deadline: asyncio.Timeout) -> None:
 
 
 async def _collect_final_text(stream, hard_timeout: int, idle_timeout: int,
-                              first_message_timeout: int) -> str:
+                              first_message_timeout: int,
+                              budget_usd: float | None = None) -> str:
     """Drain the SDK message stream and return the final assistant text.
 
     Applies three nested timeouts:
@@ -357,6 +452,10 @@ async def _collect_final_text(stream, hard_timeout: int, idle_timeout: int,
       and shouldn't be conflated with a stalled subprocess.
     - *idle_timeout*: takes over once the stream is flowing — rescheduled on
       every subsequent message; aborts if the subprocess goes silent.
+
+    *budget_usd* stops a tool loop once its estimated spend passes it, by raising
+    ``LlmTruncatedError("max_budget")``. A message without a tool call is a final
+    answer that is already paid for, so it is never thrown away.
 
     On timeout, raises ``LlmTimeoutError`` or ``LlmIdleTimeoutError``.
     On non-timeout SDK errors: salvages already-captured assistant text if
@@ -378,6 +477,8 @@ async def _collect_final_text(stream, hard_timeout: int, idle_timeout: int,
     # only a flag set. Without this, that text was used as the model's answer
     # (it once became a git commit message).
     sdk_error = ""
+    # Usage per message id, for calls that die before reporting their cost.
+    seen_usage: dict[str, tuple[str, dict]] = {}
     logger.info(
         f"{prefix}sdk:stream_started hard_timeout={hard_timeout}s "
         f"first_message_timeout={first_message_timeout}s idle_timeout={idle_timeout}s"
@@ -401,6 +502,12 @@ async def _collect_final_text(stream, hard_timeout: int, idle_timeout: int,
 
                     if isinstance(message, AssistantMessage):
                         sdk_error = getattr(message, "error", None) or ""
+                        msg_usage = getattr(message, "usage", None)
+                        if isinstance(msg_usage, dict):
+                            # One message arrives as several events with the
+                            # same id; the last one has the fullest count.
+                            msg_id = getattr(message, "message_id", None) or str(len(seen_usage))
+                            seen_usage[msg_id] = (getattr(message, "model", "") or "", msg_usage)
                         for block in message.content:
                             if isinstance(block, TextBlock):
                                 last_assistant_text = block.text
@@ -413,6 +520,13 @@ async def _collect_final_text(stream, hard_timeout: int, idle_timeout: int,
                                 logger.info(
                                     f"{prefix}sdk:tool_use name={block.name} elapsed={elapsed:.1f}s"
                                 )
+                                spent = _estimated_cost(seen_usage)
+                                if budget_usd is not None and spent > budget_usd:
+                                    logger.warning(f"{prefix}sdk:truncated reason=max_budget "
+                                                   f"spent=${spent:.2f} budget=${budget_usd:.2f}")
+                                    raise LlmTruncatedError(
+                                        reason="max_budget", salvaged=last_assistant_text,
+                                        num_turns=len(seen_usage))
                     elif isinstance(message, ResultMessage):
                         final_text = message.result or last_assistant_text
                         if getattr(message, "is_error", False) is True:
@@ -423,7 +537,9 @@ async def _collect_final_text(stream, hard_timeout: int, idle_timeout: int,
                         cache_create = usage.get("cache_creation_input_tokens", 0)
                         input_tok = usage.get("input_tokens", 0)
                         output_tok = usage.get("output_tokens", 0)
-                        _accum_tokens(input_tok, output_tok, cost)
+                        _accum_tokens(input_tok, output_tok, cost,
+                                      cache_read=cache_read, cache_write=cache_create)
+                        seen_usage.clear()      # reported; nothing left to estimate
                         logger.info(
                             f"{prefix}sdk:result cost=${cost} "
                             f"input={input_tok} output={output_tok} "
@@ -446,6 +562,8 @@ async def _collect_final_text(stream, hard_timeout: int, idle_timeout: int,
                         truncation_reason: str | None = None
                         if subtype == "error_max_turns":
                             truncation_reason = "max_turns"
+                        elif subtype == "error_max_budget_usd":
+                            truncation_reason = "max_budget"
                         elif subtype == "error_during_execution":
                             truncation_reason = "error_during_execution"
                         elif stop_reason in ("max_tokens", "max_budget"):
@@ -514,6 +632,7 @@ async def _collect_final_text(stream, hard_timeout: int, idle_timeout: int,
             raise
 
     finally:
+        _account_unreported(seen_usage)
         if cancel_watch is not None:
             cancel_watch.cancel()
         aclose = getattr(stream, "aclose", None)
@@ -568,6 +687,12 @@ def check_result_text(result: str, sdk_error: str = "") -> str:
 # Claude Agent SDK backend — call + run_with_tools
 # ---------------------------------------------------------------------------
 
+# Load only the MCP servers we pass. Otherwise the CLI also loads the user's
+# claude.ai connectors: the permission callback blocks calls to them, but the model
+# still sees the tools, tries one, and pays to write its whole answer twice.
+_STRICT_MCP = {"strict-mcp-config": None}
+
+
 async def _sdk_call(prompt: str, system_prompt: str, model: str, idle_timeout: int | None = None,
                     agent: str | None = None, hard_timeout: int | None = None) -> str:
     from claude_agent_sdk import query, ClaudeAgentOptions
@@ -581,15 +706,15 @@ async def _sdk_call(prompt: str, system_prompt: str, model: str, idle_timeout: i
                 f"max_turns={opts['max_turns']} budget=${opts['max_budget_usd']} "
                 f"effort={opts['effort']}")
 
-    # Install a deny-everything callback even on the no-tools path so the
-    # Claude CLI's auto-loaded cloud-connector MCPs (Slack, Atlassian, etc.)
-    # cannot be invoked by the model. ``allowed_servers=set()`` denies every
-    # ``mcp__<server>__*`` call; ``skills_enabled=False`` denies the Skill tool.
+    # Second line of defence behind _STRICT_MCP: deny everything, so no
+    # cloud-connector MCP (Slack, Atlassian, etc.) can be invoked.
+    # ``allowed_servers=set()`` denies every ``mcp__<server>__*`` call; ``skills_enabled=False`` denies the Skill tool.
     can_use_tool_cb = _build_permission_callback(
         task_id="", agent=current_agent.get() or "agent",
         allowed_servers=set(), db=None, skills_enabled=False,
     )
 
+    budget = _call_budget(opts["max_budget_usd"])
     options = ClaudeAgentOptions(
         model=model,
         system_prompt=system_prompt or None,
@@ -597,12 +722,9 @@ async def _sdk_call(prompt: str, system_prompt: str, model: str, idle_timeout: i
         tools=[],                    # disable Claude Code built-ins (Bash/Read/Edit/etc.)
         permission_mode="default",   # required for can_use_tool to fire
         can_use_tool=can_use_tool_cb,
-        # Non-empty allowed_tools forces --allowedTools onto the CLI subprocess,
-        # hiding all auto-loaded cloud MCPs (Slack, Asana, etc.) from the model.
-        # Empty list (SDK default) skips that flag and exposes every OAuth MCP.
-        allowed_tools=["_no_mcp_tools_"],
+        extra_args=dict(_STRICT_MCP),
         effort=opts["effort"],
-        max_budget_usd=opts["max_budget_usd"],
+        **_budget_option(model, budget),
         stderr=_log_sdk_stderr,
     )
 
@@ -615,6 +737,7 @@ async def _sdk_call(prompt: str, system_prompt: str, model: str, idle_timeout: i
             hard_timeout=hard_timeout or CLAUDE_CODE_HARD_TIMEOUT_SEC,
             idle_timeout=idle_timeout if idle_timeout is not None else CLAUDE_CODE_IDLE_TIMEOUT_SEC,
             first_message_timeout=CLAUDE_CODE_FIRST_MESSAGE_TIMEOUT_SEC,
+            budget_usd=budget,
         )
     except (LlmTimeoutError, LlmIdleTimeoutError, LlmFirstMessageTimeoutError) as exc:
         _circuit_breaker.record_timeout("claude", model, role)
@@ -665,12 +788,10 @@ def _build_permission_callback(task_id: str, agent: str,
     """Return an async ``can_use_tool`` callback that gates MCP tool use.
 
     Installed on every SDK invocation regardless of whether the task requested
-    local MCP servers. The default-deny posture is deliberate: the underlying
-    ``claude`` CLI subprocess auto-loads Claude.ai cloud-connector MCPs (Slack,
-    Atlassian, Linear, etc.) from the user's authenticated account, and
-    ``setting_sources=[]`` does *not* suppress those. Without this callback,
-    a background agent running under ``bypassPermissions`` could silently call
-    e.g. ``mcp__claude_ai_Slack__slack_search_public`` with no human in the loop.
+    local MCP servers. ``_STRICT_MCP`` keeps the ``claude`` CLI from loading the
+    user's Claude.ai cloud connectors (Slack, Atlassian, Linear, etc.); this
+    default-deny callback makes sure none could be called with no human in the
+    loop if one were loaded anyway.
 
     Decision rules:
     - ``mcp__agent_tools__*``: always allow — those are our own in-process tools.
@@ -801,11 +922,8 @@ async def _sdk_run_with_tools(
             f"task_id={local.get('task_id', '')!r}"
         )
 
-    # Always install a permission callback, even when no local MCPs were
-    # requested. Without it, ``bypassPermissions`` lets the model call any
-    # MCP tool the Claude CLI subprocess auto-loaded — including Claude.ai
-    # cloud connectors (Slack, Atlassian, Linear, etc.) that we never
-    # explicitly mounted. ``setting_sources=[]`` does not suppress those.
+    # Always install the permission callback, even when no local MCPs were
+    # requested: only servers the task asked for may be called.
     task_id = local.get("task_id", "")
     agent = current_agent.get() or "agent"
     db = local.get("db")
@@ -816,6 +934,7 @@ async def _sdk_run_with_tools(
     )
     permission_mode = "default"
 
+    budget = _call_budget(opts["max_budget_usd"])
     options = ClaudeAgentOptions(
         model=model,
         system_prompt=system_prompt or None,
@@ -824,11 +943,12 @@ async def _sdk_run_with_tools(
         permission_mode=permission_mode,
         mcp_servers=mcp_servers,
         allowed_tools=allowed,
+        extra_args=dict(_STRICT_MCP),
         skills=skills_arg,
         can_use_tool=can_use_tool_cb,
         max_turns=opts["max_turns"],
         effort=opts["effort"],
-        max_budget_usd=opts["max_budget_usd"],
+        **_budget_option(model, budget),
         stderr=_log_sdk_stderr,
     )
 
@@ -843,6 +963,7 @@ async def _sdk_run_with_tools(
             hard_timeout=CLAUDE_CODE_HARD_TIMEOUT_SEC,
             idle_timeout=idle_timeout if idle_timeout is not None else CLAUDE_CODE_IDLE_TIMEOUT_SEC,
             first_message_timeout=CLAUDE_CODE_FIRST_MESSAGE_TIMEOUT_SEC,
+            budget_usd=budget,
         )
     except (LlmTimeoutError, LlmIdleTimeoutError, LlmFirstMessageTimeoutError) as exc:
         _circuit_breaker.record_timeout("claude", model, role)

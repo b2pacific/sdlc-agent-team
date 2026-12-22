@@ -16,6 +16,7 @@ Supported source types:
 import hashlib
 import json
 import logging
+import re
 import uuid
 from datetime import datetime, timezone
 
@@ -39,6 +40,58 @@ _REQUIRED_CONFIG: dict[str, list] = {
 VALID_SOURCE_TYPES = set(_REQUIRED_CONFIG.keys())
 
 
+def parse_monitor_request(text: str) -> dict:
+    """Monitor settings from a plain request, e.g. "Monitor acme/api for new issues".
+
+    Raises ValueError when the text names nothing that can be watched."""
+    out: dict = {"check_interval_seconds": _parse_interval(text)}
+    repo = r"([\w.-]+/[\w-]+(?:\.[\w-]+)*)"
+    issue = (re.search(rf"github\.com/{repo}/(?:issues|pull)/(\d+)", text)
+             or re.search(rf"(?<![\w/.]){repo}#(\d+)", text))
+    if issue:
+        return {**out, "source_type": "github_issue",
+                "name": f"{issue.group(1)}#{issue.group(2)}",
+                "config": {"repo": issue.group(1), "number": int(issue.group(2))}}
+
+    url = re.search(r"https?://[^\s,;<>\"')]+", text)
+    found = re.search(rf"^https?://(?:www\.)?github\.com/{repo}/?$",
+                      url.group(0).rstrip(".")) if url else None
+    if not url and re.search(r"\b(?:github|repo(?:sitory)?|issues?|prs?|pull requests?)\b",
+                             text, re.IGNORECASE):
+        found = re.search(rf"(?<![\w/.]){repo}(?![\w/])", text)
+    if found:
+        return {**out, "source_type": "github_repo", "name": found.group(1),
+                "config": {"repo": found.group(1).removesuffix(".git")}}
+    if not url:
+        raise ValueError(
+            "Couldn't tell what to monitor. Name a GitHub repo (owner/name), an issue "
+            "(owner/name#12), or the full URL of a feed or page."
+        )
+
+    link = url.group(0).rstrip(".?!")
+    if re.search(r"rss|atom|feed|\.xml\b", text, re.IGNORECASE):
+        return {**out, "source_type": "rss_feed", "name": link, "config": {"feed_url": link}}
+    rest = text.replace(link, "it")
+    if (re.search(r"\b(?:if|when|whenever|until|once)\b", rest, re.IGNORECASE)
+            and not re.search(r"\bit (?:changes|is updated|updates)\b", rest, re.IGNORECASE)):
+        return {**out, "source_type": "custom_query", "name": link,
+                "config": {"url": link}, "condition_prompt": text}
+    return {**out, "source_type": "url_change", "name": link, "config": {"url": link}}
+
+
+_INTERVAL_UNITS = {"minute": 60, "hour": 3600, "day": 86400, "week": 604800}
+
+
+def _parse_interval(text: str) -> int:
+    m = re.search(r"\bevery\s+(\d+)?\s*(minute|hour|day|week)s?\b", text, re.IGNORECASE)
+    if m:
+        return max(60, int(m.group(1) or 1) * _INTERVAL_UNITS[m.group(2).lower()])
+    for word, seconds in (("hourly", 3600), ("daily", 86400), ("weekly", 604800)):
+        if re.search(rf"\b{word}\b", text, re.IGNORECASE):
+            return seconds
+    return 3600
+
+
 class MonitorAgent:
     def __init__(self, db: DatabaseManager):
         self._db = db
@@ -51,6 +104,12 @@ class MonitorAgent:
     def run(self, action: str, **kwargs) -> MonitorCheckResult:
         if action == "register":
             return self._register(kwargs)
+        elif action == "register_from_text":
+            monitor_id = kwargs["monitor_id"]
+            if self._db.get_monitor(monitor_id):    # the task was resumed after a crash
+                return MonitorCheckResult(monitor_id=monitor_id, summary="Already registered.")
+            return self._register(
+                {**parse_monitor_request(kwargs["text"]), "monitor_id": monitor_id})
         elif action == "check_all":
             return self._check_all()
         elif action == "list":
@@ -104,6 +163,10 @@ class MonitorAgent:
             checked_count=0,
             alerts_fired=0,
             alerts=[],
+            monitor_id=monitor_id,
+            summary=(f"Watching {name} ({source_type}), checked every "
+                     f"{check_interval_seconds // 60} minutes. Alerts appear in the chat "
+                     f"UI and the daily briefing."),
         )
 
     # ------------------------------------------------------------------
@@ -183,85 +246,75 @@ class MonitorAgent:
     # Per-source check logic
     # ------------------------------------------------------------------
 
+    # Every check returns (state to save, alerts). The first one only records what
+    # is there now, and a failed fetch returns the old state: saving an empty one
+    # would report everything as new next time.
+
+    def _fetch(self, tool: str, args: dict) -> dict:
+        result = self._tool_runner.execute(tool, args)
+        if result.get("error"):         # tools report some failures this way
+            raise RuntimeError(result["error"])
+        return result
+
     def _check_github_repo(self, config: dict, last_state) -> tuple[dict, list]:
         """Detect new issues and PRs in a GitHub repo."""
+        from utils.github_client import get_github_client
         repo = config["repo"]
         try:
-            data = self._tool_runner.execute("fetch_github_issue", {"repo": repo, "number": 1})
-            # fetch_github_issue for a single issue is not what we want here.
-            # Use search instead via gh CLI through tool_runner.
-            # We'll use search_github_repos isn't right either.
-            # Better: fetch the repo's issues list via a direct URL fetch.
-            issues_url = f"https://api.github.com/repos/{repo}/issues?state=open&per_page=20&sort=created&direction=desc"
-            raw = self._tool_runner.execute("fetch_url", {"url": issues_url})
-            items = json.loads(raw.get("content", "[]"))
-            if not isinstance(items, list):
-                items = []
+            items = get_github_client().list_newest_issues(repo)
         except Exception as e:
             logger.warning(f"GitHub repo check failed for {repo}: {e}")
-            items = []
+            return last_state, []
 
-        current_ids = {str(item.get("number")) for item in items if isinstance(item, dict)}
-        last_ids = set(last_state.get("ids", [])) if last_state else set()
-
+        # Numbers only go up. Comparing with the highest one seen keeps an older
+        # issue from looking new when it moves up the list.
+        seen = (last_state or {}).get("latest")
+        latest = max([i["number"] for i in items] + [seen or 0])
         new_items = []
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            num = str(item.get("number", ""))
-            if num and num not in last_ids:
-                title = item.get("title", "")
-                url = item.get("html_url", "")
-                is_pr = "pull_request" in item
-                kind = "PR" if is_pr else "Issue"
-                new_items.append({
-                    "content": f"New {kind} #{num} in {repo}: {title} — {url}",
-                    "severity": "info",
-                })
-
-        return {"ids": list(current_ids)}, new_items
+        if seen is not None:
+            for item in items:
+                if item["number"] > seen:
+                    kind = "PR" if "pull_request" in item else "Issue"
+                    new_items.append({
+                        "content": (f"New {kind} #{item['number']} in {repo}: "
+                                    f"{item.get('title', '')} — {item.get('html_url', '')}"),
+                        "severity": "info",
+                    })
+        return {"latest": latest}, new_items
 
     def _check_rss_feed(self, config: dict, last_state) -> tuple[dict, list]:
         """Detect new RSS feed items."""
         feed_url = config["feed_url"]
-        max_items = config.get("max_items", 20)
-
         try:
-            result = self._tool_runner.execute(
-                "fetch_rss_feed", {"feed_url": feed_url, "max_items": max_items}
-            )
-            items = result.get("items", [])
+            items = self._fetch("fetch_rss_feed", {
+                "feed_url": feed_url, "max_items": config.get("max_items", 20)})["items"]
         except Exception as e:
             logger.warning(f"RSS feed check failed for {feed_url}: {e}")
-            items = []
+            return last_state, []
+        if not items:       # an unreachable feed also looks empty
+            return last_state, []
 
         # Use link as stable identifier
-        current_ids = {item.get("link", item.get("title", "")) for item in items}
-        last_ids = set(last_state.get("ids", [])) if last_state else set()
-
-        new_items = []
-        for item in items:
-            item_id = item.get("link") or item.get("title", "")
-            if item_id and item_id not in last_ids:
-                title = item.get("title", "(no title)")
-                link = item.get("link", "")
-                new_items.append({
-                    "content": f"New feed item: {title} — {link}",
-                    "severity": "info",
-                })
-
-        return {"ids": list(current_ids)}, new_items
+        by_id = {i.get("link") or i.get("title", ""): i for i in items}
+        seen = (last_state or {}).get("ids") or []
+        new_items = [
+            {"content": f"New feed item: {i.get('title', '(no title)')} — {i.get('link', '')}",
+             "severity": "info"}
+            for key, i in by_id.items() if key and seen and key not in seen
+        ]
+        # Remember more than the current page: items can drop off and come back.
+        return {"ids": list(dict.fromkeys([*by_id, *seen]))[:500]}, new_items
 
     def _check_url_change(self, config: dict, last_state) -> tuple[dict, list]:
         """Detect content hash changes on a URL."""
         url = config["url"]
         try:
-            result = self._tool_runner.execute("fetch_url", {"url": url})
+            result = self._fetch("fetch_url", {"url": url})
             content = result.get("content", "")
             current_hash = hashlib.sha256(content.encode()).hexdigest()
         except Exception as e:
             logger.warning(f"URL change check failed for {url}: {e}")
-            return last_state or {}, []
+            return last_state, []
 
         last_hash = last_state.get("hash") if last_state else None
         new_items = []
@@ -278,12 +331,12 @@ class MonitorAgent:
         repo = config["repo"]
         number = int(config["number"])
         try:
-            result = self._tool_runner.execute(
+            result = self._fetch(
                 "fetch_github_issue", {"repo": repo, "number": number}
             )
         except Exception as e:
             logger.warning(f"GitHub issue check failed for {repo}#{number}: {e}")
-            return last_state or {}, []
+            return last_state, []
 
         current_state = {
             "state": result.get("state", ""),
@@ -321,14 +374,14 @@ class MonitorAgent:
         """LLM evaluates a user-defined condition against freshly fetched content."""
         url = config.get("url") or config.get("feed_url", "")
         if not url:
-            return last_state or {}, []
+            return last_state, []
 
         try:
-            result = self._tool_runner.execute("fetch_url", {"url": url})
+            result = self._fetch("fetch_url", {"url": url})
             content = result.get("content", "")
         except Exception as e:
             logger.warning(f"Custom query fetch failed for {url}: {e}")
-            return last_state or {}, []
+            return last_state, []
 
         current_hash = hashlib.sha256(content.encode()).hexdigest()
         last_hash = last_state.get("hash") if last_state else None
@@ -351,7 +404,7 @@ class MonitorAgent:
             ).strip()
         except Exception as e:
             logger.warning(f"Custom query LLM call failed: {e}")
-            return {"hash": current_hash}, []
+            return last_state, []       # evaluate this content again next time
 
         new_items = []
         if answer.upper().startswith("YES"):

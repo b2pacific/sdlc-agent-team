@@ -130,8 +130,8 @@ def _generate_commit_message(task_id: str, description: str, diff: str) -> str:
         )
         msg = call_llm(
             [{"role": "user", "content": prompt}],
-            model=model_for("coding"),
-            agent="coding",
+            model=model_for("commit_message"),
+            agent="commit_message",
         ).strip().strip('"').strip("'")
         # Guard: if LLM returns multi-line or something weird, take first line
         msg = msg.splitlines()[0].strip() if msg else ""

@@ -24,6 +24,9 @@ class PipelineContext:
     # infrastructure exception class at a given stage, independent of the
     # generic ``retry_counts`` budget. Keys are (stage_idx, kind.value).
     kind_retry_counts: dict = field(default_factory=lambda: defaultdict(int))
+    # Agents whose kept output stands in for running them again on the way back
+    # from an on_failure jump. Each entry is used once.
+    reuse: set = field(default_factory=set)
 
     def reset_for_jump(self, target_idx: int, current_idx: int, stages,
                        preserve: list[str] | None = None) -> None:
@@ -33,11 +36,17 @@ class PipelineContext:
         resets plan_id/build_id so subsequent _record_result calls create
         fresh rows linked to the new attempt rather than the previous one.
         Agents listed in `preserve` are exempted from the wipe so their
-        output survives into the retry (e.g. test_designer when qa fails).
+        output survives into the retry (e.g. test_designer when qa fails),
+        and they are not run again before the failed stage is reached.
         """
         keep = set(preserve or [])
         for s in stages[target_idx:current_idx + 1]:
             if s.agent not in keep:
                 self.stage_outputs.pop(s.agent, None)
+        # Added to, not replaced: if the fix itself fails and coding retries, the
+        # output kept for the stages further on is still good.
+        self.reuse |= {s.agent for s in stages[target_idx + 1:current_idx]
+                       if s.agent in keep}
+        self.reuse = {a for a in self.reuse if self.stage_outputs.get(a) is not None}
         self.plan_id = None
         self.build_id = None

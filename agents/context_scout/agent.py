@@ -39,7 +39,8 @@ class ContextScoutAgent:
         runner = ToolRunner(allowed_tools=CAPABILITY_MATRIX["context_scout"].tools())
         messages = [
             {"role": "system", "content": SCOUT_SYSTEM_PROMPT},
-            {"role": "user", "content": f"Task: {description}"},
+            {"role": "user", "content": (
+                f"Task: {description}\n\n{self._workspace_note(task)}")},
         ]
 
         try:
@@ -81,6 +82,20 @@ class ContextScoutAgent:
         return bundle
 
     # ------------------------------------------------------------------
+    @staticmethod
+    def _workspace_note(task: dict) -> str:
+        """Tell the scout where the work happens, so it doesn't go looking."""
+        own = (f"Never look inside {BASE_DIR}: it is this agent system's own code, "
+               f"not the target of any task.")
+        workspace = task.get("workspace_path")
+        if workspace:
+            return (f"Workspace: the team already works in {workspace}. Don't search for "
+                    f"the target repo and don't read its files: the coding agent does that. "
+                    f"Only gather what is outside it (docs, issues, other repos), and only "
+                    f"if the task needs it. {own}")
+        return (f"Workspace: none is set. If the task names no existing repo or project, "
+                f"the team starts in an empty folder and there is nothing to locate. {own}")
+
     def _parse(self, raw: str) -> ContextBundle:
         try:
             meta = parse_llm_json(raw, source="context_scout")

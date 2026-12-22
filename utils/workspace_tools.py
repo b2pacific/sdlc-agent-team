@@ -8,10 +8,9 @@ workspace mid-LLM-call. The global `tool_runner` only exposes HTTP-shaped
 tools (fetch_url, fetch_github_issue, etc.), which forces the model to
 hallucinate or to misuse fetch_url with file:// URLs.
 
-`WorkspaceToolRunner` wraps any base runner and adds two scoped tools:
-  - read_workspace_file(path)
-  - run_workspace_command(command)
-Both are evaluated relative to the wrapped workspace.
+`WorkspaceToolRunner` wraps any base runner and adds scoped tools to read,
+write and edit files and to run commands, all relative to the wrapped
+workspace. Each agent only gets the ones its capabilities allow.
 """
 from __future__ import annotations
 import logging
@@ -44,7 +43,9 @@ WORKSPACE_TOOL_DEFINITIONS = [
                 "Read a file from the task's local workspace. Use this to "
                 "inspect actual source files (structs, functions, imports, "
                 "tests) before writing the spec or plan that touches them. "
-                "Paths are relative to the workspace root."
+                "Paths are relative to the workspace root. Long files come in "
+                "parts: when `truncated` is true, call again with start_line "
+                "set to `next_line`."
             ),
             "parameters": {
                 "type": "object",
@@ -52,6 +53,10 @@ WORKSPACE_TOOL_DEFINITIONS = [
                     "path": {
                         "type": "string",
                         "description": "File path relative to workspace root.",
+                    },
+                    "start_line": {
+                        "type": "integer",
+                        "description": "First line to return, from 1. Default 1.",
                     },
                 },
                 "required": ["path"],
@@ -86,8 +91,8 @@ WORKSPACE_TOOL_DEFINITIONS = [
             "description": (
                 "Write or overwrite a file in the task's local workspace. "
                 "Creates parent directories as needed. Use this to create new "
-                "files or update existing ones. Paths are relative to the "
-                "workspace root."
+                "files; to change part of an existing file use "
+                "edit_workspace_file. Paths are relative to the workspace root."
             ),
             "parameters": {
                 "type": "object",
@@ -102,6 +107,33 @@ WORKSPACE_TOOL_DEFINITIONS = [
                     },
                 },
                 "required": ["path", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "edit_workspace_file",
+            "description": (
+                "Replace text in an existing workspace file, leaving the rest "
+                "untouched. old_text must match the file exactly, including "
+                "indentation, and occur once unless replace_all is true."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "File path relative to workspace root.",
+                    },
+                    "old_text": {"type": "string", "description": "Exact text to replace."},
+                    "new_text": {"type": "string", "description": "Text to put in its place."},
+                    "replace_all": {
+                        "type": "boolean",
+                        "description": "Replace every occurrence. Default false.",
+                    },
+                },
+                "required": ["path", "old_text", "new_text"],
             },
         },
     },
@@ -160,7 +192,23 @@ def workspace_tools_for(agent) -> frozenset:
     return frozenset(names)
 
 _WORKSPACE_FILE_MAX = 12_000   # chars per read_workspace_file call
-_WORKSPACE_CMD_MAX = 6_000     # chars per run_workspace_command stdout
+_WORKSPACE_CMD_MAX = 6_000     # chars of stdout returned per command
+_WORKSPACE_ERR_MAX = 2_000     # chars of stderr returned per command
+
+
+def clip_output(text: str, limit: int) -> str:
+    """Shorten command output to about *limit* chars, keeping both ends.
+
+    Test runners and compilers print the failure and the totals last, so the
+    end gets two thirds of the room.
+    """
+    text = text or ""
+    if len(text) <= limit:
+        return text
+    head = limit // 3
+    tail = limit - head
+    return (f"{text[:head]}\n... [{len(text) - limit} characters omitted] ...\n"
+            f"{text[-tail:]}")
 
 # git add -A or --all NOT followed by a path (end of statement or shell operator)
 _GIT_ADD_ALL_RE = re.compile(
@@ -254,11 +302,15 @@ class WorkspaceToolRunner:
         if name in _ALL_WORKSPACE_TOOLS and name not in self._allowed:
             return {"error": f"Tool '{name}' is not available to agent '{self._agent}'."}
         if name == "read_workspace_file":
-            result = self._read_file(args.get("path", ""))
+            result = self._read_file(args.get("path", ""), args.get("start_line") or 1)
         elif name == "run_workspace_command":
             result = self._run_command(args.get("command", ""), read_only=True)
         elif name == "write_workspace_file":
             result = self._write_file(args.get("path", ""), args.get("content", ""))
+        elif name == "edit_workspace_file":
+            result = self._edit_file(args.get("path", ""), args.get("old_text", ""),
+                                     args.get("new_text", ""),
+                                     bool(args.get("replace_all")))
         elif name == "run_command":
             result = self._run_command(args.get("command", ""))
         else:
@@ -304,13 +356,51 @@ class WorkspaceToolRunner:
             return None
         return full
 
-    def _write_file(self, path: str, content: str) -> dict:
+    def _resolve_for_write(self, path: str) -> tuple[str | None, str]:
+        """(absolute path, "") or (None, why this path may not be written)."""
         full = self._resolve(path)
         if full is None:
-            return {"error": f"Path escapes workspace boundary: {path!r}"}
+            return None, f"Path escapes workspace boundary: {path!r}"
         rel_parts = os.path.relpath(full, os.path.realpath(self._workspace)).split(os.sep)
         if ".git" in rel_parts:
-            return {"error": f"Writing inside .git is not allowed: {path!r}"}
+            return None, f"Writing inside .git is not allowed: {path!r}"
+        return full, ""
+
+    def _edit_file(self, path: str, old: str, new: str, replace_all: bool) -> dict:
+        full, problem = self._resolve_for_write(path)
+        if full is None:
+            return {"error": problem}
+        if not old:
+            return {"error": "old_text is empty. Use write_workspace_file to create a file."}
+        try:
+            # newline="" and strict decoding: an edit must not alter line
+            # endings or undecodable bytes elsewhere in the file.
+            with open(full, encoding="utf-8", newline="") as f:
+                content = f.read()
+            if old not in content and "\r\n" in content:
+                old = old.replace("\r\n", "\n").replace("\n", "\r\n")
+                new = new.replace("\r\n", "\n").replace("\n", "\r\n")
+            count = content.count(old)
+            if count == 0:
+                return {"error": f"old_text not found in {path}. Read the file and copy "
+                                 f"the text exactly, including indentation."}
+            if count > 1 and not replace_all:
+                return {"error": f"old_text occurs {count} times in {path}. Include more "
+                                 f"surrounding text, or set replace_all."}
+            with open(full, "w", encoding="utf-8", newline="") as f:
+                f.write(content.replace(old, new))
+            return {"replaced": count, "path": path}
+        except FileNotFoundError:
+            return {"error": f"File not found: {path}"}
+        except UnicodeDecodeError:
+            return {"error": f"{path} is not UTF-8 text; it can't be edited with this tool."}
+        except Exception as e:
+            return {"error": str(e)}
+
+    def _write_file(self, path: str, content: str) -> dict:
+        full, problem = self._resolve_for_write(path)
+        if full is None:
+            return {"error": problem}
         try:
             os.makedirs(os.path.dirname(full), exist_ok=True)
             with open(full, "w", encoding="utf-8") as f:
@@ -319,7 +409,7 @@ class WorkspaceToolRunner:
         except Exception as e:
             return {"error": str(e)}
 
-    def _read_file(self, path: str) -> dict:
+    def _read_file(self, path: str, start_line: int = 1) -> dict:
         full = self._resolve(path)
         if full is None:
             return {"error": f"Path escapes workspace boundary: {path!r}"}
@@ -332,12 +422,26 @@ class WorkspaceToolRunner:
                 ),
             }
         try:
+            start = max(1, int(start_line))
+            parts: list[str] = []
+            size = 0
+            next_line = None
             with open(full, errors="replace") as f:
-                content = f.read(_WORKSPACE_FILE_MAX)
-            return {
-                "content": content,
-                "truncated": len(content) == _WORKSPACE_FILE_MAX,
-            }
+                for number, line in enumerate(f, 1):
+                    if number < start:
+                        continue
+                    if size + len(line) > _WORKSPACE_FILE_MAX:
+                        if not parts:       # a single line longer than the limit
+                            parts.append(line[:_WORKSPACE_FILE_MAX])
+                            number += 1
+                        next_line = number
+                        break
+                    parts.append(line)
+                    size += len(line)
+            result = {"content": "".join(parts), "truncated": next_line is not None}
+            if next_line is not None:
+                result["next_line"] = next_line
+            return result
         except FileNotFoundError:
             return {"error": f"File not found: {path}"}
         except Exception as e:
@@ -378,8 +482,8 @@ class WorkspaceToolRunner:
                 env=scrubbed_env(),
             )
             return {
-                "stdout": result.stdout[:_WORKSPACE_CMD_MAX],
-                "stderr": result.stderr[:1_000],
+                "stdout": clip_output(result.stdout, _WORKSPACE_CMD_MAX),
+                "stderr": clip_output(result.stderr, _WORKSPACE_ERR_MAX),
                 "returncode": result.returncode,
             }
         except subprocess.TimeoutExpired:

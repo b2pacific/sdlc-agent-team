@@ -17,7 +17,9 @@ A single structured call does two jobs:
 
 The agent executes the authored oracles and folds their pass/fail back into the
 verdict — a failing oracle demotes its criterion to ``unmet`` even if
-traceability thought it satisfied.
+traceability thought it satisfied. When the two disagree, ``recheck_tests`` first
+decides whether the test or the code is wrong: the oracles are written by a model
+too, and a wrong one would send correct code back.
 """
 import json
 import logging
@@ -61,7 +63,9 @@ human judgement, set feasible=false and give a short skip_reason. Prefer the \
 project's existing test framework/language; match the workspace's language. \
 The oracle file is written at "path" relative to the workspace root, and \
 run_command is executed WITH THE WORKSPACE ROOT AS ITS WORKING DIRECTORY: do not \
-cd anywhere and do not use absolute paths (e.g. "python3 -m pytest -q verify_oracle_1.py").
+cd anywhere and do not use absolute paths (e.g. "python3 -m pytest -q verify_oracle_1.py"). \
+"runtime" says which interpreter runs it: use only features that version has. Work \
+out every expected value from the task description step by step before you write it.
 
 Return ONLY this JSON:
 {
@@ -82,7 +86,7 @@ feasible=false with a skip_reason. Do not wrap the JSON in prose."""
 
 def verify(task: dict, acceptance_criteria: list, qa_summary: dict,
            plan_steps: list, workspace_files: dict,
-           model: str | None = None) -> dict:
+           model: str | None = None, runtime: str = "") -> dict:
     """Single structured call → traceability + oracle specs. Raises on bad JSON."""
     context = {
         "task_description": task.get("description", ""),
@@ -90,6 +94,7 @@ def verify(task: dict, acceptance_criteria: list, qa_summary: dict,
         "qa": qa_summary,
         "plan_steps": plan_steps,
         "source_files": workspace_files,
+        "runtime": runtime or "unknown",
     }
     user_content = json.dumps(context)
     user_content += format_steering_block(task)
@@ -107,6 +112,54 @@ def verify(task: dict, acceptance_criteria: list, qa_summary: dict,
     if not isinstance(parsed, dict):
         raise ValueError("verifier LLM did not return a JSON object")
     return parsed
+
+
+RECHECK_PROMPT = """You check tests that failed. Another model wrote each test to \
+check one requirement of a task, and its own review of the code found that \
+requirement implemented. So either the code has a bug or the test is wrong. Decide \
+which, from the TASK DESCRIPTION alone. The code's result is not evidence of what \
+is right, and neither is the test's expected value.
+
+For each test, work out from the description, step by step, what the correct \
+result is for the exact input that failed. Then choose:
+- "code_wrong": the description requires what the test expects. Also choose this \
+when the code crashed or hung on valid input, or lacks a name the description \
+requires.
+- "test_wrong": the description requires something else than the test expects, or \
+the test broke for its own reasons before it checked the code (a feature the \
+"runtime" version lacks, a wrong import, a syntax error, bad setup).
+- "unclear": the description doesn't settle it.
+
+For "test_wrong", also return the whole corrected test file. It must check the same \
+requirement as strictly as before, so don't remove or weaken a check that was right. \
+Use an empty string only if the requirement can't be tested.
+
+Return ONLY this JSON, one entry per test:
+{"tests": [{"id": <id>, "working": "<how the description gives the correct result>",
+            "verdict": "code_wrong|test_wrong|unclear", "fixed_content": "<file or ''>"}]}"""
+
+
+def recheck_tests(task: dict, failures: list[dict], runtime: str = "",
+                  model: str | None = None) -> dict:
+    """Judge failed oracles against the task description → {id: entry}.
+
+    Deliberately not shown the source code: it would invite the judge to accept
+    whatever the code does."""
+    content = call_llm(
+        [
+            {"role": "system", "content": RECHECK_PROMPT},
+            {"role": "user", "content": json.dumps({
+                "task_description": task.get("description", ""),
+                "runtime": runtime or "unknown",
+                "failed_tests": failures,
+            }) + format_steering_block(task)},
+        ],
+        model=model or model_for("verifier"),
+        agent="verifier",
+    )
+    parsed = parse_llm_json(content, source="verifier_recheck")
+    entries = parsed.get("tests", []) if isinstance(parsed, dict) else []
+    return {e["id"]: e for e in entries if isinstance(e, dict) and "id" in e}
 
 
 DERIVE_PROMPT = """You turn a software task description into ACCEPTANCE CRITERIA \

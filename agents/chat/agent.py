@@ -358,7 +358,7 @@ CHAT_TOOLS = [
                             "qa_passed", "qa_exhausted",
                             "spec_generation", "planning", "building",
                             "reviewing", "qa_running", "debugging", "researching",
-                            "briefing", "knowledge_ingesting", "knowledge_querying",
+                            "briefing", "knowledge_ingesting", "knowledge_querying", "registering_monitor",
                         ],
                         "description": "Filter by status. Use 'all' for every task.",
                     },
@@ -830,6 +830,9 @@ def _summarise_result_payload(pipeline_type: str, result) -> dict:
             "answer": result.get("answer", "")[:1500],
             "sources": result.get("sources", []),
         }
+
+    if pipeline_type == "monitor":
+        return {"monitor_id": result.get("monitor_id", ""), "summary": result.get("summary", "")}
 
     if pipeline_type == "knowledge_ingest":
         return {
@@ -1438,6 +1441,7 @@ class ChatAgent:
             "spec_generation", "planning", "building", "reviewing",
             "qa_running", "debugging", "researching", "managing_productivity",
             "creating_content", "briefing", "knowledge_ingesting", "knowledge_querying",
+            "registering_monitor",
         ]
         active = []
         for s in active_statuses:
