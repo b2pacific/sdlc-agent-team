@@ -57,31 +57,83 @@ existing tests satisfy it. status is one of:
 2) INDEPENDENT ORACLES — for criteria that are deterministically checkable in \
 isolation (numeric results, pure functions, parsing, data transforms), write a \
 NEW self-contained test that imports and exercises the REAL implementation (never \
-re-implement the logic; never assert on mocks). Give it a unique filename and a \
-run_command. For criteria that need external services, network, randomness, or \
+re-implement the logic; never assert on mocks). For criteria that need external services, network, randomness, or \
 human judgement, set feasible=false and give a short skip_reason. Prefer the \
 project's existing test framework/language; match the workspace's language. \
-The oracle file is written at "path" relative to the workspace root, and \
-run_command is executed WITH THE WORKSPACE ROOT AS ITS WORKING DIRECTORY: do not \
-cd anywhere and do not use absolute paths (e.g. "python3 -m pytest -q verify_oracle_1.py"). \
+Each oracle becomes a file of its own in the workspace root and runs on its own WITH \
+THE WORKSPACE ROOT AS ITS WORKING DIRECTORY. Python oracles are plain scripts run with \
+python3: use bare assert statements with a message that shows the actual value, and no \
+test framework, classes or main block. "common" is put at the top of every Python \
+oracle, so write the imports and helpers that several of them need there, once. In other \
+languages "content" is the whole file; also give "path" (unique file name) and \
+"run_command" (exits 0 on pass; no cd, no absolute paths). \
 "runtime" says which interpreter runs it: use only features that version has. Work \
 out every expected value from the task description step by step before you write it.
+
+The criteria are numbered. Refer to them by number and never repeat their text.
 
 Return ONLY this JSON:
 {
   "criteria": [
-    {"criterion": "<verbatim>", "status": "satisfied|partial|unmet",
-     "evidence": "<test/code that shows it, or ''>", "reason": "<short>"}
+    {"id": <n>, "status": "satisfied|partial|unmet",
+     "evidence": "<name of the test or code that shows it, or ''>",
+     "reason": "<short; only when not satisfied>"}
   ],
+  "common": "<code at the top of every Python oracle, or ''>",
   "oracles": [
-    {"criterion": "<verbatim>", "feasible": true,
-     "path": "verify_oracle_<n>.<ext>", "content": "<full test file>",
-     "run_command": "<command that exits 0 on pass>", "skip_reason": ""}
+    {"id": <n>, "content": "<test code>"},
+    {"id": <n>, "skip_reason": "<why it can't be checked this way>"}
   ],
-  "summary": "<2-3 sentence verdict rationale>"
+  "summary": "<1-2 sentence verdict rationale>"
 }
-Emit an oracle entry for every criterion: feasible=true with a file, or \
-feasible=false with a skip_reason. Do not wrap the JSON in prose."""
+Give every criterion one entry in "criteria" and one in "oracles". Do not wrap the \
+JSON in prose."""
+
+
+def _expand(parsed: dict, acceptance_criteria: list) -> dict:
+    """The model's short answer in full: criteria by text, oracles as whole files.
+
+    The model used to copy every criterion twice and repeat the same imports and
+    setup in every file, which was about a third of what it wrote."""
+    def text_of(entry):
+        try:
+            n = int(entry["id"])
+            return acceptance_criteria[n - 1] if n >= 1 else None
+        except (KeyError, IndexError, TypeError, ValueError):
+            return None
+
+    def known(key):
+        found = [(text_of(e), e) for e in parsed.get(key) or [] if isinstance(e, dict)]
+        return [(text, e) for text, e in found if text is not None]
+
+    criteria = [{"criterion": text, "status": e.get("status", "partial"),
+                 "evidence": e.get("evidence", ""), "reason": e.get("reason", "")}
+                for text, e in known("criteria")]
+    judged = {c["criterion"] for c in criteria}
+    for text in acceptance_criteria:
+        if text not in judged:
+            logger.warning(f"verifier did not judge the criterion: {text[:100]}")
+            criteria.append({"criterion": text, "status": "partial", "evidence": "",
+                             "reason": "not judged by the verifier"})
+
+    common = str(parsed.get("common") or "").strip()
+    oracles = []
+    for i, (text, e) in enumerate(known("oracles"), 1):
+        body = str(e.get("content") or "").strip()
+        if not body:
+            oracles.append({"criterion": text, "feasible": False,
+                            "skip_reason": e.get("skip_reason") or "no test written"})
+            continue
+        path = e.get("path") or f"verify_oracle_{i}.py"
+        oracles.append({
+            "criterion": text, "feasible": True, "path": path,
+            # Python only: an import that a file doesn't use is an error in Go.
+            "content": (f"{common}\n\n{body}\n" if common and path.endswith(".py")
+                        else f"{body}\n"),
+            "run_command": e.get("run_command")
+                           or (f"python3 {path}" if path.endswith(".py") else ""),
+        })
+    return {"criteria": criteria, "oracles": oracles, "summary": parsed.get("summary", "")}
 
 
 def verify(task: dict, acceptance_criteria: list, qa_summary: dict,
@@ -90,7 +142,7 @@ def verify(task: dict, acceptance_criteria: list, qa_summary: dict,
     """Single structured call → traceability + oracle specs. Raises on bad JSON."""
     context = {
         "task_description": task.get("description", ""),
-        "acceptance_criteria": acceptance_criteria,
+        "acceptance_criteria": {n: c for n, c in enumerate(acceptance_criteria, 1)},
         "qa": qa_summary,
         "plan_steps": plan_steps,
         "source_files": workspace_files,
@@ -111,7 +163,7 @@ def verify(task: dict, acceptance_criteria: list, qa_summary: dict,
     parsed = parse_llm_json(content, source="verifier")
     if not isinstance(parsed, dict):
         raise ValueError("verifier LLM did not return a JSON object")
-    return parsed
+    return _expand(parsed, acceptance_criteria)
 
 
 RECHECK_PROMPT = """You check tests that failed. Another model wrote each test to \
