@@ -319,51 +319,40 @@ When finished, respond with STRICT JSON only (no markdown, no code fences):
   "overall_status": "passed" | "failed" | "setup_failed",
   "test_strategy": "<framework and approach used, e.g. 'pytest with unittest.mock'>",
   "summary": "<N passed, M failed out of T tests>",
+  "command": "<the command of the final full test run>",
+  "passed": ["<case_id of every test case whose tests all passed>"],
   "results": [
     {
       "test_id": "<case_id from test_cases input>",
-      "name": "<test name or description>",
-      "status": "passed" | "failed" | "error" | "skipped",
-      "command": "<test command that ran this test, or empty>",
-      "stdout": "<relevant stdout, truncated to 500 chars>",
-      "stderr": "<relevant stderr, truncated to 500 chars>",
-      "error": "<error message if status is error, else empty>",
-      "failure_cause": "implementation" | "test" | "",
+      "name": "<test name>",
+      "status": "failed" | "error" | "skipped" | "passed",
+      "error": "<the assertion or error, with expected and actual values, max 500 chars>",
+      "failure_cause": "implementation" | "test",
       "spec_reference": "<quoted spec/task text, when failure_cause is test or test_corrected is set>",
-      "test_corrected": "<what you changed in this test's expectation and why, or empty>"
+      "test_corrected": "<what you changed in this test's expectation and why>"
     }
   ],
-  "coverage": {
-    "surfaces": [
-      {
-        "name": "<function or class name>",
-        "type": "<function|class|endpoint|integration|error_path>",
-        "file": "<source file path>",
-        "coverage_status": "<fully_covered|partially_covered|not_covered>",
-        "tested_by": ["<test_id>"],
-        "gaps": "<what is missing, or empty string>"
-      }
-    ],
-    "summary": {
-      "total_surfaces": 0,
-      "fully_covered": 0,
-      "partially_covered": 0,
-      "not_covered": 0,
-      "coverage_percentage": 0.0
-    },
-    "recommendations": []
-  }
+  "coverage_gaps": ["<function or behaviour that is still untested, and why>"]
 }
+
+Keep the report short. `results` is ONLY for cases that failed, errored or were skipped, and for passed cases whose expectation you corrected; leave out fields that don't apply. Every other passed case goes in `passed` as just its case_id. Account for every test case you were given.
 
 On setup failure (can't install deps or build the project):
 {
   "overall_status": "setup_failed",
   "test_strategy": "<what was attempted>",
   "summary": "Setup failed: <reason>",
-  "results": [],
-  "coverage": {}
+  "results": []
 }
 """
+
+
+def _brief(case):
+    """A test case without its empty fields."""
+    if not isinstance(case, dict):
+        return case
+    return {k: v for k, v in case.items()
+            if v not in ("", None, [], {}) and str(v).strip().lower() != "none"}
 
 
 def _build_qa_context(task: dict, test_cases: list, code_analysis: dict,
@@ -406,7 +395,7 @@ def _build_qa_context(task: dict, test_cases: list, code_analysis: dict,
 
     if test_cases:
         parts.append(f"\nTEST CASES TO IMPLEMENT ({len(test_cases)} total):")
-        parts.append(json.dumps(test_cases, indent=2))
+        parts.append(json.dumps([_brief(c) for c in test_cases], ensure_ascii=False))
 
     if code_analysis:
         fns = code_analysis.get("functions", [])
