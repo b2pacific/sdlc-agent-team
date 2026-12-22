@@ -106,8 +106,8 @@ class GitHubClient:
         """Fetch a GitHub URL using the configured identity."""
         content = self._request("GET", url)
         if isinstance(content, (dict, list)):
-            return {"url": url, "content": json.dumps(content)[:8000]}
-        return {"url": url, "content": str(content)[:8000]}
+            return {"url": url, "content": json.dumps(content)}
+        return {"url": url, "content": str(content)}
 
     # ------------------------------------------------------------------
     # Low-level dispatcher — all paths funnel through here

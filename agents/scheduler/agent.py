@@ -88,8 +88,9 @@ class SchedulerAgent:
                 template = json.loads(sched["task_template"])
                 # Generate a unique task_id for each run
                 run_num = sched["run_count"] + 1
-                task_id = template.get("task_id") or \
-                          f"sched_{sched['schedule_id']}_{run_num}"
+                task_id = template.get("task_id") or f"sched_{sched['schedule_id']}"
+                if not template.get("task_id") or sched["schedule_type"] == "recurring":
+                    task_id = f"{task_id}_{run_num}"    # each run is a task of its own
                 template["task_id"] = task_id
 
                 if not self._db.task_exists(task_id):
@@ -97,6 +98,10 @@ class SchedulerAgent:
                         task_id=task_id,
                         description=template.get("description", sched["description"]),
                         depends_on=template.get("depends_on", []),
+                        spec=template.get("spec"),
+                        workspace_path=template.get("workspace_path"),
+                        metadata=({"deliver": bool(template["deliver"])}
+                                  if "deliver" in template else None),
                     )
                     triggered += 1
                     logger.info(

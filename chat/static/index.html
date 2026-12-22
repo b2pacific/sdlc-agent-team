@@ -515,6 +515,27 @@
         }));
         break;
 
+      case 'monitor_alert':
+        addSystemMsg(`🔔 ${data.monitor_name}: ${data.content}`);
+        break;
+
+      case 'clarification_request':
+        addQuestionCard(data);
+        break;
+
+      case 'pending_clarifications':
+        (data.clarifications || []).forEach(c => addQuestionCard({
+          clarification_id: c.id, task_id: c.task_id, agent: c.agent,
+          question: (c.payload || {}).question || c.description,
+          choices: (c.payload || {}).choices || [],
+        }));
+        break;
+
+      case 'clarification_resolved':
+        document.getElementById(`question-${data.clarification_id}`)?.remove();
+        addSystemMsg('Answer sent.');
+        break;
+
       case 'pending_task_inbox':
         // Rehydrate per-task threads on reconnect.
         Object.entries(data.by_task || {}).forEach(([tid, msgs]) => {
@@ -887,6 +908,36 @@
     messagesEl.appendChild(card);
     pendingApprovals++;
     updateBadge();
+    scrollBottom(true);
+  }
+
+  function addQuestionCard(data) {
+    const id = data.clarification_id;
+    if (document.getElementById(`question-${id}`)) return;
+    const card = document.createElement('div');
+    card.className = 'approval-card';
+    card.id = `question-${id}`;
+    card.innerHTML = `
+      <div class="a-label">❓ Your answer is needed <span class="a-badge">${esc(data.task_id || data.agent || '')}</span></div>
+      <div class="a-desc">${esc(data.question || '')}</div>
+      <div class="a-btns"></div>
+      <textarea rows="2" style="width:100%;margin-top:8px" placeholder="Type your answer"></textarea>
+      <button class="btn approve" style="margin-top:8px">Send answer</button>`;
+    const box = card.querySelector('textarea');
+    const send = answer => {
+      if (!answer.trim()) return;
+      card.querySelectorAll('button').forEach(b => b.disabled = true);
+      ws.send(JSON.stringify({ type: 'clarify', clarification_id: id, answer: answer.trim() }));
+    };
+    (data.choices || []).forEach(choice => {
+      const b = document.createElement('button');
+      b.className = 'btn';
+      b.textContent = choice;
+      b.onclick = () => send(String(choice));
+      card.querySelector('.a-btns').appendChild(b);
+    });
+    card.querySelector('button.approve').onclick = () => send(box.value);
+    messagesEl.appendChild(card);
     scrollBottom(true);
   }
 

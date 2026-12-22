@@ -140,6 +140,7 @@ class Orchestrator:
         self._active: set = set()
         self._active_lock = threading.Lock()
         self._slow_warned: set = set()
+        self._skipped_files: set = set()
         self._pool = ThreadPoolExecutor(max_workers=WORKER_THREADS)
         self._tasks_since_reflection = 0
         self._reflections_since_audit = 0
@@ -163,15 +164,17 @@ class Orchestrator:
         _sweep_counter = 0
         try:
             while True:
-                self._ingest_task_files()
-                self._check_schedules()
-                self._check_monitors()
-                self._check_self_health()
-                self._dispatch_ready_tasks()
+                steps = [self._ingest_task_files, self._check_schedules,
+                         self._check_monitors, self._check_self_health,
+                         self._dispatch_ready_tasks]
                 _sweep_counter += 1
                 if _sweep_counter % 12 == 0:   # every ~60s at 5s interval
-                    self._sweep_orphaned_tasks()
-                    self._expire_unanswered_escalations()
+                    steps += [self._sweep_orphaned_tasks, self._expire_unanswered_escalations]
+                for step in steps:
+                    try:
+                        step()
+                    except Exception as e:      # keep running; the next cycle tries again
+                        logger.error(f"{step.__name__} failed: {e}", exc_info=True)
                 time.sleep(TASK_PICKUP_INTERVAL)
         except KeyboardInterrupt:
             logger.info("Orchestrator shutting down...")
@@ -191,68 +194,94 @@ class Orchestrator:
                 continue
 
             try:
-                with open(fpath) as f:
-                    data = json.load(f)
-            except Exception as e:
-                logger.warning(f"Skipping unreadable task file {fname}: {e}")
-                continue
+                self._ingest_task_file(fname, fpath)
+            except Exception as e:      # one bad file must not stop the others
+                self._skip_file(fname, fpath, str(e))
 
-            task_id = data.get("task_id")
-            description = data.get("description")
-            if not task_id or not description:
-                logger.warning(f"Skipping malformed task file {fname}")
-                continue
-            if not is_valid_task_id(task_id):
-                logger.warning(
-                    f"Skipping task file {fname}: task_id {task_id!r} must use only "
-                    f"letters, digits, '.', '_' or '-' and start with a letter or digit"
-                )
-                continue
+    def _skip_file(self, fname: str, fpath: str, why: str):
+        """Report a file that can't be used, once until it is edited. The folder is
+        read every few seconds."""
+        try:
+            version = (fname, os.path.getmtime(fpath), why)
+        except OSError:
+            return
+        if version not in self._skipped_files:
+            self._skipped_files.add(version)
+            logger.warning(f"Skipping task file {fname}: {why}")
 
-            if self.db.task_exists(task_id):
-                continue
+    def _ingest_task_file(self, fname: str, fpath: str):
+        with open(fpath) as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError("it must contain one JSON object")
 
-            # Detect schedule JSON — route to scheduler instead of task pipeline
-            if "schedule" in data:
-                sched = data["schedule"]
-                try:
-                    self._scheduler.run(
-                        action="create",
-                        schedule_id=task_id,
-                        description=description,
-                        schedule_type=sched.get("type", "once"),
-                        task_template=sched.get("task_template",
-                                                 {"description": description}),
-                        cron_expression=sched.get("cron"),
-                        run_at=sched.get("run_at"),
-                        interval_seconds=sched.get("interval_seconds"),
-                        max_runs=sched.get("max_runs"),
-                    )
-                    logger.info(f"Ingested schedule: {task_id}")
-                except Exception as e:
-                    logger.warning(f"Failed to create schedule from {fname}: {e}")
-                continue
+        task_id = data.get("task_id")
+        description = data.get("description")
+        if not task_id or not description:
+            raise ValueError("task_id and description are required")
+        if not is_valid_task_id(task_id):
+            raise ValueError(
+                f"task_id {task_id!r} must use only letters, digits, '.', '_' or '-' "
+                f"and start with a letter or digit"
+            )
+        depends_on = data.get("depends_on") or []
+        if not isinstance(depends_on, list) or not all(isinstance(d, str) for d in depends_on):
+            raise ValueError("depends_on must be a list of task ids")
 
-            depends_on = data.get("depends_on", [])
-            spec = data.get("spec")
-            workspace_path = data.get("workspace_path")
+        if self.db.task_exists(task_id):
+            return
 
-            metadata = None
-            if "deliver" in data:  # Phase 3 opt-in: push + draft PR + CI watch
-                metadata = {"deliver": bool(data["deliver"])}
+        # Detect schedule JSON — route to scheduler instead of task pipeline
+        if "schedule" in data:
+            if self.db.get_schedule(task_id):       # active, finished or deleted
+                return
+            sched = data["schedule"]
+            if not isinstance(sched, dict):
+                raise ValueError("schedule must be a JSON object")
+            template = {k: data[k] for k in ("description", "depends_on", "spec",
+                                             "workspace_path", "deliver") if k in data}
+            result = self._scheduler.run(
+                action="create",
+                schedule_id=task_id,
+                description=description,
+                schedule_type=sched.get("type", "once"),
+                task_template={**template, **(sched.get("task_template") or {})},
+                cron_expression=sched.get("cron"),
+                run_at=sched.get("run_at"),
+                interval_seconds=sched.get("interval_seconds"),
+                max_runs=sched.get("max_runs"),
+            )
+            if result.action == "error":
+                raise ValueError(result.message)
+            logger.info(f"Ingested schedule: {task_id}")
+            return
+
+        # Files are read in no particular order. Creating a task before the ones it
+        # depends on fails, and would leave it without its dependencies.
+        waiting = [d for d in depends_on if not self.db.task_exists(d)]
+        if waiting:
+            self._skip_file(fname, fpath, f"waiting for the task(s) it depends on: "
+                                          f"{', '.join(waiting)}")
+            return
+
+        workspace_path = data.get("workspace_path")
+        metadata = None
+        if "deliver" in data:  # Phase 3 opt-in: push + draft PR + CI watch
+            metadata = {"deliver": bool(data["deliver"])}
+        with self.db.transact():
             self.db.create_task(
                 task_id=task_id,
                 description=description,
                 depends_on=depends_on,
-                spec=spec,
+                spec=data.get("spec"),
                 workspace_path=workspace_path,
                 metadata=metadata,
             )
-            logger.info(f"Ingested task: {task_id}")
+        logger.info(f"Ingested task: {task_id}")
 
-            # Comparison harness: spawn reference + comparator tasks when enabled
-            if COMPARISON_ENABLED and data.get("compare"):
-                self._spawn_comparison_tasks(task_id, description, workspace_path)
+        # Comparison harness: spawn reference + comparator tasks when enabled
+        if COMPARISON_ENABLED and data.get("compare"):
+            self._spawn_comparison_tasks(task_id, description, workspace_path)
 
     # -------------------------------------------------------------------------
     # Comparison harness
@@ -600,18 +629,17 @@ class Orchestrator:
             logger.warning(f"Self-monitor check failed: {e}")
 
     def _push_monitor_alerts(self, alerts):
-        """Forward high-severity alerts to WebSocket clients if the chat server is running."""
+        """Show alerts in open chat pages if the chat server is running."""
         try:
             from chat.server import notify_monitor_alert
             for alert in alerts:
-                if alert.severity in ("warning", "critical"):
-                    notify_monitor_alert(
-                        alert_id=alert.alert_id,
-                        monitor_name=alert.monitor_name,
-                        content=alert.content,
-                        severity=alert.severity,
-                        fired_at=alert.fired_at,
-                    )
+                notify_monitor_alert(
+                    alert_id=alert.alert_id,
+                    monitor_name=alert.monitor_name,
+                    content=alert.content,
+                    severity=alert.severity,
+                    fired_at=alert.fired_at,
+                )
         except ImportError:
             pass  # Chat server not running
         except Exception as e:

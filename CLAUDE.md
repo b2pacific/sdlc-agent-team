@@ -184,6 +184,18 @@ To declare dependencies:
 }
 ```
 
+To run a task on a schedule, add `schedule`. `cron` uses the usual rules (Sunday is 0 or 7) in the computer's local time; `run_at` is an ISO time, local unless it names a timezone. `workspace_path` and `deliver` apply to every run. Deleting a schedule is final even if its file stays in `tasks/`; to bring it back, use a new `task_id`.
+
+```json
+{
+  "task_id": "weekday-briefing",
+  "description": "Give me my morning briefing",
+  "schedule": {"type": "recurring", "cron": "0 9 * * 1-5"}
+}
+```
+
+A file that can't be used is skipped with a warning, once until it is edited. A task whose dependencies don't exist yet waits for them.
+
 The orchestrator ingests task files automatically, routes them to the appropriate pipeline, and writes results to `outputs/{task_id}.json`.
 
 ## Step Types (Plan Schema, legacy)
@@ -341,7 +353,9 @@ Agents run shell commands on the host, so every agent-chosen command is constrai
 | `utils/result_types.py` | Pydantic models for all agent outputs |
 | `utils/llm_client.py` | Shared OpenAI client + `run_with_tools()` |
 | `utils/llm_pricing.py` | Token prices, to estimate calls that died before reporting their cost |
-| `utils/tool_runner.py` | Tool definitions + execution: GitHub, URL, RSS, YouTube |
+| `utils/tool_runner.py` | Tool definitions + execution: GitHub, URL, RSS, YouTube. `fetch_url` returns readable text in parts of 20,000 characters |
+| `utils/html_text.py` | HTML page → readable text and links (standard library only) |
+| `utils/cron.py` | Cron expressions, in local time |
 | `utils/capabilities.py` | Capability matrix for all agents |
 | `utils/contracts.py` | `filter_context()` — strips context keys agents are not permitted to receive |
 | `utils/sandbox.py` | OS command sandbox (Seatbelt profile, env redirection, process-group timeout) |
@@ -501,7 +515,7 @@ A subscription usage limit ("You've hit your 5-hour limit · resets 11pm …") a
 
 Monitors are registered via the chat UI (`register_monitor` tool) or as tasks. The first check only records what is already there; a failed fetch keeps the saved state. Every `MONITOR_CHECK_INTERVAL` seconds the orchestrator starts a sweep of all due monitors on its own background thread, so slow fetches never delay task dispatch; a sweep still running is not started twice. Alerts appear in:
 - The next daily briefing
-- Immediately via WebSocket push (severity `warning`/`critical`)
+- Immediately in open chat pages (WebSocket push)
 - `list_alerts` tool in the chat UI
 
 Monitor source types:

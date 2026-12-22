@@ -249,6 +249,8 @@ class MonitorAgent:
     # Every check returns (state to save, alerts). The first one only records what
     # is there now, and a failed fetch returns the old state: saving an empty one
     # would report everything as new next time.
+    # Page states use "text_hash": "hash" was taken from the start of the raw HTML,
+    # so comparing with it would report every page as changed once.
 
     def _fetch(self, tool: str, args: dict) -> dict:
         result = self._tool_runner.execute(tool, args)
@@ -309,14 +311,14 @@ class MonitorAgent:
         """Detect content hash changes on a URL."""
         url = config["url"]
         try:
-            result = self._fetch("fetch_url", {"url": url})
+            result = self._fetch("fetch_url", {"url": url, "max_chars": 0})
             content = result.get("content", "")
             current_hash = hashlib.sha256(content.encode()).hexdigest()
         except Exception as e:
             logger.warning(f"URL change check failed for {url}: {e}")
             return last_state, []
 
-        last_hash = last_state.get("hash") if last_state else None
+        last_hash = (last_state or {}).get("text_hash")
         new_items = []
         if last_hash is not None and current_hash != last_hash:
             new_items.append({
@@ -324,7 +326,7 @@ class MonitorAgent:
                 "severity": "info",
             })
 
-        return {"hash": current_hash}, new_items
+        return {"text_hash": current_hash}, new_items
 
     def _check_github_issue(self, config: dict, last_state) -> tuple[dict, list]:
         """Detect state/label/comment changes on a specific GitHub issue."""
@@ -377,14 +379,14 @@ class MonitorAgent:
             return last_state, []
 
         try:
-            result = self._fetch("fetch_url", {"url": url})
+            result = self._fetch("fetch_url", {"url": url, "max_chars": 0})
             content = result.get("content", "")
         except Exception as e:
             logger.warning(f"Custom query fetch failed for {url}: {e}")
             return last_state, []
 
         current_hash = hashlib.sha256(content.encode()).hexdigest()
-        last_hash = last_state.get("hash") if last_state else None
+        last_hash = (last_state or {}).get("text_hash")
 
         # Only call LLM when content has changed (avoid redundant calls)
         if last_hash is not None and current_hash == last_hash:
@@ -397,7 +399,7 @@ class MonitorAgent:
             answer = call_llm(
                 [
                     {"role": "system", "content": "You evaluate whether a condition is met given page content. Be concise."},
-                    {"role": "user", "content": f"Content:\n{content[:3000]}\n\nCondition: {prompt}"},
+                    {"role": "user", "content": f"Content:\n{content[:20000]}\n\nCondition: {prompt}"},
                 ],
                 model=model_for("monitor"),
                 agent="monitor",
@@ -413,7 +415,7 @@ class MonitorAgent:
                 "severity": "info",
             })
 
-        return {"hash": current_hash, "last_answer": answer}, new_items
+        return {"text_hash": current_hash, "last_answer": answer}, new_items
 
     # ------------------------------------------------------------------
     # List / delete

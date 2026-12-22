@@ -5,8 +5,12 @@ import urllib.request
 import urllib.error
 from pathlib import Path
 from utils.github_client import get_github_client, _is_github_url
+from utils.html_text import is_html, read_html
 
 logger = logging.getLogger(__name__)
+
+PAGE_CHARS = 20_000                 # text of a web page returned per call
+_PAGE_MAX_BYTES = 5_000_000
 
 # ---------------------------------------------------------------------------
 # Unified tool registry — single source of truth for all tool definitions.
@@ -97,12 +101,19 @@ TOOL_REGISTRY: dict[str, dict] = {
             "name": "fetch_url",
             "description": (
                 "Fetch the text content of any URL — documentation, API responses, "
-                "Jira/Linear tickets, etc."
+                "Jira/Linear tickets, etc. Web pages come as plain text. Long ones come "
+                "in parts: when `truncated` is true, call again with start set to "
+                "`next_start` if you need more."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "url": {"type": "string", "description": "The URL to fetch."},
+                    "start": {"type": "integer",
+                              "description": "Character to start from. Default 0."},
+                    "include_links": {
+                        "type": "boolean",
+                        "description": "Also list the page's links. Default false."},
                 },
                 "required": ["url"],
             },
@@ -164,7 +175,7 @@ TOOL_REGISTRY: dict[str, dict] = {
         "type": "function",
         "function": {
             "name": "summarize_url",
-            "description": "Fetch a URL and extract readable article text (strips HTML boilerplate).",
+            "description": "Fetch a URL as readable text. Same as fetch_url.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -582,7 +593,8 @@ class ToolRunner:
                     args.get("verdict", "comment"),
                 )
             elif name == "fetch_url":
-                return self._fetch_url(args["url"])
+                return self._fetch_url(args["url"], args.get("start", 0), args.get("max_chars"),
+                                       bool(args.get("include_links")))
             elif name == "search_github_repos":
                 return self._search_github_repos(args["query"])
             elif name == "fetch_youtube_transcript":
@@ -590,7 +602,7 @@ class ToolRunner:
             elif name == "fetch_rss_feed":
                 return self._fetch_rss_feed(args["feed_url"], args.get("max_items", 10))
             elif name == "summarize_url":
-                return self._summarize_url(args["url"])
+                return self._fetch_url(args["url"], args.get("start", 0))
             elif name == "web_search":
                 return self._web_search(args["query"], args.get("max_results"))
             elif name == "resolve_dependency":
@@ -635,7 +647,13 @@ class ToolRunner:
     def _fetch_github_pr(self, repo: str, number: int) -> dict:
         return get_github_client().get_pr(repo, number)
 
-    def _fetch_url(self, url: str) -> dict:
+    def _fetch_url(self, url: str, start: int = 0, max_chars: int | None = None,
+                   include_links: bool = False) -> dict:
+        """Text of a page. HTML comes without markup, scripts and menus.
+
+        max_chars=0 returns the whole page."""
+        max_chars = PAGE_CHARS if max_chars is None else max_chars
+        start = max(0, int(start or 0))
         scheme = url.split(":", 1)[0].lower() if ":" in url else ""
         if scheme in ("file", "ftp", "ftps") or url.startswith("/") or url.startswith("~"):
             return {
@@ -650,14 +668,29 @@ class ToolRunner:
             return {"error": f"fetch_url: unsupported URL scheme {scheme!r}"}
 
         # Route GitHub URLs through the unified client so identity is honoured.
+        content_type = ""
         if _is_github_url(url):
-            return get_github_client().get_url(url)
+            text = get_github_client().get_url(url)["content"]
+        else:
+            req = urllib.request.Request(url, headers={"User-Agent": "ai-agent/1.0"})
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                content_type = resp.headers.get_content_type()
+                if content_type.startswith(("image/", "audio/", "video/")) or content_type in (
+                        "application/pdf", "application/zip", "application/octet-stream"):
+                    return {"error": f"fetch_url: {url} is not text ({content_type})"}
+                text = resp.read(_PAGE_MAX_BYTES).decode(
+                    resp.headers.get_content_charset() or "utf-8", errors="replace")
 
-        headers = {"User-Agent": "ai-agent/1.0"}
-        req = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            content = resp.read().decode(errors="replace")
-        return {"url": url, "content": content[:8000]}
+        links = []
+        if is_html(content_type, text):
+            text, links = read_html(text, url)
+        end = start + max_chars if max_chars else len(text)
+        out = {"url": url, "content": text[start:end]}
+        if end < len(text):
+            out.update(truncated=True, next_start=end, total_chars=len(text))
+        if include_links:
+            out["links"] = links
+        return out
 
     def _search_github_repos(self, query: str) -> dict:
         return get_github_client().search_repos(query)
@@ -711,16 +744,6 @@ class ToolRunner:
             "feed_url": feed_url,
             "items": items,
         }
-
-    def _summarize_url(self, url: str) -> dict:
-        result = self._fetch_url(url)
-        if "error" in result:
-            return result
-        content = result.get("content", "")
-        import re as _re
-        clean = _re.sub(r"<[^>]+>", " ", content)
-        clean = _re.sub(r"\s+", " ", clean).strip()
-        return {"url": url, "content": clean[:6000]}
 
     def _web_search(self, query: str, max_results: int | None = None) -> dict:
         """Public web search. Default backend: keyless DuckDuckGo HTML endpoint.
