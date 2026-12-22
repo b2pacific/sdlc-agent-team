@@ -2,9 +2,13 @@ from __future__ import annotations
 import json
 import logging
 import os
-from utils.llm_client import call_llm, run_with_tools
+from utils.llm_client import (
+    call_llm, run_with_tools, LlmAuthError, LlmUsageLimitError,
+)
 from utils.llm_parsing import parse_llm_json, format_steering_block
-from config import CLAUDE_CODE_QA_LOOP_IDLE_TIMEOUT_SEC
+from utils.code_inventory import build_inventory, merge_inventories
+from utils.stage_context import StageCancelledError
+from config import CLAUDE_CODE_QA_LOOP_IDLE_TIMEOUT_SEC, CODE_ANALYSIS_TIMEOUT_SEC
 from utils.model_router import model_for
 
 logger = logging.getLogger(__name__)
@@ -15,7 +19,8 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 def _llm_json(system_prompt: str, user_content: str, model: str,
-              idle_timeout: int | None = None) -> dict | list:
+              idle_timeout: int | None = None,
+              hard_timeout: int | None = None) -> dict | list:
     content = call_llm(
         [
             {"role": "system", "content": system_prompt},
@@ -23,6 +28,7 @@ def _llm_json(system_prompt: str, user_content: str, model: str,
         ],
         model=model,
         idle_timeout=idle_timeout,
+        hard_timeout=hard_timeout,
         agent="qa",
     )
     try:
@@ -154,8 +160,29 @@ Rules:
 
 
 def analyze_code(task: dict, workspace_files: dict, model: str | None = None) -> dict:
-    context = {"task": task, "source_files": workspace_files}
-    return _llm_json(CODE_ANALYSIS_PROMPT, json.dumps(context), model or model_for("qa"))
+    """Inventory the workspace: Python by parsing, other languages by the model.
+
+    The model call is short-leashed and optional. The inventory only guides test
+    design, which also gets the source files, so a slow or failed call must not
+    cost the stage.
+    """
+    inventory, rest = build_inventory(workspace_files)
+    if not rest:
+        return inventory
+    context = {"task": task, "source_files": rest}
+    try:
+        analysis = _llm_json(CODE_ANALYSIS_PROMPT, json.dumps(context),
+                             model or model_for("qa"),
+                             hard_timeout=CODE_ANALYSIS_TIMEOUT_SEC)
+    except (LlmUsageLimitError, LlmAuthError, StageCancelledError):
+        raise
+    except Exception as e:  # noqa: BLE001 — degrade to what parsing found
+        logger.warning(f"Code analysis of {len(rest)} file(s) failed, "
+                       f"continuing without it: {e}")
+        return inventory
+    if not isinstance(analysis, dict):
+        return inventory
+    return merge_inventories(inventory, analysis)
 
 
 # ---------------------------------------------------------------------------
@@ -258,9 +285,12 @@ WORKFLOW:
 
 4. Read the output carefully. Check the actual exit code and pass/fail counts — do not assume the result.
 
-5. If a test fails, diagnose whether it is a test-side failure or an implementation failure:
+5. If a test fails, decide WHO is wrong — the test's mechanics, the test's EXPECTATION, or the implementation. The SPEC (acceptance criteria + edge cases, when given) and the TASK are the authority; the test cases you were handed are another model's reading of them and can be wrong.
    - FIX the test (and re-run, up to 5 times) if the failure is caused by: wrong import path, wrong assertion syntax, a mock that obscures the behavior under test, missing test dependency, or syntax error.
-   - RECORD as a genuine failure (do NOT fix) if the failure is caused by: the implementation returning the wrong value, panicking or throwing unexpectedly, violating a documented contract, or producing incorrect output. These are bugs in the code under test, not in the tests.
+   - FIX the test's EXPECTATION (not the code) if the test asserts something the spec/task contradicts or never asks for — e.g. it expects an exception where the spec says return an empty list, expects a value the spec defines differently, or pins a detail (exact message, ordering, rounding) the spec leaves open while the implementation does something the spec allows. Change the assertion to what the spec says (or drop the assertion if the spec is silent), re-run, and set "test_corrected" on that result to what you changed plus the spec/task text that justifies it, quoted. Correct code must never be sent back for a wrong test.
+   - RECORD as a genuine failure (do NOT fix) if the implementation contradicts the spec/task: wrong value, unexpected panic/throw, violating a stated contract or edge case, incorrect output. These are bugs in the code under test, not in the tests.
+   - Never weaken a test to make it pass: you may change an expectation only when you can quote spec/task text that says the implementation's behaviour is the required (or an allowed) one. If the spec backs the test, the code is wrong.
+   - If you are sure a test's expectation contradicts the spec but cannot get the test itself working, report it with status "failed", "failure_cause": "test", and the quote in "spec_reference". Every other failure is "failure_cause": "implementation".
    - Do NOT try the same fix twice. If a fix did not resolve the failure, re-read the error from scratch — there is a second root cause.
 
 6. If a test fails because the implementation is incorrect — record it as a genuine failure. Do NOT modify the implementation.
@@ -296,7 +326,10 @@ When finished, respond with STRICT JSON only (no markdown, no code fences):
       "command": "<test command that ran this test, or empty>",
       "stdout": "<relevant stdout, truncated to 500 chars>",
       "stderr": "<relevant stderr, truncated to 500 chars>",
-      "error": "<error message if status is error, else empty>"
+      "error": "<error message if status is error, else empty>",
+      "failure_cause": "implementation" | "test" | "",
+      "spec_reference": "<quoted spec/task text, when failure_cause is test or test_corrected is set>",
+      "test_corrected": "<what you changed in this test's expectation and why, or empty>"
     }
   ],
   "coverage": {
@@ -333,7 +366,7 @@ On setup failure (can't install deps or build the project):
 
 
 def _build_qa_context(task: dict, test_cases: list, code_analysis: dict,
-                      workspace: str) -> str:
+                      workspace: str, spec: dict | None = None) -> str:
     existing_files = _list_workspace_files(workspace)
     parts = [f"LOCAL WORKSPACE: {workspace}\n(Tool paths are relative to this directory: write 'foo.py', not 'workspace/<task>/foo.py' or the absolute path. Commands already run with this directory as cwd.)"]
 
@@ -345,6 +378,14 @@ def _build_qa_context(task: dict, test_cases: list, code_analysis: dict,
         parts.append("\nWORKSPACE FILES: (none)")
 
     parts.append(f"\nTASK: {task.get('description', '')}")
+
+    spec = spec or {}
+    if spec.get("acceptance_criteria") or spec.get("edge_cases"):
+        parts.append("\nSPEC (the authority when a test and the code disagree):")
+        for c in spec.get("acceptance_criteria") or []:
+            parts.append(f"  - criterion: {c}")
+        for e in spec.get("edge_cases") or []:
+            parts.append(f"  - edge case: {e}")
 
     if test_cases:
         parts.append(f"\nTEST CASES TO IMPLEMENT ({len(test_cases)} total):")
@@ -372,8 +413,9 @@ def _build_qa_context(task: dict, test_cases: list, code_analysis: dict,
 
 def run_qa_loop(task: dict, test_cases: list, code_analysis: dict,
                 workspace: str, runner,
-                progress_callback=None) -> dict:
-    user_content = _build_qa_context(task, test_cases, code_analysis, workspace)
+                progress_callback=None, spec: dict | None = None) -> dict:
+    user_content = _build_qa_context(task, test_cases, code_analysis, workspace,
+                                     spec=spec)
     messages = [
         {"role": "system", "content": QA_SYSTEM_PROMPT},
         {"role": "user", "content": user_content},

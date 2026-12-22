@@ -658,8 +658,8 @@ class PipelineExecutor:
         caller's ``except`` handler classifies as RETRY_ONCE_THEN_ABORT — so a
         wedged LLM call / tool loop becomes a routed failure instead of hanging
         the worker forever. On timeout the underlying thread is abandoned
-        (Python can't kill it); it terminates on its own once the inner call's
-        own timeouts fire. Budget 0 disables the cap.
+        (Python can't kill it) but flagged cancelled, which ends its LLM call
+        within seconds and refuses new ones. Budget 0 disables the cap.
         """
         budget = STAGE_WALLCLOCK_BUDGET_OVERRIDES.get(
             agent_name, STAGE_WALLCLOCK_BUDGET_SEC
@@ -684,7 +684,7 @@ class PipelineExecutor:
         except concurrent.futures.TimeoutError:
             # The thread cannot be killed. Flag it cancelled so workspace tools
             # refuse further reads/writes/commands from the abandoned attempt
-            # while the retry works in the same workspace.
+            # while the retry works in the same workspace, and its LLM calls stop.
             cancel_event.set()
             raise StageTimeoutError(
                 f"stage '{agent_name}' exceeded its {budget}s wall-clock budget"

@@ -33,9 +33,11 @@ class VerifierAgent:
         self._db = db
 
     def run(self, task: dict, acceptance_criteria: list = None,
-            qa_summary: dict = None, plan_steps: list = None) -> VerificationResult:
+            qa_summary: dict = None, plan_steps: list = None,
+            edge_cases: list = None) -> VerificationResult:
         task_id = task["task_id"]
-        acceptance_criteria = acceptance_criteria or []
+        acceptance_criteria = [str(c).strip() for c in (acceptance_criteria or [])
+                               if str(c).strip()]
         plan_steps = plan_steps or []
         qa_summary = qa_summary or {}
 
@@ -58,6 +60,15 @@ class VerifierAgent:
                     f"[{task_id}] verifier: no spec — derived "
                     f"{len(acceptance_criteria)} criteria from the task description"
                 )
+
+        # The spec's edge cases are requirements too (empty input, bad data,
+        # boundaries): check each as its own criterion so it gets the same
+        # traceability judgement and independent oracle, and an unhandled one
+        # sends the code back like any unmet criterion.
+        edge = self._edge_case_criteria(edge_cases, acceptance_criteria)
+        if edge:
+            logger.info(f"[{task_id}] verifier: adding {len(edge)} spec edge case(s)")
+            acceptance_criteria = acceptance_criteria + edge
 
         # Still nothing checkable → nothing to verify. Pass through rather than
         # block (e.g. a task whose description states no testable requirement).
@@ -113,6 +124,30 @@ class VerifierAgent:
             unmet_criteria=unmet,
             summary=summary,
         )
+
+    EDGE_PREFIX = "Edge case: "
+    MAX_EDGE_CASES = 10
+
+    @classmethod
+    def _edge_case_criteria(cls, edge_cases, existing: list) -> list:
+        """Spec edge cases as criteria, labelled so the verdict says which kind
+        failed. Accepts strings or dicts (a model sometimes emits
+        {"case": ..., "expected": ...}); skips blanks and ones already stated
+        verbatim as acceptance criteria."""
+        seen = {c.strip().lower() for c in existing}
+        out = []
+        for ec in edge_cases or []:
+            if isinstance(ec, dict):
+                text = " — ".join(str(v).strip() for v in ec.values() if str(v).strip())
+            else:
+                text = str(ec).strip()
+            if not text or text.lower() in seen:
+                continue
+            seen.add(text.lower())
+            out.append(cls.EDGE_PREFIX + text)
+            if len(out) >= cls.MAX_EDGE_CASES:
+                break
+        return out
 
     # ------------------------------------------------------------------ oracles
     def _run_oracles(self, task_id: str, workspace: str, specs: list) -> list:

@@ -10,6 +10,7 @@ starting point, and scored the same way:
 - seed/       optional starting repository (bug-fix / add-to-existing tasks)
 - hidden/     acceptance tests NEITHER system ever sees; they are copied in
               only after the system finishes, and run in the command sandbox
+- neither system can read this folder or earlier runs while it works
 - reference/  a known-good solution; the hidden tests are validated against it
               (tests/test_bench_tasks.py) and it fixes each task's test count
 
@@ -26,6 +27,8 @@ time, final status, and whether a human was needed (team: needs_input).
     python eval/bench_vs_claude_code.py                    # all tasks, both systems
     python eval/bench_vs_claude_code.py --only lru_cache   # one task
     python eval/bench_vs_claude_code.py --systems claude_code
+    python eval/bench_vs_claude_code.py --max-runs 1       # one piece, then stop
+    python eval/bench_vs_claude_code.py --resume latest --max-runs 1   # the next piece
 
 Writes eval/bench/runs/<timestamp>/{REPORT.md,results.json} and keeps each
 system's final workspace for inspection.
@@ -33,6 +36,7 @@ system's final workspace for inspection.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import shutil
@@ -122,6 +126,29 @@ def expected_total(task_id: str) -> int:
     return r["total"]
 
 
+# --------------------------------------------------------------------------- isolation
+def _unlock(mode: int = 0o755) -> None:
+    for d in (TASKS_DIR, RUNS_DIR):
+        if os.path.isdir(d):
+            os.chmod(d, mode)
+
+
+@contextlib.contextmanager
+def answers_locked():
+    """Make the task set and all earlier runs unreadable while a system works.
+
+    Both systems may read files outside their workspace, and they do: the
+    team's context scout once found the task folder, which also holds the
+    hidden tests and the reference solution. Workspaces live outside the repo
+    for the same reason.
+    """
+    _unlock(0o000)
+    try:
+        yield
+    finally:
+        _unlock()
+
+
 # --------------------------------------------------------------------------- systems
 def run_team(task: dict, ws: str, run_dir: str) -> dict:
     from db.schema import initialize_db
@@ -202,6 +229,19 @@ def _wait_for_reset() -> None:
         time.sleep(min(60, max(1, until - time.time())))
 
 
+def load_run(name: str) -> tuple[str, list[dict]]:
+    """An earlier run's folder and its valid results."""
+    if name == "latest":
+        name = max((d for d in os.listdir(RUNS_DIR)
+                    if os.path.isdir(os.path.join(RUNS_DIR, d))), default="")
+    run_dir = os.path.join(RUNS_DIR, os.path.basename(name.rstrip("/")))
+    if not name or not os.path.isdir(run_dir):
+        raise SystemExit(f"no such run: {name or 'latest'}")
+    path = os.path.join(run_dir, "results.json")
+    results = json.load(open(path)) if os.path.exists(path) else []
+    return run_dir, [r for r in results if not r.get("invalid")]
+
+
 # --------------------------------------------------------------------------- report
 def _report(results: list[dict], run_dir: str, model: str) -> str:
     def agg(system):
@@ -229,14 +269,14 @@ def _report(results: list[dict], run_dir: str, model: str) -> str:
                 f"| {system} | {a['fully_solved']}/{a['tasks']} | {a['tests_passed']}/{a['tests_total']} "
                 f"| ${a['cost']:.2f} | {a['wall']:.0f}s | {a['human']} |")
     lines += ["", "## Per task", "",
-              "| Task | Difficulty | System | Hidden tests | Status | Cost | Wall |",
-              "|---|---|---|---|---|---|---|"]
+              "| Task | Difficulty | System | Pipeline | Hidden tests | Status | Cost | Wall |",
+              "|---|---|---|---|---|---|---|---|"]
     for r in results:
         s = r["score"]
         mark = "⚠️ invalid (usage limit)" if r.get("invalid") else (
             "✅" if s["passed"] == r["expected"] else "❌")
         lines.append(
-            f"| {r['task']} | {r['difficulty']} | {r['system']} | {mark} {s['passed']}/{r['expected']} "
+            f"| {r['task']} | {r['difficulty']} | {r['system']} | {r['meta'].get('pipeline') or '—'} | {mark} {s['passed']}/{r['expected']} "
             f"| {r['meta']['status']} | ${r['meta']['cost_usd']:.2f} | {r['wall_s']:.0f}s |")
     failures = [r for r in results if r["score"]["passed"] != r["expected"]]
     if failures:
@@ -255,32 +295,50 @@ def main() -> int:
     ap.add_argument("--cc-timeout", type=int, default=1800)
     ap.add_argument("--limit-retries", type=int, default=1,
                     help="re-runs of a task after waiting out a usage limit")
+    ap.add_argument("--resume", metavar="RUN",
+                    help="continue an earlier run (its folder name, or 'latest'): "
+                         "finished task/system pairs are kept, the rest are run")
+    ap.add_argument("--max-runs", type=int, default=0,
+                    help="stop after this many task/system runs (0 = no limit); "
+                         "continue later with --resume")
     args = ap.parse_args()
 
+    _unlock()       # in case an earlier run was killed while they were locked
     import config
     model = config.CLAUDE_CODE_SMART_MODEL if hasattr(config, "CLAUDE_CODE_SMART_MODEL") else ""
     tasks = [json.load(open(os.path.join(TASKS_DIR, t, "task.json")))
              for t in sorted(os.listdir(TASKS_DIR))
              if os.path.isdir(os.path.join(TASKS_DIR, t)) and (not args.only or t in args.only)]
     systems = [s.strip() for s in args.systems.split(",") if s.strip()]
-    run_dir = os.path.join(RUNS_DIR, time.strftime("%Y%m%d-%H%M%S"))
-    os.makedirs(run_dir)
-    results = []
+    if args.resume:
+        run_dir, results = load_run(args.resume)
+    else:
+        run_dir, results = os.path.join(RUNS_DIR, time.strftime("%Y%m%d-%H%M%S")), []
+        os.makedirs(run_dir)
+    done = {(r["task"], r["system"]) for r in results}
+    runs = 0
     for task in tasks:
         expected = expected_total(task["id"])
         for system in systems:
+            if (task["id"], system) in done or (args.max_runs and runs >= args.max_runs):
+                continue
+            runs += 1
             for attempt in range(1, args.limit_retries + 2):
                 from utils import usage_pause
                 if usage_pause.is_paused():
                     _wait_for_reset()
                 wsdir = os.path.join(run_dir, task["id"], system + (f"_try{attempt}" if attempt > 1 else ""))
-                ws = _fresh_workspace(task["id"], wsdir)
+                # Outside the repo, so neither the answers nor this project's own
+                # CLAUDE.md are in a parent folder. Moved to run_dir afterwards.
+                scratch = os.path.realpath(tempfile.mkdtemp(prefix="work-"))
+                ws = _fresh_workspace(task["id"], os.path.join(scratch, task["id"]))
                 print(f"[bench] {task['id']} / {system} …", flush=True)
                 t0 = time.time()
                 started = time.time()
                 try:
-                    meta = (run_team(task, ws, run_dir) if system == "team" else
-                            run_claude_code(task, ws, run_dir, model, args.cc_budget, args.cc_timeout))
+                    with answers_locked():
+                        meta = (run_team(task, ws, scratch) if system == "team" else
+                                run_claude_code(task, ws, scratch, model, args.cc_budget, args.cc_timeout))
                 except Exception as e:  # noqa: BLE001 — a crash is a scored failure
                     meta = {"status": "crashed", "cost_usd": 0.0, "error": repr(e)[:500]}
                 wall = time.time() - t0
@@ -295,6 +353,9 @@ def main() -> int:
                 break
             score = run_hidden_tests(ws, os.path.join(TASKS_DIR, task["id"], "hidden"))
             score["total"] = max(score["total"], expected)
+            shutil.rmtree(wsdir, ignore_errors=True)    # left by an interrupted run
+            shutil.copytree(scratch, wsdir, symlinks=True)
+            shutil.rmtree(scratch, ignore_errors=True)
             results.append({"task": task["id"], "difficulty": task["difficulty"],
                             "system": system, "expected": expected, "score": score,
                             "meta": meta, "wall_s": round(wall, 1),

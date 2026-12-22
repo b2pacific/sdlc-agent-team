@@ -241,6 +241,26 @@ def _test_designer_inputs(task, stage_outputs, db=None):
     return {"task": task, "plan_steps": plan_steps}
 
 
+def _spec_lists(task, stage_outputs) -> tuple[list, list]:
+    """(acceptance_criteria, edge_cases) from the fresh PM output if this run
+    has one, else the spec persisted on the task (dict from get_task, or a raw
+    JSON string). Empty lists when the pipeline has no spec stage."""
+    pm_out = stage_outputs.get("pm")
+    if pm_out is not None and hasattr(pm_out, "acceptance_criteria"):
+        return (list(pm_out.acceptance_criteria or []),
+                list(getattr(pm_out, "edge_cases", None) or []))
+    spec = task.get("spec_json") if isinstance(task, dict) else None
+    if isinstance(spec, str):
+        try:
+            spec = json.loads(spec)
+        except Exception:
+            spec = None
+    if not isinstance(spec, dict):
+        return [], []
+    return (list(spec.get("acceptance_criteria") or []),
+            list(spec.get("edge_cases") or []))
+
+
 def _qa_inputs(task, stage_outputs, db=None):
     coding_result = stage_outputs.get("coding") or stage_outputs.get("planner")
     if coding_result is not None and hasattr(coding_result, "completed_steps"):
@@ -251,6 +271,13 @@ def _qa_inputs(task, stage_outputs, db=None):
         plan_steps = []
     designer_result = stage_outputs.get("test_designer")
     inputs = {"task": task, "plan_steps": plan_steps}
+    # The spec is what lets QA tell a wrong test from wrong code: without it, a
+    # test whose expectation contradicts the spec looks like a code bug and
+    # sends correct code back to coding.
+    acceptance, edge_cases = _spec_lists(task, stage_outputs)
+    if acceptance or edge_cases:
+        inputs["spec"] = {"acceptance_criteria": acceptance,
+                          "edge_cases": edge_cases}
     if designer_result is not None:
         inputs["test_cases"] = designer_result.test_cases
         inputs["code_analysis"] = designer_result.code_analysis
@@ -267,13 +294,9 @@ def _verifier_inputs(task, stage_outputs, db=None):
     from utils import memory_recall
     memory_recall.recall(task, "verifier", db)
 
-    # Acceptance criteria: fresh PM output if present, else the persisted spec.
-    acceptance = []
-    pm_out = stage_outputs.get("pm")
-    if pm_out is not None and hasattr(pm_out, "acceptance_criteria"):
-        acceptance = pm_out.acceptance_criteria
-    elif isinstance(task.get("spec_json"), dict):
-        acceptance = task["spec_json"].get("acceptance_criteria", []) or []
+    # Acceptance criteria + edge cases: fresh PM output if present, else the
+    # persisted spec.
+    acceptance, edge_cases = _spec_lists(task, stage_outputs)
 
     # QA summary: fresh QA output if present, else the latest persisted report.
     qa_summary: dict = {}
@@ -300,6 +323,7 @@ def _verifier_inputs(task, stage_outputs, db=None):
     return {
         "task": task,
         "acceptance_criteria": acceptance,
+        "edge_cases": edge_cases,
         "qa_summary": qa_summary,
         "plan_steps": plan_steps,
     }

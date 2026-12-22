@@ -46,14 +46,13 @@ Rules:
 
 
 def analyze_outcomes(tasks: list, builds: list, reviews: list,
-                     qa_reports: list, debug_reports: list,
+                     qa_reports: list,
                      existing_memories: list = None) -> dict:
     user_content = json.dumps({
         "tasks": tasks,
         "builds": builds,
         "reviews": reviews,
         "qa_reports": qa_reports,
-        "debug_reports": debug_reports,
         "existing_patterns": existing_memories or [],
     }, default=str)
 

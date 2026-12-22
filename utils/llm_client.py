@@ -10,6 +10,8 @@ from typing import Any
 
 from openai import OpenAI
 
+from utils.stage_context import StageCancelledError, is_cancelled, raise_if_cancelled
+
 # ---------------------------------------------------------------------------
 # Per-task cost accumulator
 #
@@ -333,6 +335,17 @@ def _run_sync(coro):
 # Claude Agent SDK backend — stream consumer
 # ---------------------------------------------------------------------------
 
+# How often a running call checks whether its stage was cancelled.
+_CANCEL_POLL_SEC = 1.0
+
+
+async def _expire_when_cancelled(deadline: asyncio.Timeout) -> None:
+    """Expire *deadline* as soon as the stage making this call is cancelled."""
+    while not is_cancelled():
+        await asyncio.sleep(_CANCEL_POLL_SEC)
+    deadline.reschedule(asyncio.get_running_loop().time())
+
+
 async def _collect_final_text(stream, hard_timeout: int, idle_timeout: int,
                               first_message_timeout: int) -> str:
     """Drain the SDK message stream and return the final assistant text.
@@ -371,9 +384,11 @@ async def _collect_final_text(stream, hard_timeout: int, idle_timeout: int,
     )
 
     loop = asyncio.get_running_loop()
+    cancel_watch = None
 
     try:
         async with asyncio.timeout(hard_timeout) as hard_handle:
+            cancel_watch = asyncio.create_task(_expire_when_cancelled(hard_handle))
             # Inner deadline starts as the warmup window (time-to-first-message),
             # then is rescheduled to the tighter idle window once the stream is
             # flowing. Same handle, two phases.
@@ -454,6 +469,9 @@ async def _collect_final_text(stream, hard_timeout: int, idle_timeout: int,
         # Determine which deadline fired.
         elapsed = time.monotonic() - t0
         salvaged = final_text or last_assistant_text
+        if is_cancelled():
+            logger.info(f"{prefix}sdk:cancelled elapsed={elapsed:.1f}s (stage timed out)")
+            raise StageCancelledError("LLM call stopped: its stage was cancelled") from exc
         if hard_handle.expired():
             raise LlmTimeoutError(
                 f"hard timeout {hard_timeout}s expired after {elapsed:.1f}s; "
@@ -496,6 +514,8 @@ async def _collect_final_text(stream, hard_timeout: int, idle_timeout: int,
             raise
 
     finally:
+        if cancel_watch is not None:
+            cancel_watch.cancel()
         aclose = getattr(stream, "aclose", None)
         if aclose is not None:
             try:
@@ -549,7 +569,7 @@ def check_result_text(result: str, sdk_error: str = "") -> str:
 # ---------------------------------------------------------------------------
 
 async def _sdk_call(prompt: str, system_prompt: str, model: str, idle_timeout: int | None = None,
-                    agent: str | None = None) -> str:
+                    agent: str | None = None, hard_timeout: int | None = None) -> str:
     from claude_agent_sdk import query, ClaudeAgentOptions
 
     role = current_agent.get() or ""
@@ -592,7 +612,7 @@ async def _sdk_call(prompt: str, system_prompt: str, model: str, idle_timeout: i
     try:
         result = await _collect_final_text(
             query(prompt=_streaming_prompt(), options=options),
-            hard_timeout=CLAUDE_CODE_HARD_TIMEOUT_SEC,
+            hard_timeout=hard_timeout or CLAUDE_CODE_HARD_TIMEOUT_SEC,
             idle_timeout=idle_timeout if idle_timeout is not None else CLAUDE_CODE_IDLE_TIMEOUT_SEC,
             first_message_timeout=CLAUDE_CODE_FIRST_MESSAGE_TIMEOUT_SEC,
         )
@@ -836,7 +856,7 @@ async def _sdk_run_with_tools(
 # ---------------------------------------------------------------------------
 
 def call_llm(messages: list, model: str = SMART_MODEL, idle_timeout: int | None = None,
-             agent: str | None = None) -> str:
+             agent: str | None = None, hard_timeout: int | None = None) -> str:
     """Simple single-turn LLM call (no tool use). Respects USE_CLAUDE_CODE flag.
 
     The caller-supplied ``model`` is honored on both backends; under the SDK
@@ -845,13 +865,21 @@ def call_llm(messages: list, model: str = SMART_MODEL, idle_timeout: int | None 
     ``agent`` is the calling agent's registered name (e.g. ``"synthesis"``).
     When provided, tier defaults (budget, turns, effort) are looked up from
     ``AGENT_TIERS`` directly rather than being inferred from the model string.
+
+    ``hard_timeout`` (seconds) caps this call below the default limit.
     """
+    raise_if_cancelled()
     if USE_CLAUDE_CODE:
         system_prompt, prompt = _split_system_and_turns(messages)
         with _SDK_CALL_SEMAPHORE:
+            raise_if_cancelled()    # may have waited a long time for a slot
             return _run_sync(_sdk_call(prompt, system_prompt, model,
-                                       idle_timeout=idle_timeout, agent=agent))
-    response = client.chat.completions.create(model=model, messages=messages)
+                                       idle_timeout=idle_timeout, agent=agent,
+                                       hard_timeout=hard_timeout))
+    response = client.chat.completions.create(
+        model=model, messages=messages,
+        **({"timeout": hard_timeout} if hard_timeout else {}),
+    )
     if response.usage:
         _accum_tokens(response.usage.prompt_tokens, response.usage.completion_tokens)
     return response.choices[0].message.content
@@ -882,6 +910,7 @@ def run_with_tools(
     ``opts_override`` merges on top of the tier defaults. Use it for agents
     that legitimately exceed their tier defaults (e.g. coding/qa at 120 calls).
     """
+    raise_if_cancelled()
     if USE_CLAUDE_CODE:
         system_prompt, prompt = _split_system_and_turns(messages)
         return _run_sync(
@@ -908,6 +937,7 @@ def run_with_tools(
 
     tool_turns = 0
     while True:
+        raise_if_cancelled()
         force_final = tool_turns >= max_turns
         if force_final:
             logger.warning(
