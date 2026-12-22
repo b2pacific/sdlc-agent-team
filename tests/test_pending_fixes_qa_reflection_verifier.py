@@ -135,8 +135,7 @@ class TestVerifierEdgeCases:
             ], "oracles": [], "summary": ""}
 
         monkeypatch.setattr(mod, "verify", fake_verify)
-        monkeypatch.setattr(mod, "read_workspace_files", lambda ws, include_tests=False: {})
-        monkeypatch.setattr(mod, "filter_workspace_to_plan", lambda f, s: {})
+        monkeypatch.setattr(mod, "read_task_files", lambda task, include_tests=False: {})
         res = VerifierAgent().run(
             {"task_id": "t", "workspace_path": str(tmp_path)},
             acceptance_criteria=["returns sum"],
@@ -166,8 +165,7 @@ class TestVerifierEdgeCases:
         monkeypatch.setattr(mod, "verify", lambda task, c, *a, **k: {
             "criteria": [{"criterion": c[0], "status": "satisfied"}],
             "oracles": [], "summary": ""})
-        monkeypatch.setattr(mod, "read_workspace_files", lambda ws, include_tests=False: {})
-        monkeypatch.setattr(mod, "filter_workspace_to_plan", lambda f, s: {})
+        monkeypatch.setattr(mod, "read_task_files", lambda task, include_tests=False: {})
         res = VerifierAgent().run({"task_id": "t", "workspace_path": str(tmp_path)},
                                   acceptance_criteria=[], edge_cases=["empty"])
         assert res.criteria[0]["criterion"] == "Edge case: empty"

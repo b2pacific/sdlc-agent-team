@@ -5,7 +5,7 @@ from utils.workspace import resolve_task_workspace
 from utils.result_types import QAResult
 from agents.qa.llm import run_qa_loop
 from agents.coding.git_manager import commit_changes
-from utils.workspace_tools import WorkspaceToolRunner
+from utils.workspace_tools import WorkspaceToolRunner, clip_output
 
 logger = logging.getLogger(__name__)
 
@@ -27,7 +27,8 @@ class QAAgent:
             code_analysis: dict = None,
             context: dict = None,
             progress_callback=None,
-            spec: dict = None) -> QAResult:
+            spec: dict = None,
+            previous_report: dict = None) -> QAResult:
         task_id = task["task_id"]
         logger.info(f"Running QA for {task_id}")
 
@@ -53,13 +54,14 @@ class QAAgent:
 
         workspace, _ = resolve_task_workspace(task)
         runner = WorkspaceToolRunner(workspace)
+        retest = {"previous_report": previous_report} if previous_report else {}
 
         if progress_callback:
             progress_callback("🧪 QA: starting test loop")
 
         result = retry(lambda: run_qa_loop(
             task, test_cases, code_analysis, workspace, runner,
-            progress_callback=progress_callback, spec=spec,
+            progress_callback=progress_callback, spec=spec, **retest,
         ))
 
         status = result.get("overall_status", "failed")
@@ -129,20 +131,24 @@ def settle_wrong_tests(status: str, summary: str, results: list) -> tuple[str, s
 
 
 def format_qa_feedback(qa_result: QAResult) -> str:
-    failures = [r for r in qa_result.results if r.get("status") in ("failed", "error")]
+    lines = [f"QA FAILED: {qa_result.summary}"]
+    failures = [r for r in qa_result.results
+                if isinstance(r, dict) and r.get("status") in ("failed", "error")]
     if not failures:
-        return "Tests failed (no details captured)."
-
-    lines = [f"Test strategy: {qa_result.test_strategy}", ""]
-    for f in failures:
-        cmd = f.get("command", f.get("name", "unknown test"))
-        lines.append(f"FAILED: {cmd}")
-        if f.get("stdout"):
-            lines.append(f"  stdout: {f['stdout'].strip()[:500]}")
-        if f.get("stderr"):
-            lines.append(f"  stderr: {f['stderr'].strip()[:500]}")
-        if f.get("error"):
-            lines.append(f"  error: {f['error'][:500]}")
+        lines.append("No details of the failing tests were captured. Run the test suite.")
+    for f in failures[:8]:
+        name = " ".join(str(f[k]) for k in ("test_id", "name") if f.get(k))
+        lines.append(f"\nFAILED: {name or 'unnamed test'}")
+        if f.get("command"):
+            lines.append(f"  command: {f['command']}")
+        for key in ("error", "stdout", "stderr", "spec_reference"):
+            if f.get(key):
+                lines.append(f"  {key}: {clip_output(str(f[key]).strip(), 500)}")
+    if len(failures) > 8:
+        lines.append(f"\n... and {len(failures) - 8} more failing test(s)")
+    if failures:
+        lines.append("\nA failing test may itself be wrong. The task description decides: "
+                     "if the test contradicts it, fix the test, not the code.")
 
     coverage = qa_result.coverage
     if coverage and coverage.get("summary"):

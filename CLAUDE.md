@@ -85,7 +85,7 @@ A task can pin its routing by including a `Pipeline type: <name>` line anywhere 
 Agents have restricted read/write/trigger permissions (`utils/capabilities.py`). Tool access is derived from them (`utils/tool_groups.py`). Workspace tools are gated per agent by `WorkspaceToolRunner` (`utils/workspace_tools.py:workspace_tools_for`):
 
 - `read_workspace_file` needs `workspace` in can_read
-- `write_workspace_file` needs `workspace` in can_write
+- `write_workspace_file` / `edit_workspace_file` (replace exact text in place) need `workspace` in can_write
 - `run_workspace_command` / `run_command` (a full shell) need the `shell_exec` capability. Reading the workspace never implies running commands.
 
 | Agent | Can Read | Can Write | Shell (`shell_exec`) |
@@ -115,6 +115,10 @@ Each pipeline stage has optional `on_failure` (jump-back target) and `max_retrie
 - Reviewer rejection (critical/major findings) → back to Coding (up to `MAX_REPLAN_ATTEMPTS`)
 - QA failure → back to Coding (up to `MAX_DEBUG_ATTEMPTS`)
 - Verifier `unmet` → back to Coding (up to `VERIFIER_MAX_RETRIES`)
+
+A rejection always carries its reasons: `_handle_failure` stores `format_qa_feedback` / `format_verifier_feedback` (failing tests, unmet criteria, oracle output) in `last_error`, which the Coding agent sees on the retry.
+
+`preserve_outputs` on a stage names upstream stages whose output is kept **and not run again** on the way back from its `on_failure` jump (`PipelineContext.reuse`). Only list stages whose output doesn't depend on the changed code: `test_designer`, never `qa`. QA re-runs after every fix, with its previous report, and reuses its existing test files.
 
 When a stage runs out of retries the task escalates to `needs_input` (see **Self-Reliability**).
 
@@ -228,6 +232,7 @@ These step types come from the old Planner/Builder plan format. The Coding agent
 | `SELF_MONITOR_WINDOW` | `20` | Recent terminal tasks scored for the rolling success rate |
 | `SELF_MONITOR_MIN_SUCCESS_RATE` | `0.6` | Below this (with ≥ `SELF_MONITOR_MIN_SAMPLE` samples) fires a health alert |
 | `SELF_MONITOR_STUCK_THRESHOLD` | `3` | Stuck-task count that trips a health alert |
+| `RELATED_CONTEXT_MAX_CHARS` | `60000` | Unchanged files sent to test design and the verifier as context, next to the task's changed files (always sent; found with git, `utils/workspace.py:read_task_files`) |
 | `CODE_ANALYSIS_TIMEOUT_SEC` | `120` | Cap on test design's optional model call that inventories non-Python files; on timeout it continues without it |
 | `QA_COMMAND_TIMEOUT` | `120` | Seconds before a QA test/command step is killed (prevents indefinite hang) |
 | `WORKER_THREADS` | `4` | Thread pool size for concurrent task pipelines |
@@ -333,6 +338,7 @@ Agents run shell commands on the host, so every agent-chosen command is constrai
 | `db/manager.py` | All DB read/write operations for all tables |
 | `utils/result_types.py` | Pydantic models for all agent outputs |
 | `utils/llm_client.py` | Shared OpenAI client + `run_with_tools()` |
+| `utils/llm_pricing.py` | Token prices, to estimate calls that died before reporting their cost |
 | `utils/tool_runner.py` | Tool definitions + execution: GitHub, URL, RSS, YouTube |
 | `utils/capabilities.py` | Capability matrix for all agents |
 | `utils/contracts.py` | `filter_context()` — strips context keys agents are not permitted to receive |
@@ -404,6 +410,8 @@ Five capabilities let the team run a single task end-to-end — gathering its ow
 
 ### 1. Governor (always on) — the safety floor
 - **Tool-loop cap**: the raw OpenAI `run_with_tools` loop is bounded by a per-tier `MAX_TOOL_TURNS_*`; on cap-hit it drops tools and forces a final answer (the SDK path already enforces its own `max_turns`).
+- **Usage by stage**: tokens (cache reads and writes included) and cost per agent are saved as `usage_by_stage` in the task metadata and `outputs/<task>.json`. A call killed before it reports its cost is estimated from the messages that arrived (`utils/llm_pricing.py`), a lower bound.
+- **Per-call cap**: a call may spend at most what the task has left under its ceiling (minimum $0.25), so one long loop can't overshoot it.
 - **Cost ceiling**: `pipeline_executor` checks `get_task_cost()` before each stage against `TASK_COST_CEILING_USD` and escalates (parks in `needs_input`) rather than overspending. Enforced on the SDK backend (which reports cost); the OpenAI path relies on the turn cap.
 - **Gather-before-you-ask**: the `ask_user` tool description, the escalation prompt, and the coding/evidence prompts require agents to exhaust local → GitHub → web discovery first, and to escalate only human-owned decisions (scope, credentials, irreversible actions) — never factual gaps.
 

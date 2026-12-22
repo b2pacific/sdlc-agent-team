@@ -3,7 +3,7 @@ import os
 import re
 import subprocess
 
-from config import BASE_DIR, WORKSPACE_DIR
+from config import BASE_DIR, RELATED_CONTEXT_MAX_CHARS, WORKSPACE_DIR
 
 _MAX_FILE_BYTES = 50_000
 _MAX_TOTAL_BYTES = 400_000  # safety-net aggregate cap across all files
@@ -205,14 +205,79 @@ def filter_workspace_to_plan(workspace_files: dict, plan_steps) -> dict:
 
 
 def git_touched_files(workspace: str, base_commit: str) -> set[str]:
-    """Return relative paths of files changed since base_commit via git diff."""
-    res = subprocess.run(
-        ["git", "diff", "--name-only", base_commit],
-        cwd=workspace, capture_output=True, text=True,
-    )
-    if res.returncode != 0:
+    """Workspace-relative paths changed since *base_commit*, new files included.
+
+    Empty when git can't answer (no repo, unknown commit)."""
+    from utils.safe_env import trusted_git_env
+    touched: set[str] = set()
+    for args in (
+        ["diff", "--name-only", "--relative", "--no-ext-diff", "-z", base_commit],
+        ["ls-files", "--others", "--exclude-standard", "-z"],
+    ):
+        try:
+            res = subprocess.run(["git", *args], cwd=workspace, capture_output=True,
+                                 text=True, timeout=30, env=trusted_git_env())
+        except (subprocess.TimeoutExpired, OSError):
+            return set()
+        if res.returncode != 0:
+            return set()
+        touched.update(p for p in res.stdout.split("\0") if p)
+    return touched
+
+
+def task_touched_files(task: dict) -> set[str]:
+    """Files the agents changed for *task*. Empty when there is no baseline."""
+    base = task.get("original_commit") if isinstance(task, dict) else None
+    if not base:
         return set()
-    return {p.strip() for p in res.stdout.splitlines() if p.strip()}
+    return git_touched_files(resolve_task_workspace(task)[0], base)
+
+
+def _is_test_file(path: str) -> bool:
+    name = os.path.basename(path)
+    return name.startswith(_TEST_PREFIXES) or name.endswith(_TEST_SUFFIXES)
+
+
+def read_task_files(task: dict, include_tests: bool = False) -> dict:
+    """The files a one-shot stage needs for *task*: what changed, plus context.
+
+    Every changed file comes first. Unchanged files fill up to
+    RELATED_CONTEXT_MAX_CHARS, nearest the changes and smallest first, so a
+    small project is still sent whole while a large repo isn't. With no known
+    changes (testing existing code) this is read_workspace_files.
+    """
+    workspace, _ = resolve_task_workspace(task)
+    touched = task_touched_files(task)
+    if not include_tests:
+        touched = {p for p in touched if not _is_test_file(p)}
+    changed: dict[str, str] = {}
+    total = 0
+    for path in sorted(touched):
+        if any(part in _SKIP_DIRS or part.startswith(".") for part in path.split("/")):
+            continue
+        try:
+            with open(os.path.join(workspace, path), errors="replace") as f:
+                content = f.read(_MAX_FILE_BYTES)
+        except OSError:
+            continue        # deleted, or not a regular file
+        if total + len(content) > _MAX_TOTAL_BYTES:
+            break
+        changed[path] = content
+        total += len(content)
+    everything = read_workspace_files(workspace, include_tests=include_tests)
+    if not changed:
+        return everything
+    near = {os.path.dirname(p) for p in changed}
+    others = sorted(
+        ((p, c) for p, c in everything.items() if p not in changed),
+        key=lambda item: (os.path.dirname(item[0]) not in near, len(item[1]), item[0]),
+    )
+    room = min(RELATED_CONTEXT_MAX_CHARS, _MAX_TOTAL_BYTES - total)
+    for path, content in others:
+        if len(content) <= room:
+            changed[path] = content
+            room -= len(content)
+    return changed
 
 
 def read_workspace_files(workspace, include_tests=False):

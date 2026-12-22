@@ -301,8 +301,9 @@ WORKFLOW:
 8. Emit your final verdict as strict JSON.
 
 TOOLS:
-- read_workspace_file(path): Read any file in the workspace.
+- read_workspace_file(path, start_line): Read any file in the workspace.
 - write_workspace_file(path, content): Create or overwrite a file. Use this ONLY for test files.
+- edit_workspace_file(path, old_text, new_text): Change part of an existing file. Use this ONLY for test files.
 - run_workspace_command(command): Read-only commands — ls, find, cat, grep, head.
 - run_command(command): Execute commands with side effects — package installs, builds, test runners.
 
@@ -366,7 +367,8 @@ On setup failure (can't install deps or build the project):
 
 
 def _build_qa_context(task: dict, test_cases: list, code_analysis: dict,
-                      workspace: str, spec: dict | None = None) -> str:
+                      workspace: str, spec: dict | None = None,
+                      previous_report: dict | None = None) -> str:
     existing_files = _list_workspace_files(workspace)
     parts = [f"LOCAL WORKSPACE: {workspace}\n(Tool paths are relative to this directory: write 'foo.py', not 'workspace/<task>/foo.py' or the absolute path. Commands already run with this directory as cwd.)"]
 
@@ -386,6 +388,21 @@ def _build_qa_context(task: dict, test_cases: list, code_analysis: dict,
             parts.append(f"  - criterion: {c}")
         for e in spec.get("edge_cases") or []:
             parts.append(f"  - edge case: {e}")
+
+    if previous_report:
+        results = [r for r in previous_report.get("results") or [] if isinstance(r, dict)]
+        parts.append(
+            "\nRE-TEST ROUND: the code was changed after your previous report: "
+            f"{previous_report.get('summary', '')}\n"
+            "Your tests for the cases below should still be in the workspace. If they "
+            "are, run them again and fix or extend them in place: do NOT write another "
+            "test file for the same cases.")
+        for cmd in list(dict.fromkeys(r["command"] for r in results if r.get("command")))[:5]:
+            parts.append(f"  previous command: {cmd}")
+        for r in results:
+            if r.get("status") in ("failed", "error"):
+                parts.append(f"  failed before: {r.get('test_id', '')} {r.get('name', '')}: "
+                             f"{str(r.get('error', ''))[:300]}")
 
     if test_cases:
         parts.append(f"\nTEST CASES TO IMPLEMENT ({len(test_cases)} total):")
@@ -413,9 +430,10 @@ def _build_qa_context(task: dict, test_cases: list, code_analysis: dict,
 
 def run_qa_loop(task: dict, test_cases: list, code_analysis: dict,
                 workspace: str, runner,
-                progress_callback=None, spec: dict | None = None) -> dict:
+                progress_callback=None, spec: dict | None = None,
+                previous_report: dict | None = None) -> dict:
     user_content = _build_qa_context(task, test_cases, code_analysis, workspace,
-                                     spec=spec)
+                                     spec=spec, previous_report=previous_report)
     messages = [
         {"role": "system", "content": QA_SYSTEM_PROMPT},
         {"role": "user", "content": user_content},

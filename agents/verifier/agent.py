@@ -19,10 +19,8 @@ from utils.retry import retry
 from utils.result_types import VerificationResult
 from utils.model_router import model_for
 from utils.step_executor import run_shell
-from utils.workspace import (
-    read_workspace_files, filter_workspace_to_plan, resolve_task_workspace,
-    _TEST_PREFIXES, _TEST_SUFFIXES,
-)
+from utils.workspace import read_task_files, resolve_task_workspace
+from utils.workspace_tools import clip_output
 from agents.verifier.llm import verify, derive_acceptance_criteria
 
 logger = logging.getLogger(__name__)
@@ -81,17 +79,11 @@ class VerifierAgent:
 
         workspace, _ = resolve_task_workspace(task)
         # Include delivered test files: the verifier must SEE the QA-authored
-        # test module to trace "tests are included" criteria. The plan-filter
-        # keeps the map focused on implementation files, so union the test files
-        # (which are never coding-plan steps) back in explicitly. Without this the
+        # test module to trace "tests are included" criteria. Without this the
         # verifier is structurally blind to tests and marks them "unmet" while its
-        # own oracle for the same criterion passes.
-        all_files = read_workspace_files(workspace, include_tests=True)
-        workspace_files = filter_workspace_to_plan(all_files, plan_steps)
-        for _p, _c in all_files.items():
-            _base = os.path.basename(_p)
-            if _base.startswith(_TEST_PREFIXES) or _base.endswith(_TEST_SUFFIXES):
-                workspace_files.setdefault(_p, _c)
+        # own oracle for the same criterion passes. Tests written for this task
+        # count as changed files, so they are always in.
+        workspace_files = read_task_files(task, include_tests=True)
 
         logger.info(f"[{task_id}] verifier: checking {len(acceptance_criteria)} criteria")
         parsed = retry(lambda: verify(
@@ -205,7 +197,10 @@ class VerifierAgent:
                     "criterion": criterion, "feasible": True, "executed": True,
                     "passed": res.ok, "run_command": res.command,
                     "skip_reason": "",
-                    "output": (res.output or "")[:1500],
+                    # Both streams: a test runner reports failures on stdout,
+                    # which res.output hides as soon as stderr has a warning.
+                    "output": clip_output(
+                        "\n".join(s for s in (res.stdout, res.stderr) if s), 1500),
                 })
                 logger.info(
                     f"[{task_id}] oracle '{path}' → "
@@ -287,3 +282,24 @@ class VerifierAgent:
         if not (dest == ws or dest.startswith(ws + os.sep)):
             return None
         return dest
+
+
+def format_verifier_feedback(result: VerificationResult) -> str:
+    """What the coding agent needs to fix an ``unmet`` verdict."""
+    reasons = {c.get("criterion"): c.get("reason", "") for c in result.criteria
+               if isinstance(c, dict)}
+    lines = ["VERIFICATION FAILED: these requirements are not met."]
+    for criterion in result.unmet_criteria[:8]:
+        lines.append(f"\nUNMET: {criterion}")
+        if reasons.get(criterion):
+            lines.append(f"  reason: {reasons[criterion][:400]}")
+        for o in result.oracles:
+            if (o.get("criterion") == criterion and o.get("executed")
+                    and o.get("passed") is False):
+                lines.append("  independent test output: "
+                             + clip_output((o.get("output") or "").strip(), 900))
+    if len(result.unmet_criteria) > 8:
+        lines.append(f"\n... and {len(result.unmet_criteria) - 8} more")
+    lines.append("\nThe independent test may itself be wrong. The task description "
+                 "decides: don't break correct code to satisfy a wrong test.")
+    return "\n".join(lines)

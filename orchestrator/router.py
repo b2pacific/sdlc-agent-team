@@ -98,7 +98,7 @@ PIPELINE_TEMPLATES: dict[str, PipelineDefinition] = {
                 failure_predicate="verifier_unmet",
                 on_failure="coding",
                 max_retries=VERIFIER_MAX_RETRIES,
-                preserve_outputs=["test_designer", "qa"],
+                preserve_outputs=["test_designer"],   # QA re-tests the fix
             ),
             _deliver_stage(),
         ],
@@ -224,7 +224,7 @@ PIPELINE_TEMPLATES: dict[str, PipelineDefinition] = {
                 failure_predicate="verifier_unmet",
                 on_failure="coding",
                 max_retries=VERIFIER_MAX_RETRIES,
-                preserve_outputs=["test_designer", "qa"],
+                preserve_outputs=["test_designer"],   # QA re-tests the fix
             ),
             _deliver_stage(),
         ],

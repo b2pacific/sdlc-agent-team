@@ -278,6 +278,13 @@ def _qa_inputs(task, stage_outputs, db=None):
     if acceptance or edge_cases:
         inputs["spec"] = {"acceptance_criteria": acceptance,
                           "edge_cases": edge_cases}
+    # After a fix, QA re-runs the tests it already wrote instead of writing the
+    # same cases into yet another file.
+    if db is not None and task.get("retry_count", 0) > 0:
+        report = db.get_latest_qa_report(task["task_id"])
+        if report:
+            inputs["previous_report"] = {"summary": report.get("summary", ""),
+                                         "results": report.get("results") or []}
     if designer_result is not None:
         inputs["test_cases"] = designer_result.test_cases
         inputs["code_analysis"] = designer_result.code_analysis

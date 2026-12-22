@@ -26,6 +26,7 @@ TOOL_GROUPS: dict[str, list[str]] = {
     ],
     "workspace_write": [
         "write_workspace_file",
+        "edit_workspace_file",
     ],
     "workspace_exec": [
         "run_workspace_command",

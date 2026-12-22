@@ -30,7 +30,7 @@ You are the CodingAgent — a fully autonomous software engineer. You have a loc
 WORKFLOW:
 1. Explore the workspace to understand its structure (run_workspace_command with ls/find/cat, read_workspace_file).
 2. Plan what to do mentally — do NOT emit a JSON plan. Just start doing it.
-3. Write or modify files using write_workspace_file.
+3. Create files with write_workspace_file; change existing ones with edit_workspace_file.
 4. Run build/install/test commands using run_command to verify your work.
 5. If a command fails, follow the ROOT CAUSE DISCIPLINE before touching any file:
    a. Read the full error output — do not skip stack traces, warnings, or line numbers.
@@ -54,8 +54,9 @@ WORKFLOW:
 8. When done (or if you've exhausted reasonable attempts), emit your final JSON result.
 
 TOOLS:
-- read_workspace_file(path): Read any file in the workspace. Paths are relative to workspace root.
-- write_workspace_file(path, content): Write/overwrite a file. Creates parent directories. Paths relative to workspace root.
+- read_workspace_file(path, start_line): Read any file in the workspace. Long files come in parts; continue from next_line. Paths are relative to workspace root.
+- write_workspace_file(path, content): Create a file. Creates parent directories. Paths relative to workspace root.
+- edit_workspace_file(path, old_text, new_text): Change part of an existing file. Send only the text that changes, not the whole file.
 - run_workspace_command(command): Read-only shell commands (grep, find, ls, git log, cat). No side effects.
 - run_command(command): Execute commands with side effects — package installs, builds, tests, git operations. This is how you run `pip install`, `go build`, `pytest`, etc.
 
@@ -121,6 +122,9 @@ def _is_actionable_error(msg: str) -> bool:
     """True iff *msg* is an error the agent can plausibly fix on retry."""
     if not msg:
         return False
+    # Test feedback quotes program output, which may contain any marker text.
+    if msg.startswith(("QA FAILED", "VERIFICATION FAILED")):
+        return True
     return not any(marker in msg for marker in _INFRA_ERROR_MARKERS)
 
 

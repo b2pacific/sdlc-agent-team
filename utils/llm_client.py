@@ -24,12 +24,17 @@ from utils.stage_context import StageCancelledError, is_cancelled, raise_if_canc
 # ---------------------------------------------------------------------------
 
 class _CostBucket:
-    __slots__ = ("input_tokens", "output_tokens", "cost_usd", "lock")
+    __slots__ = ("input_tokens", "output_tokens", "cache_read_tokens",
+                 "cache_write_tokens", "cost_usd", "by_stage", "budget_usd", "lock")
 
-    def __init__(self):
+    def __init__(self, budget_usd: float | None = None):
         self.input_tokens = 0
         self.output_tokens = 0
+        self.cache_read_tokens = 0
+        self.cache_write_tokens = 0
         self.cost_usd = 0.0
+        self.by_stage: dict[str, dict] = {}   # agent name -> token/cost totals
+        self.budget_usd = budget_usd          # what this run may spend; None = no limit
         self.lock = threading.Lock()
 
 
@@ -38,11 +43,32 @@ _task_cost: contextvars.ContextVar["_CostBucket | None"] = contextvars.ContextVa
 )
 
 
-def reset_task_cost() -> None:
-    _task_cost.set(_CostBucket())
+def reset_task_cost(budget_usd: float | None = None) -> None:
+    """Start a fresh bucket. *budget_usd* is what this run may still spend."""
+    _task_cost.set(_CostBucket(budget_usd))
 
 
-def _accum_tokens(input_tok: int, output_tok: int, cost: float | None = None) -> None:
+# A call made when the budget is (nearly) gone still gets this much: the
+# escalation that asks a human for more budget is itself an LLM call.
+_MIN_CALL_BUDGET_USD = 0.25
+
+
+def _call_budget(tier_budget: float) -> float:
+    """Per-call cap: the tier's cap, or what is left of the task's if lower.
+
+    The task ceiling is only checked between stages, so without this one long
+    tool loop could overshoot it by the whole per-call cap.
+    """
+    bucket = _task_cost.get()
+    if bucket is None or bucket.budget_usd is None:
+        return tier_budget
+    with bucket.lock:
+        left = bucket.budget_usd - bucket.cost_usd
+    return min(tier_budget, max(left, _MIN_CALL_BUDGET_USD))
+
+
+def _accum_tokens(input_tok: int, output_tok: int, cost: float | None = None,
+                  cache_read: int = 0, cache_write: int = 0) -> None:
     bucket = _task_cost.get()
     if bucket is None:
         bucket = _CostBucket()
@@ -50,18 +76,70 @@ def _accum_tokens(input_tok: int, output_tok: int, cost: float | None = None) ->
     with bucket.lock:
         bucket.input_tokens += input_tok or 0
         bucket.output_tokens += output_tok or 0
+        bucket.cache_read_tokens += cache_read or 0
+        bucket.cache_write_tokens += cache_write or 0
         if cost:
             bucket.cost_usd += cost
+        stage = bucket.by_stage.setdefault(current_agent.get() or "other", {
+            "calls": 0, "input_tokens": 0, "output_tokens": 0,
+            "cache_read_tokens": 0, "cache_write_tokens": 0, "cost_usd": 0.0,
+        })
+        stage["calls"] += 1
+        stage["input_tokens"] += input_tok or 0
+        stage["output_tokens"] += output_tok or 0
+        stage["cache_read_tokens"] += cache_read or 0
+        stage["cache_write_tokens"] += cache_write or 0
+        stage["cost_usd"] += cost or 0.0
+
+
+def get_stage_usage() -> dict[str, dict]:
+    """Token and cost totals per agent since reset_task_cost()."""
+    bucket = _task_cost.get()
+    if bucket is None:
+        return {}
+    with bucket.lock:
+        return {name: dict(totals) for name, totals in bucket.by_stage.items()}
+
+
+def _account_unreported(seen: dict[str, tuple[str, dict]]) -> None:
+    """Count a call that ended without a ResultMessage (killed or crashed).
+
+    *seen* maps message id -> (model, usage) for the messages that did arrive.
+    Tokens of a message still being generated when the call was killed are
+    unknown, so this is a lower bound; before, such calls counted as free.
+    """
+    if not seen:
+        return
+    from utils.llm_pricing import estimate_cost
+    total = {"in": 0, "out": 0, "read": 0, "write": 0}
+    cost = 0.0
+    for model, usage in seen.values():
+        total["in"] += usage.get("input_tokens") or 0
+        total["out"] += usage.get("output_tokens") or 0
+        total["read"] += usage.get("cache_read_input_tokens") or 0
+        total["write"] += usage.get("cache_creation_input_tokens") or 0
+        price = estimate_cost(model, usage)
+        if price is None:
+            logger.warning(f"{_agent_prefix()}no price known for model {model!r}; "
+                           f"its unreported spend is not counted")
+        cost += price or 0.0
+    _accum_tokens(total["in"], total["out"], cost,
+                  cache_read=total["read"], cache_write=total["write"])
+    logger.warning(f"{_agent_prefix()}sdk:no_result estimated cost=${cost:.4f} "
+                   f"from {len(seen)} message(s)")
 
 
 def get_task_cost() -> dict:
     bucket = _task_cost.get()
     if bucket is None:
-        return {"input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0}
+        return {"input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0,
+                "cache_write_tokens": 0, "cost_usd": 0.0}
     with bucket.lock:
         return {
             "input_tokens": bucket.input_tokens,
             "output_tokens": bucket.output_tokens,
+            "cache_read_tokens": bucket.cache_read_tokens,
+            "cache_write_tokens": bucket.cache_write_tokens,
             "cost_usd": bucket.cost_usd,
         }
 
@@ -378,6 +456,8 @@ async def _collect_final_text(stream, hard_timeout: int, idle_timeout: int,
     # only a flag set. Without this, that text was used as the model's answer
     # (it once became a git commit message).
     sdk_error = ""
+    # Usage per message id, for calls that die before reporting their cost.
+    seen_usage: dict[str, tuple[str, dict]] = {}
     logger.info(
         f"{prefix}sdk:stream_started hard_timeout={hard_timeout}s "
         f"first_message_timeout={first_message_timeout}s idle_timeout={idle_timeout}s"
@@ -401,6 +481,12 @@ async def _collect_final_text(stream, hard_timeout: int, idle_timeout: int,
 
                     if isinstance(message, AssistantMessage):
                         sdk_error = getattr(message, "error", None) or ""
+                        msg_usage = getattr(message, "usage", None)
+                        if isinstance(msg_usage, dict):
+                            # One message arrives as several events with the
+                            # same id; the last one has the fullest count.
+                            msg_id = getattr(message, "message_id", None) or str(len(seen_usage))
+                            seen_usage[msg_id] = (getattr(message, "model", "") or "", msg_usage)
                         for block in message.content:
                             if isinstance(block, TextBlock):
                                 last_assistant_text = block.text
@@ -423,7 +509,9 @@ async def _collect_final_text(stream, hard_timeout: int, idle_timeout: int,
                         cache_create = usage.get("cache_creation_input_tokens", 0)
                         input_tok = usage.get("input_tokens", 0)
                         output_tok = usage.get("output_tokens", 0)
-                        _accum_tokens(input_tok, output_tok, cost)
+                        _accum_tokens(input_tok, output_tok, cost,
+                                      cache_read=cache_read, cache_write=cache_create)
+                        seen_usage.clear()      # reported; nothing left to estimate
                         logger.info(
                             f"{prefix}sdk:result cost=${cost} "
                             f"input={input_tok} output={output_tok} "
@@ -446,6 +534,8 @@ async def _collect_final_text(stream, hard_timeout: int, idle_timeout: int,
                         truncation_reason: str | None = None
                         if subtype == "error_max_turns":
                             truncation_reason = "max_turns"
+                        elif subtype == "error_max_budget_usd":
+                            truncation_reason = "max_budget"
                         elif subtype == "error_during_execution":
                             truncation_reason = "error_during_execution"
                         elif stop_reason in ("max_tokens", "max_budget"):
@@ -514,6 +604,7 @@ async def _collect_final_text(stream, hard_timeout: int, idle_timeout: int,
             raise
 
     finally:
+        _account_unreported(seen_usage)
         if cancel_watch is not None:
             cancel_watch.cancel()
         aclose = getattr(stream, "aclose", None)
@@ -602,7 +693,7 @@ async def _sdk_call(prompt: str, system_prompt: str, model: str, idle_timeout: i
         # Empty list (SDK default) skips that flag and exposes every OAuth MCP.
         allowed_tools=["_no_mcp_tools_"],
         effort=opts["effort"],
-        max_budget_usd=opts["max_budget_usd"],
+        max_budget_usd=_call_budget(opts["max_budget_usd"]),
         stderr=_log_sdk_stderr,
     )
 
@@ -828,7 +919,7 @@ async def _sdk_run_with_tools(
         can_use_tool=can_use_tool_cb,
         max_turns=opts["max_turns"],
         effort=opts["effort"],
-        max_budget_usd=opts["max_budget_usd"],
+        max_budget_usd=_call_budget(opts["max_budget_usd"]),
         stderr=_log_sdk_stderr,
     )
 

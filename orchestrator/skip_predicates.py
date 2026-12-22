@@ -11,9 +11,9 @@ from __future__ import annotations
 import os
 from typing import Callable
 
-from utils.workspace import FILE_EDIT_STEP_TYPES
+from utils.workspace import FILE_EDIT_STEP_TYPES, task_touched_files
 
-_DOC_EXTENSIONS = {".md", ".rst", ".txt", ".adoc"}
+_DOC_EXTENSIONS = {".md", ".rst", ".adoc"}
 _DOC_BASENAME_PREFIXES = (
     "readme",
     "license",
@@ -30,28 +30,35 @@ def _is_doc_path(path: str) -> bool:
     if not path:
         return False
     norm = path.replace("\\", "/").lower()
-    if "/docs/" in norm or norm.startswith("docs/"):
-        return True
     base = os.path.basename(norm)
     _, ext = os.path.splitext(base)
     if ext in _DOC_EXTENSIONS:
         return True
-    return any(base.startswith(p) for p in _DOC_BASENAME_PREFIXES)
+    # .txt and extensionless files only count by name or place: requirements.txt
+    # and CMakeLists.txt are code, and so are docs/conf.py and license_check.py.
+    if ext in (".txt", ""):
+        in_docs = "/docs/" in norm or norm.startswith("docs/")
+        if ext == ".txt" and base.startswith(("requirements", "constraints", "cmakelists")):
+            return False
+        return in_docs and ext == ".txt" or any(
+            base.startswith(p) for p in _DOC_BASENAME_PREFIXES)
+    return False
 
 
 def qa_unnecessary_for_docs_only(plan_steps, build_result, task) -> bool:
-    """True iff every file-editing step in the plan targets a doc-only path.
+    """True iff every file changed for the task is documentation.
 
-    Returns False when there are no file-editing steps at all — a plan made up
-    purely of `run_command` / `clone_repo` / `test` steps could touch anything,
-    so we let QA run.
+    The coding agent reports its steps as prose, so the changed files come from
+    git. Old plan rows with structured file steps are still judged by those.
+    Returns False when nothing is known to have changed, so QA runs.
     """
     file_steps = [
         s for s in (plan_steps or [])
         if isinstance(s, dict) and s.get("type") in FILE_EDIT_STEP_TYPES
     ]
     if not file_steps:
-        return False
+        touched = task_touched_files(task)
+        return bool(touched) and all(_is_doc_path(p) for p in touched)
     for step in file_steps:
         path = (step.get("inputs") or {}).get("path", "")
         if not _is_doc_path(path):
