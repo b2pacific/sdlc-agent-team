@@ -441,6 +441,10 @@ PR_FOLLOWUP_INTERVAL = int(os.getenv("PR_FOLLOWUP_INTERVAL") or "300")
 PR_FOLLOWUP_MAX_ROUNDS = int(os.getenv("PR_FOLLOWUP_MAX_ROUNDS") or "5")
 # Wait until nobody has commented for this long, so a series of comments is one round.
 PR_FOLLOWUP_QUIET_SEC = int(os.getenv("PR_FOLLOWUP_QUIET_SEC") or "120")
+# People whose comments count without write access, per repository. Needed where you can't
+# push: GitHub doesn't tell you there who has write access.
+# "owner/repo: alice bob; owner/other: carol"
+PR_FOLLOWUP_TRUSTED = os.getenv("PR_FOLLOWUP_TRUSTED") or ""
 # The deliver stage waits for CI, so its wall-clock budget must exceed the CI timeout.
 STAGE_WALLCLOCK_BUDGET_OVERRIDES["deliver"] = int(
     os.getenv("STAGE_BUDGET_DELIVER") or str(DELIVERY_CI_TIMEOUT_SEC + 600)
