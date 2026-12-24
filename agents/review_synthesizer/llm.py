@@ -119,6 +119,8 @@ def synthesize_review(task: dict, plan_dump: dict, bundle_dump: dict,
             + user_content
         )
     from utils.llm_parsing import format_steering_block
+    from utils.repo_instructions import format_repo_instructions
+    user_content += format_repo_instructions(task, workspace_path)
     user_content += format_steering_block(task)
 
     messages = [
