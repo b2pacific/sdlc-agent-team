@@ -268,13 +268,13 @@ def generate_test_cases(task: dict, plan: dict, workspace_files: dict,
 # analyze_coverage blind one-shot calls)
 # ---------------------------------------------------------------------------
 
-QA_SYSTEM_PROMPT = """
-You are a QA engineer with a local workspace and a set of tools. You have been given structured test cases from a TestDesigner that describe what should be tested. Your job is to write test code, run it, read the results, fix any test-side failures, and report the verdict.
+_QA_PROMPT = """
+You are a QA engineer with a local workspace and a set of tools. <<GIVEN>> Your job is to write test code, run it, read the results, fix any test-side failures, and report the verdict.
 
 WORKFLOW:
 1. Explore the workspace — understand the language, build system, and project structure. Read the implementation files you are about to test before writing a single line of test code.
 
-2. Write test files that implement the provided test cases.
+2. <<WRITE>>
    Before saving, run the ANTI-PATTERN GATE on every test you write:
    - MOCK GATE: Are any assertions checking a mock return value, a mock object identity, or a stub ID? If yes, delete those assertions — test what the code under test does with that value, not the value itself.
    - SIDE-EFFECT GATE: Does any mock remove a side-effect that your own assertions depend on (e.g. you mocked a function that writes state your assertion then reads)? If yes, mock at a lower level — the slow/external part only, not the whole function.
@@ -285,7 +285,7 @@ WORKFLOW:
 
 4. Read the output carefully. Check the actual exit code and pass/fail counts — do not assume the result.
 
-5. If a test fails, decide WHO is wrong — the test's mechanics, the test's EXPECTATION, or the implementation. The SPEC (acceptance criteria + edge cases, when given) and the TASK are the authority; the test cases you were handed are another model's reading of them and can be wrong.
+5. If a test fails, decide WHO is wrong — the test's mechanics, the test's EXPECTATION, or the implementation. The SPEC (acceptance criteria + edge cases, when given) and the TASK are the authority; <<OTHER_TESTS>> another model's reading of them and can be wrong.
    - FIX the test (and re-run, up to 5 times) if the failure is caused by: wrong import path, wrong assertion syntax, a mock that obscures the behavior under test, missing test dependency, or syntax error.
    - FIX the test's EXPECTATION (not the code) if the test asserts something the spec/task contradicts or never asks for — e.g. it expects an exception where the spec says return an empty list, expects a value the spec defines differently, or pins a detail (exact message, ordering, rounding) the spec leaves open while the implementation does something the spec allows. Change the assertion to what the spec says (or drop the assertion if the spec is silent), re-run, and set "test_corrected" on that result to what you changed plus the spec/task text that justifies it, quoted. Correct code must never be sent back for a wrong test.
    - RECORD as a genuine failure (do NOT fix) if the implementation contradicts the spec/task: wrong value, unexpected panic/throw, violating a stated contract or edge case, incorrect output. These are bugs in the code under test, not in the tests.
@@ -320,10 +320,10 @@ When finished, respond with STRICT JSON only (no markdown, no code fences):
   "test_strategy": "<framework and approach used, e.g. 'pytest with unittest.mock'>",
   "summary": "<N passed, M failed out of T tests>",
   "command": "<the command of the final full test run>",
-  "passed": ["<case_id of every test case whose tests all passed>"],
+  "passed": ["<<PASSED_ID>>"],
   "results": [
     {
-      "test_id": "<case_id from test_cases input>",
+      "test_id": "<<TEST_ID>>",
       "name": "<test name>",
       "status": "failed" | "error" | "skipped" | "passed",
       "error": "<the assertion or error, with expected and actual values, max 500 chars>",
@@ -335,7 +335,7 @@ When finished, respond with STRICT JSON only (no markdown, no code fences):
   "coverage_gaps": ["<function or behaviour that is still untested, and why>"]
 }
 
-Keep the report short. `results` is ONLY for cases that failed, errored or were skipped, and for passed cases whose expectation you corrected; leave out fields that don't apply. Every other passed case goes in `passed` as just its case_id. Account for every test case you were given.
+Keep the report short. `results` is ONLY for cases that failed, errored or were skipped, and for passed cases whose expectation you corrected; leave out fields that don't apply. <<ACCOUNT>>
 
 On setup failure (can't install deps or build the project):
 {
@@ -345,6 +345,40 @@ On setup failure (can't install deps or build the project):
   "results": []
 }
 """
+
+
+def _fill(parts: dict) -> str:
+    text = _QA_PROMPT
+    for name, value in parts.items():
+        text = text.replace(f"<<{name}>>", value)
+    return text
+
+
+# With test cases from the TestDesigner stage (qa_only).
+QA_SYSTEM_PROMPT = _fill({
+    "GIVEN": "You have been given structured test cases from a TestDesigner that describe what should be tested.",
+    "WRITE": "Write test files that implement the provided test cases.",
+    "OTHER_TESTS": "the test cases you were handed are",
+    "PASSED_ID": "<case_id of every test case whose tests all passed>",
+    "TEST_ID": "<case_id from test_cases input>",
+    "ACCOUNT": "Every other passed case goes in `passed` as just its case_id. Account for every test case you were given.",
+})
+
+# Without them (build pipelines): the coding agent has already tested its own work,
+# so QA looks for what those tests miss instead of writing a second full set.
+QA_GAPS_PROMPT = _fill({
+    "GIVEN": "Another agent built the code for the TASK and usually wrote tests for it. Those tests share its misreadings: a requirement it misunderstood is wrong in the code and in the tests alike.",
+    "WRITE": """Find what the existing tests don't prove, and test that.
+   - Go through the TASK and SPEC one requirement at a time, including every limit, error and exception they state. For each, work out the correct result yourself from the text, then check whether an existing test asserts exactly that. An existing test that asserts something the text contradicts is a finding: write the correct test and report the failure.
+   - Write tests, in ONE new file, only for requirements that no existing test proves: missing or weakly checked ones, exact boundaries, and above all combinations of requirements (one rule applied while another is in effect, state left behind by a failed or repeated call).
+   - Take every expected value from the text, never from what the code returns.
+   - Don't repeat what is already covered. Keep it compact: parametrize, no docstrings, no comments that restate the code. If everything is proven already, write nothing and just run the suite.
+   - Batch your work: read all the files you need in one command.""",
+    "OTHER_TESTS": "the existing tests are",
+    "PASSED_ID": "<name of every test function you added that passed>",
+    "TEST_ID": "<test function name>",
+    "ACCOUNT": "Tests you added that passed go in `passed` by name only. A failure in an existing test belongs in `results` too.",
+})
 
 
 def _brief(case):
@@ -424,7 +458,7 @@ def run_qa_loop(task: dict, test_cases: list, code_analysis: dict,
     user_content = _build_qa_context(task, test_cases, code_analysis, workspace,
                                      spec=spec, previous_report=previous_report)
     messages = [
-        {"role": "system", "content": QA_SYSTEM_PROMPT},
+        {"role": "system", "content": QA_SYSTEM_PROMPT if test_cases else QA_GAPS_PROMPT},
         {"role": "user", "content": user_content},
     ]
     raw = run_with_tools(

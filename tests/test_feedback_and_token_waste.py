@@ -40,8 +40,8 @@ def _run(db, qa, verifier):
     make_task(db, "t1", "build a calculator")
     agents = _passing_agents()
     good = agents["coding"].run()
-    design = agents["test_designer"].run()
-    agents.update(coding=_Seq(good), test_designer=_Seq(design), qa=qa, verifier=verifier)
+    agents.update(coding=_Seq(good), qa=qa, verifier=verifier)
+    del agents["test_designer"]         # not a stage of the build pipelines
     wired_executor("build_and_test", db, agents).execute("t1")
     return agents
 
@@ -59,7 +59,7 @@ BAD_V = VerificationResult(
               "output": "ZeroDivisionError at calc.py:4"}])
 
 
-def test_qa_failure_details_reach_coding_and_design_is_reused(db, dirs):  # noqa: F811
+def test_qa_failure_details_reach_coding_and_the_fix_is_retested(db, dirs):  # noqa: F811
     qa = _Seq(BAD_QA, OK_QA)
     agents = _run(db, qa, _Seq(OK_V))
     assert db.get_task("t1")["status"] == "qa_passed"
@@ -67,9 +67,8 @@ def test_qa_failure_details_reach_coding_and_design_is_reused(db, dirs):  # noqa
     assert retry["retry_count"] == 1
     assert "TC-2 rounds" in retry["previous_error"]
     assert "expected 2, got 3" in retry["previous_error"]
-    assert len(agents["test_designer"].inputs) == 1
     assert len(qa.inputs) == 2                      # the fix is re-tested
-    assert qa.inputs[1]["test_cases"] == qa.inputs[0]["test_cases"]
+    assert "test_cases" not in qa.inputs[0]         # QA designs its own
     assert "previous_report" not in qa.inputs[0]
     assert qa.inputs[1]["previous_report"]["results"][1]["name"] == "rounds"
 
@@ -82,14 +81,14 @@ def test_verifier_rejection_reaches_coding_and_qa_reruns(db, dirs):  # noqa: F81
     assert retry["retry_count"] == 1
     for text in ("handles zero", "no guard", "ZeroDivisionError at calc.py:4"):
         assert text in retry["previous_error"]
-    assert len(agents["test_designer"].inputs) == 1
     assert len(qa.inputs) == 2
 
 
 def test_kept_output_survives_a_failed_fix():
     from orchestrator.pipeline_context import PipelineContext
-    from orchestrator.router import PIPELINE_TEMPLATES
-    stages = PIPELINE_TEMPLATES["build_and_test"].stages
+    from utils.result_types import PipelineStage
+    # Pipelines saved before the design stage was dropped still resume with it.
+    stages = [PipelineStage(agent=a) for a in ("coding", "test_designer", "qa")]
     at = {s.agent: i for i, s in enumerate(stages)}
     ctx = PipelineContext(stage_outputs={"coding": 1, "test_designer": 2, "qa": 3})
     ctx.reset_for_jump(at["coding"], at["qa"], stages, preserve=["test_designer"])
@@ -311,3 +310,55 @@ def test_usage_by_stage_is_saved_and_adds_up(db, dirs):  # noqa: F811
     assert row["calls"] == 3 and row["cost_usd"] == 1.25 and row["cache_read_tokens"] == 3
     out = json.loads((dirs / "outputs" / "t1.json").read_text())
     assert out["usage_by_stage"]["coding"] == row
+
+
+# --------------------------------------------------------------------------- cost
+def test_crash_in_qa_resumes_at_qa_when_there_is_no_design_stage(db, dirs):  # noqa: F811
+    make_task(db, "t1", "build a calculator")
+    agents = _passing_agents()
+    agents.update(coding=_Seq(agents["coding"].run()), qa=_Seq(OK_QA), verifier=_Seq(OK_V))
+    # reset_stale_tasks sends a task that died in qa back to the design stage
+    wired_executor("build_and_test", db, agents).execute("t1", resume_from="test_designer")
+    assert db.get_task("t1")["status"] == "qa_passed"
+    assert agents["coding"].inputs == [] and len(agents["qa"].inputs) == 1
+
+
+def test_qa_without_a_design_looks_for_gaps(monkeypatch, tmp_path):
+    from agents.qa import llm
+    seen = []
+    monkeypatch.setattr(llm, "run_with_tools",
+                        lambda messages, *a, **k: seen.append(messages[0]["content"]) or "{}")
+    runner = type("R", (), {"definitions": []})()
+    for cases in ([], [{"case_id": "TC-1"}]):
+        llm.run_qa_loop({"description": "d"}, cases, {}, str(tmp_path), runner)
+    assert seen == [llm.QA_GAPS_PROMPT, llm.QA_SYSTEM_PROMPT]
+    assert "<<" not in seen[0] + seen[1]
+    assert "existing tests don't prove" in seen[0] and "case_id" not in seen[0]
+
+
+def test_router_and_memory_calls_count_towards_the_task(db):  # noqa: F811
+    from orchestrator.orchestrator import Orchestrator
+    from utils import llm_client
+    make_task(db, "t1", "x")
+    db.set_task_metadata("t1", {"cost_usd_total": 1.0, "keep": 1})
+    orch = Orchestrator.__new__(Orchestrator)
+    orch.db = db
+    for name in ("router", "memory", "memory"):
+        with orch._charged_to("t1", name):
+            llm_client._accum_tokens(10, 5, 0.25)
+    meta = db.get_task_metadata("t1")
+    assert meta["cost_usd_total"] == 1.75 and meta["keep"] == 1
+    assert meta["usage_by_stage"]["memory"]["calls"] == 2
+    assert meta["usage_by_stage"]["router"]["cost_usd"] == 0.25
+
+
+def test_coding_agents_commit_message_needs_no_model_call(monkeypatch, tmp_path):
+    from agents.coding import git_manager
+    git_manager.ensure_workspace_repo(str(tmp_path))
+    monkeypatch.setattr(git_manager, "_generate_commit_message",
+                        lambda *a: pytest.fail("a model was asked for the message"))
+    (tmp_path / "a.py").write_text("x = 1\n")
+    git_manager.commit_changes("t1", str(tmp_path), message="feat: add a\n\nbody")
+    log = subprocess.run(["git", "log", "-1", "--format=%B"], cwd=tmp_path,
+                         capture_output=True, text=True).stdout.strip()
+    assert log == "feat: add a"

@@ -22,7 +22,7 @@ from utils.model_router import model_for
 from utils.step_executor import run_shell
 from utils.workspace import read_task_files, resolve_task_workspace
 from utils.workspace_tools import clip_output
-from agents.verifier.llm import verify, derive_acceptance_criteria, recheck_tests
+from agents.verifier.llm import verify, recheck_tests
 
 logger = logging.getLogger(__name__)
 
@@ -42,23 +42,9 @@ class VerifierAgent:
 
         # Pipelines without a PM stage (build_and_test, plan_and_build) have no
         # spec. Passing through there made the verifier a no-op on exactly the
-        # unattended coding runs it exists to gate, so derive the criteria from
-        # the task description instead.
-        derived = False
-        if not acceptance_criteria:
-            try:
-                acceptance_criteria = derive_acceptance_criteria(
-                    task, model=model_for("verifier"),
-                )
-                derived = bool(acceptance_criteria)
-            except Exception as e:  # noqa: BLE001
-                logger.warning(f"[{task_id}] verifier: deriving criteria failed: {e}")
-                acceptance_criteria = []
-            if derived:
-                logger.info(
-                    f"[{task_id}] verifier: no spec — derived "
-                    f"{len(acceptance_criteria)} criteria from the task description"
-                )
+        # unattended coding runs it exists to gate, so the same call derives the
+        # criteria from the task description first.
+        derived = not acceptance_criteria
 
         # The spec's edge cases are requirements too (empty input, bad data,
         # boundaries): check each as its own criterion so it gets the same
@@ -69,15 +55,6 @@ class VerifierAgent:
             logger.info(f"[{task_id}] verifier: adding {len(edge)} spec edge case(s)")
             acceptance_criteria = acceptance_criteria + edge
 
-        # Still nothing checkable → nothing to verify. Pass through rather than
-        # block (e.g. a task whose description states no testable requirement).
-        if not acceptance_criteria:
-            logger.info(f"[{task_id}] verifier: no acceptance criteria — passing through")
-            return VerificationResult(
-                verdict="verified",
-                summary="No acceptance criteria to verify.",
-            )
-
         workspace, _ = resolve_task_workspace(task)
         # Include delivered test files: the verifier must SEE the QA-authored
         # test module to trace "tests are included" criteria. Without this the
@@ -87,13 +64,23 @@ class VerifierAgent:
         workspace_files = read_task_files(task, include_tests=True)
 
         runtime = self._runtime(workspace)
-        logger.info(f"[{task_id}] verifier: checking {len(acceptance_criteria)} criteria")
+        logger.info(f"[{task_id}] verifier: checking " + (
+            "the task description (no spec)" if derived
+            else f"{len(acceptance_criteria)} criteria"))
         parsed = retry(lambda: verify(
             task, acceptance_criteria, qa_summary, plan_steps, workspace_files,
-            model=model_for("verifier"), runtime=runtime,
+            model=model_for("verifier"), runtime=runtime, derive=derived,
         ))
 
         criteria = parsed.get("criteria", []) or []
+        # Nothing checkable → nothing to verify. Pass through rather than block
+        # (a task whose description states no testable requirement).
+        if not criteria:
+            logger.info(f"[{task_id}] verifier: no acceptance criteria — passing through")
+            return VerificationResult(
+                verdict="verified",
+                summary="No acceptance criteria to verify.",
+            )
         oracle_specs = parsed.get("oracles", []) or []
         oracles = self._run_oracles(task_id, workspace, oracle_specs)
         oracles = self._recheck_disputed(task, workspace, criteria, oracle_specs,

@@ -57,7 +57,6 @@ def _deliver_stage() -> PipelineStage:
         failure_predicate="delivery_ci_failed",
         on_failure="coding",
         max_retries=DELIVERY_MAX_CI_FIXES,
-        preserve_outputs=["test_designer"],
     )
 
 
@@ -79,18 +78,11 @@ PIPELINE_TEMPLATES: dict[str, PipelineDefinition] = {
                 advisory=True,
             ),
             PipelineStage(
-                agent="test_designer",
-                skip_if="qa_unnecessary_for_docs_only",
-                on_failure="test_designer",
-                max_retries=MAX_REPLAN_ATTEMPTS,
-            ),
-            PipelineStage(
                 agent="qa",
                 skip_if="qa_unnecessary_for_docs_only",
                 failure_predicate="qa_overall_status_not_passed",
                 on_failure="coding",
                 max_retries=MAX_DEBUG_ATTEMPTS,
-                preserve_outputs=["test_designer"],
             ),
             PipelineStage(
                 agent="verifier",
@@ -98,7 +90,6 @@ PIPELINE_TEMPLATES: dict[str, PipelineDefinition] = {
                 failure_predicate="verifier_unmet",
                 on_failure="coding",
                 max_retries=VERIFIER_MAX_RETRIES,
-                preserve_outputs=["test_designer"],   # QA re-tests the fix
             ),
             _deliver_stage(),
         ],
@@ -205,18 +196,11 @@ PIPELINE_TEMPLATES: dict[str, PipelineDefinition] = {
                 agent="coding", on_failure="coding", max_retries=MAX_REPLAN_ATTEMPTS,
             ),
             PipelineStage(
-                agent="test_designer",
-                skip_if="qa_unnecessary_for_docs_only",
-                on_failure="test_designer",
-                max_retries=MAX_REPLAN_ATTEMPTS,
-            ),
-            PipelineStage(
                 agent="qa",
                 skip_if="qa_unnecessary_for_docs_only",
                 failure_predicate="qa_overall_status_not_passed",
                 on_failure="coding",
                 max_retries=MAX_DEBUG_ATTEMPTS,
-                preserve_outputs=["test_designer"],
             ),
             PipelineStage(
                 agent="verifier",
@@ -224,7 +208,6 @@ PIPELINE_TEMPLATES: dict[str, PipelineDefinition] = {
                 failure_predicate="verifier_unmet",
                 on_failure="coding",
                 max_retries=VERIFIER_MAX_RETRIES,
-                preserve_outputs=["test_designer"],   # QA re-tests the fix
             ),
             _deliver_stage(),
         ],

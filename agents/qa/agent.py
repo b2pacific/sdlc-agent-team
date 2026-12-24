@@ -13,10 +13,11 @@ logger = logging.getLogger(__name__)
 class QAAgent:
     """Test-execution half of the QA pipeline.
 
-    Takes structured test cases + code analysis from the upstream
-    TestDesigner agent, drives an autonomous tool-use loop that explores
-    the workspace, writes test files, runs them, and self-corrects any
-    test-side failures before reporting the verdict.
+    Drives an autonomous tool-use loop that explores the workspace, writes
+    test files, runs them, and self-corrects any test-side failures before
+    reporting the verdict. After a TestDesigner stage it implements that
+    stage's test cases. Without one (the build pipelines) it designs its own,
+    adding only what the coding agent's tests leave unproven.
     """
 
     def __init__(self, db=None):
@@ -34,23 +35,6 @@ class QAAgent:
 
         test_cases = test_cases or []
         code_analysis = code_analysis or {}
-
-        if not test_cases:
-            logger.error(
-                f"[{task_id}] QA invoked with no test_cases — TestDesigner "
-                f"must run before QA. Marking failed."
-            )
-            return QAResult(
-                overall_status="failed",
-                test_strategy="",
-                summary="No test cases supplied to QA (test_designer stage missing).",
-                results=[],
-                test_cases=[],
-                code_analysis=code_analysis,
-                assertion_review={},
-                chunk_results=[],
-                coverage={},
-            )
 
         workspace, _ = resolve_task_workspace(task)
         runner = WorkspaceToolRunner(workspace)
@@ -77,7 +61,8 @@ class QAAgent:
 
         try:
             commit_changes(task_id, workspace, branch_name=task.get("agent_branch"),
-                           task_description=task.get("description", ""))
+                           task_description=task.get("description", ""),
+                           message="test: add QA tests")
         except Exception as e:
             logger.warning(f"{task_id}: QA commit failed (non-fatal): {e}")
 

@@ -54,12 +54,15 @@ existing tests satisfy it. status is one of:
    - "partial":   partially addressed / weakly tested.
    - "unmet":     no evidence it is implemented or tested.
 
-2) INDEPENDENT ORACLES — for criteria that are deterministically checkable in \
-isolation (numeric results, pure functions, parsing, data transforms), write a \
-NEW self-contained test that imports and exercises the REAL implementation (never \
-re-implement the logic; never assert on mocks). For criteria that need external services, network, randomness, or \
-human judgement, set feasible=false and give a short skip_reason. Prefer the \
-project's existing test framework/language; match the workspace's language. \
+2) INDEPENDENT ORACLES — new self-contained tests that import and exercise the \
+REAL implementation (never re-implement the logic; never assert on mocks). The tests \
+in the workspace have been run and pass, so repeating them finds nothing. Write an \
+oracle only where it could: a criterion no existing test checks against the value you \
+worked out from the task yourself, code you suspect is wrong, and combinations of \
+criteria (one rule applied while another is in effect, state left behind by a failed or \
+repeated call) that no test covers. A criterion you mark "satisfied" without an oracle \
+needs an existing test as evidence, and you must have checked that its expected value is \
+what the task says. Keep oracles short: one situation each. Match the workspace's language. \
 Each oracle becomes a file of its own in the workspace root and runs on its own WITH \
 THE WORKSPACE ROOT AS ITS WORKING DIRECTORY. Python oracles are plain scripts run with \
 python3: use bare assert statements with a message that shows the actual value, and no \
@@ -81,13 +84,26 @@ Return ONLY this JSON:
   ],
   "common": "<code at the top of every Python oracle, or ''>",
   "oracles": [
-    {"id": <n>, "content": "<test code>"},
-    {"id": <n>, "skip_reason": "<why it can't be checked this way>"}
+    {"id": <n>, "content": "<test code>"}
   ],
   "summary": "<1-2 sentence verdict rationale>"
 }
-Give every criterion one entry in "criteria" and one in "oracles". Do not wrap the \
-JSON in prose."""
+Give every criterion one entry in "criteria". "oracles" may be empty, and a criterion \
+may have more than one. Do not wrap the JSON in prose."""
+
+# Added when the pipeline had no spec stage (build_and_test, plan_and_build).
+DERIVE_PROMPT = """
+
+The task had no product-spec stage, so its description is the only statement of what \
+was asked. Before anything else, extract every concrete, checkable requirement it \
+states or clearly implies: names and signatures it fixes, behaviours, edge cases it \
+lists, performance bounds, and deliverables (e.g. "tests included"). At most 20, one \
+requirement each, phrased as a short verifiable statement. Do NOT invent requirements \
+the description does not support. Return them as the FIRST key of the JSON, \
+"requirements": ["...", "..."], and number them from {first} in that order for "criteria" \
+and "oracles". If the description states nothing checkable, return empty lists."""
+
+MAX_DERIVED = 20
 
 
 def _expand(parsed: dict, acceptance_criteria: list) -> dict:
@@ -104,14 +120,14 @@ def _expand(parsed: dict, acceptance_criteria: list) -> dict:
 
     def known(key):
         found = [(text_of(e), e) for e in parsed.get(key) or [] if isinstance(e, dict)]
-        return [(text, e) for text, e in found if text is not None]
+        return [(text, e) for text, e in found if text]
 
     criteria = [{"criterion": text, "status": e.get("status", "partial"),
                  "evidence": e.get("evidence", ""), "reason": e.get("reason", "")}
                 for text, e in known("criteria")]
     judged = {c["criterion"] for c in criteria}
     for text in acceptance_criteria:
-        if text not in judged:
+        if text and text not in judged:
             logger.warning(f"verifier did not judge the criterion: {text[:100]}")
             criteria.append({"criterion": text, "status": "partial", "evidence": "",
                              "reason": "not judged by the verifier"})
@@ -138,8 +154,11 @@ def _expand(parsed: dict, acceptance_criteria: list) -> dict:
 
 def verify(task: dict, acceptance_criteria: list, qa_summary: dict,
            plan_steps: list, workspace_files: dict,
-           model: str | None = None, runtime: str = "") -> dict:
-    """Single structured call → traceability + oracle specs. Raises on bad JSON."""
+           model: str | None = None, runtime: str = "", derive: bool = False) -> dict:
+    """Single structured call → traceability + oracle specs. Raises on bad JSON.
+
+    With *derive* the model first lists the task's requirements itself; they are
+    numbered after *acceptance_criteria*."""
     context = {
         "task_description": task.get("description", ""),
         "acceptance_criteria": {n: c for n, c in enumerate(acceptance_criteria, 1)},
@@ -154,7 +173,8 @@ def verify(task: dict, acceptance_criteria: list, qa_summary: dict,
 
     content = call_llm(
         [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": SYSTEM_PROMPT + (
+                DERIVE_PROMPT.format(first=len(acceptance_criteria) + 1) if derive else "")},
             {"role": "user", "content": user_content},
         ],
         model=model or model_for("verifier"),
@@ -163,6 +183,13 @@ def verify(task: dict, acceptance_criteria: list, qa_summary: dict,
     parsed = parse_llm_json(content, source="verifier")
     if not isinstance(parsed, dict):
         raise ValueError("verifier LLM did not return a JSON object")
+    if derive:
+        found = parsed.get("requirements")
+        if not isinstance(found, list):
+            raise ValueError("verifier LLM did not list the task's requirements")
+        # Blanks are kept until here: dropping one would shift the numbers after it.
+        acceptance_criteria = acceptance_criteria + [
+            str(r).strip() for r in found[:MAX_DERIVED]]
     return _expand(parsed, acceptance_criteria)
 
 
@@ -212,31 +239,3 @@ def recheck_tests(task: dict, failures: list[dict], runtime: str = "",
     parsed = parse_llm_json(content, source="verifier_recheck")
     entries = parsed.get("tests", []) if isinstance(parsed, dict) else []
     return {e["id"]: e for e in entries if isinstance(e, dict) and "id" in e}
-
-
-DERIVE_PROMPT = """You turn a software task description into ACCEPTANCE CRITERIA \
-for a verifier. The task went through a pipeline with no product-spec stage, so \
-the description is the only statement of what was asked.
-
-Extract every concrete, checkable requirement the description states or clearly \
-implies: names/signatures it fixes, behaviours, edge cases it lists, complexity \
-or performance bounds, and deliverables (e.g. "tests included"). One requirement \
-per criterion, phrased as a verifiable statement. Do NOT invent requirements the \
-description does not support. If it states nothing checkable, return an empty list.
-
-Respond with STRICT JSON only: {"acceptance_criteria": ["...", "..."]}"""
-
-
-def derive_acceptance_criteria(task: dict, model: str | None = None) -> list[str]:
-    """Derive acceptance criteria from the task description (no PM spec)."""
-    content = call_llm(
-        [
-            {"role": "system", "content": DERIVE_PROMPT},
-            {"role": "user", "content": task.get("description", "")},
-        ],
-        model=model or model_for("verifier"),
-        agent="verifier",
-    )
-    parsed = parse_llm_json(content, source="verifier_derive")
-    criteria = parsed.get("acceptance_criteria", []) if isinstance(parsed, dict) else []
-    return [str(c).strip() for c in criteria if str(c).strip()][:20]

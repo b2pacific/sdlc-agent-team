@@ -5,7 +5,7 @@ few personal-productivity chores) with LLM-powered agents coordinated by a centr
 orchestrator.
 
 You drop a task in (chat UI, JSON file, or schedule). An LLM router classifies it and picks a
-pipeline, for example `PM → Coding → Reviewer → TestDesigner → QA → Verifier` to build
+pipeline, for example `PM → Coding → Reviewer → QA → Verifier` to build
 something, `Research` to answer a question, or `Knowledge` to ingest a document into a
 second brain. Each stage is a specialised agent with its own permissions, retry budget and
 failure path.
