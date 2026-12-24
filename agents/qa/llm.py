@@ -6,6 +6,7 @@ from utils.llm_client import (
     call_llm, run_with_tools, LlmAuthError, LlmUsageLimitError,
 )
 from utils.llm_parsing import parse_llm_json, format_steering_block
+from utils.repo_instructions import format_repo_instructions
 from utils.code_inventory import build_inventory, merge_inventories
 from utils.stage_context import StageCancelledError
 from config import CLAUDE_CODE_QA_LOOP_IDLE_TIMEOUT_SEC, CODE_ANALYSIS_TIMEOUT_SEC
@@ -443,6 +444,8 @@ def _build_qa_context(task: dict, test_cases: list, code_analysis: dict,
                 parts.append(f"  Classes: {[c.get('name') for c in classes]}")
             if deps:
                 parts.append(f"  Dependencies: {deps}")
+
+    parts.append(format_repo_instructions(task, workspace))
 
     steering = format_steering_block(task)
     if steering:

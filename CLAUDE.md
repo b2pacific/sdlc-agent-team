@@ -323,6 +323,10 @@ A task with a `workspace_path` whose pipeline writes code or tests (`coding`, `q
 - Not a git worktree: that commits into the user's `.git`, which would have to be opened to agent commands.
 - Checkouts are not deleted automatically. `ISOLATED_CHECKOUTS=false` works directly in the repository, as before; then run one task at a time per repository.
 
+### The repository's own instructions (`utils/repo_instructions.py`)
+
+Coding, QA, the reviewer and both `review_deep` stages get the repository's `AGENTS.md`, `CLAUDE.md`, `.claude/CLAUDE.md`, `.github/copilot-instructions.md` and `.cursorrules` in their prompt (24,000 characters together; identical files once), the paths of `AGENTS.md` / `CLAUDE.md` in subfolders, and a pointer to `CONTRIBUTING.md`. A file missing from a task's clone, because the user keeps it out of git, is read from the user's checkout. Links that leave the repository are ignored. The task and the user's notes win over these files. The user's personal `~/.claude/CLAUDE.md` and files in parent folders are not used.
+
 ## Concurrency
 
 The orchestrator uses a `ThreadPoolExecutor` (size `WORKER_THREADS`) to run task pipelines concurrently. An in-memory `_active` set prevents the same task from being dispatched twice.
@@ -381,6 +385,7 @@ Agents run shell commands on the host, so every agent-chosen command is constrai
 | `utils/win_sandbox.py` | Windows AppContainer backend: permissions, toolchains, processes, proxy relay |
 | `utils/egress_proxy.py` | Domain-allowlisting HTTP(S) proxy for sandboxed commands |
 | `utils/command_policy.py` | Pre-execution command policy (hard deny, read-only mode, risk rules → approval) |
+| `utils/repo_instructions.py` | The repository's `AGENTS.md` / `CLAUDE.md` etc. for the prompts of agents that write or judge code |
 | `utils/checkout.py` | Per-task clone of the user's repository, and copying the result back as a branch |
 | `utils/safe_env.py` | Credential-free env + git safety overrides for agent and local-git subprocesses |
 | `utils/workspace.py` | Shared workspace file reader; per-file cap 50 KB, aggregate cap 400 KB (safety net against token overflow) |

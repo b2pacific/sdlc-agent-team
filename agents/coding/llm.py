@@ -19,6 +19,7 @@ from utils.llm_parsing import (
     parse_llm_json_lenient,
 )
 from utils.memory_recall import format_recall_block
+from utils.repo_instructions import format_repo_instructions
 from utils.model_router import model_for
 from utils.workspace_state import WorkspaceState, inspect_workspace_state
 
@@ -83,7 +84,7 @@ When finished, respond with STRICT JSON only (no markdown, no code fences). The 
 {
   "success": true,
   "summary": "<ONE short sentence, max 150 chars. Status only — no file contents, no quoted code.>",
-  "commit_message": "<conventional commit, max 72 chars, e.g. 'fix: keep the last page when it is full'>",
+  "commit_message": "<one line, max 72 chars, in the style the repository asks for; otherwise a conventional commit, e.g. 'fix: keep the last page when it is full'>",
   "completed_steps": ["<short bullet, max 80 chars>", "..."],
   "error": "",
   "warnings": []
@@ -245,6 +246,8 @@ def _build_user_content(
                 f"{diff_res.stdout[:2000]}\n"
                 "Fix the error above — do NOT rewrite or duplicate code that already exists."
             )
+
+    parts.append(format_repo_instructions(task, workspace_path))
 
     steering = format_steering_block(task)
     if steering:

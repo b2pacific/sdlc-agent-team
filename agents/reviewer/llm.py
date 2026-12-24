@@ -4,6 +4,7 @@ import logging
 
 from utils.llm_client import run_with_tools
 from utils.llm_parsing import parse_llm_json, format_steering_block
+from utils.repo_instructions import format_repo_instructions
 from utils.model_router import model_for
 from utils.tool_runner import ToolRunner
 from utils.workspace_tools import WorkspaceToolRunner
@@ -271,6 +272,7 @@ def generate_pr_review(task: dict, pr_data: dict, pr_diff: str) -> dict:
             "the diff before forming opinions.\n\n"
             + user_content
         )
+    user_content += format_repo_instructions(task, workspace_path)
     user_content += format_steering_block(task)
 
     messages = [
@@ -341,6 +343,7 @@ def generate_review(task, plan, workspace_files):
             "point, not a limit.\n\n"
             + user_content
         )
+    user_content += format_repo_instructions(task, workspace_path)
     user_content += format_prior_review_block(task)
     user_content += format_steering_block(task) if isinstance(task, dict) else ""
 
