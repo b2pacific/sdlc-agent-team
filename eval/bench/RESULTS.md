@@ -239,3 +239,24 @@ Compared with run 20261224-180350 (same day, same tasks, router and memory inclu
 - Checking strength was tested on 6 of the 10 planted bugs (2 with QA, 4 with only the
   verifier), all caught.
 <!-- end 20261224-185529 -->
+
+## One live full_sdlc task, 2026-12-24 (token_bucket, one run)
+
+Commit `335cb2d`, pipeline pinned with `Pipeline type: full_sdlc`. Context scout, PM, coding,
+reviewer, QA and verifier ran; deliver was skipped (opt-in).
+
+| Pipeline | Hidden tests | Cost | Time |
+|---|---|---|---|
+| full_sdlc | 11/11 | $0.62 | 133s |
+| build_and_test (run 20261224-185529) | 11/11 | $0.22 | 77s |
+
+By stage: reviewer $0.24, coding $0.22, qa $0.06, verifier $0.04, pm $0.03, context_scout $0.03,
+memory $0.01 (no router call: the pipeline was pinned).
+
+- The spec's 7 criteria and 6 edge cases reached the verifier, which judged all 13.
+- The reviewer (Opus 5.6) is now the dearest stage. It sent the code back once, and that round
+  (second coding pass and second review) cost $0.19.
+- The blocking finding was a test that sleeps for 0.05s. The task doesn't forbid that: the PM
+  stage added "no sleeping" to the spec. The same round also fixed a real minor bug (refilled
+  tokens lost when the clock steps back).
+- There is no full_sdlc run from before the cost changes to compare with.
