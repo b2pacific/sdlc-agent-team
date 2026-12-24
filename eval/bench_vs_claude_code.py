@@ -66,29 +66,30 @@ def run_hidden_tests(workspace: str, hidden_dir: str, python: str = sys.executab
     dest = os.path.join(workspace, HIDDEN_DIRNAME)
     shutil.rmtree(dest, ignore_errors=True)
     shutil.copytree(hidden_dir, dest)
-    xml_path = os.path.join(tempfile.mkdtemp(prefix="bench-junit-"), "r.xml")
+    # The report goes inside the workspace: the only place every sandbox lets
+    # pytest write, and it is removed with the hidden tests.
+    report = f"{HIDDEN_DIRNAME}/r.xml"
     # Hidden files are named bench_hidden_*.py so they never clash with the
     # systems' own test modules; tell pytest to collect that pattern.
-    cmd = (f"'{python}' -m pytest -q -p no:cacheprovider -o 'python_files=bench_hidden_*.py' "
-           f"--junitxml='{xml_path}' {HIDDEN_DIRNAME}")
+    # A list, not a string: cmd.exe on Windows doesn't understand single quotes.
+    cmd = [python, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+           "-o", "python_files=bench_hidden_*.py", f"--junitxml={report}", HIDDEN_DIRNAME]
     try:
         if sandboxed:
             from utils import sandbox
-            import config
-            config.SANDBOX_ALLOW_WRITE_EXTRA = list(config.SANDBOX_ALLOW_WRITE_EXTRA) + [
-                os.path.dirname(xml_path)]
             r = sandbox.run(cmd, cwd=workspace, timeout=timeout)
         else:
-            r = subprocess.run(cmd, shell=True, cwd=workspace, capture_output=True,
+            r = subprocess.run(cmd, cwd=workspace, capture_output=True,
                                text=True, timeout=timeout)
         output = (r.stdout + r.stderr)[-3000:]
     except subprocess.TimeoutExpired:
         output = "hidden tests timed out"
-    finally:
+    except BaseException:  # never leave the answers behind
         shutil.rmtree(dest, ignore_errors=True)
-    res = {"passed": 0, "failed": 0, "total": 0, "error": "", "output": output}
+        raise
+    res ={"passed": 0, "failed": 0, "total": 0, "error": "", "output": output}
     try:
-        root = ET.parse(xml_path).getroot()
+        root = ET.parse(os.path.join(workspace, report)).getroot()
         suites = [root] if root.tag == "testsuite" else list(root)
         tests = sum(int(s.get("tests", 0)) for s in suites)
         bad = sum(int(s.get("failures", 0)) + int(s.get("errors", 0)) for s in suites)
@@ -96,6 +97,8 @@ def run_hidden_tests(workspace: str, hidden_dir: str, python: str = sys.executab
         res.update(total=tests, failed=bad, passed=tests - bad - skipped)
     except (OSError, ET.ParseError) as e:
         res["error"] = f"no test report ({e})"
+    finally:
+        shutil.rmtree(dest, ignore_errors=True)
     return res
 
 
@@ -306,7 +309,7 @@ def main() -> int:
     _unlock()       # in case an earlier run was killed while they were locked
     import config
     model = config.CLAUDE_CODE_SMART_MODEL if hasattr(config, "CLAUDE_CODE_SMART_MODEL") else ""
-    tasks = [json.load(open(os.path.join(TASKS_DIR, t, "task.json")))
+    tasks = [json.load(open(os.path.join(TASKS_DIR, t, "task.json"), encoding="utf-8"))
              for t in sorted(os.listdir(TASKS_DIR))
              if os.path.isdir(os.path.join(TASKS_DIR, t)) and (not args.only or t in args.only)]
     systems = [s.strip() for s in args.systems.split(",") if s.strip()]
@@ -365,7 +368,7 @@ def main() -> int:
                   flush=True)
             json.dump(results, open(os.path.join(run_dir, "results.json"), "w"), indent=2)
     report = _report(results, run_dir, model)
-    open(os.path.join(run_dir, "REPORT.md"), "w").write(report)
+    open(os.path.join(run_dir, "REPORT.md"), "w", encoding="utf-8").write(report)
     print("\n" + report)
     print(f"[bench] wrote {run_dir}")
     return 0

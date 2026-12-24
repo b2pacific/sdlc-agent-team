@@ -656,10 +656,11 @@ class PipelineExecutor:
             logger.warning(f"Workspace snapshot failed for {task_id}: {e}")
 
     def _cleanup_snapshots(self, task_id: str):
+        from utils.workspace import remove_tree
         pattern = os.path.join(WORKSPACE_DIR, f"{task_id}__snapshot_*")
         for snap in globmod.glob(pattern):
             try:
-                shutil.rmtree(snap)
+                remove_tree(snap)
             except Exception as e:
                 logger.warning(f"Snapshot cleanup failed for {snap}: {e}")
 

@@ -1,7 +1,6 @@
 import json
 import logging
 import os
-import shutil
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -885,7 +884,7 @@ class Orchestrator:
         the user's repo. Instead, stash any uncommitted work to a named
         stash and hard-reset to the agent branch's starting commit.
         """
-        from utils.workspace import resolve_task_workspace
+        from utils.workspace import remove_tree, resolve_task_workspace
         from agents.coding.git_manager import stash_and_reset, unstash_preexisting_changes
 
         task = self.db.get_task(task_id) or {"task_id": task_id}
@@ -910,7 +909,7 @@ class Orchestrator:
             logger.error(f"Refusing to wipe {workspace!r}: not a task folder inside {WORKSPACE_DIR}")
             return
         if os.path.exists(workspace):
-            shutil.rmtree(workspace)
+            remove_tree(workspace)
             logger.debug(f"Wiped workspace for {task_id}")
         from utils import sandbox
         sandbox.remove_state(workspace)

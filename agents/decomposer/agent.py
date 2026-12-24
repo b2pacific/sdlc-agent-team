@@ -1,6 +1,7 @@
 from __future__ import annotations
 import logging
 import re
+from graphlib import CycleError, TopologicalSorter
 
 from config import MAX_DECOMPOSITION_DEPTH, MAX_SUBTASKS
 from utils.result_types import DecompositionResult, SubTaskSpec
@@ -183,13 +184,24 @@ class DecomposerAgent:
         valid = {s.sub_id for s in out}
         for s in out:
             s.depends_on = [d for d in s.depends_on if d and d in valid and d != s.sub_id]
-        return out
+        # Dependencies first: a task can only depend on one that already exists.
+        by_id = {s.sub_id: s for s in out}
+        try:
+            return [by_id[i] for i in TopologicalSorter(
+                {s.sub_id: s.depends_on for s in out}).static_order()]
+        except CycleError:
+            earlier: set[str] = set()
+            for s in out:
+                s.depends_on = [d for d in s.depends_on if d in earlier]
+                earlier.add(s.sub_id)
+            return out
 
     def _materialize(self, parent_id: str, depth: int, result: DecompositionResult) -> list[str]:
         if self._db is None:
             return []
         child_depth = depth + 1
         spawned: list[str] = []
+        workspace_path = (self._db.get_task(parent_id) or {}).get("workspace_path")
 
         def _full_id(sub_id: str) -> str:
             return f"{parent_id}__{sub_id}"
@@ -202,11 +214,16 @@ class DecomposerAgent:
             hint = s.pipeline_hint or "full_sdlc"
             desc = f"Pipeline type: {hint}\n\n{s.description}"
             deps = [_full_id(d) for d in s.depends_on]
+            # shortcut: sub-tasks in an existing project share its one checkout, so they
+            # run one by one, each on top of the last; give each a clone to run in parallel.
+            if workspace_path and spawned and spawned[-1] not in deps:
+                deps.append(spawned[-1])
             try:
                 self._db.create_task(
                     task_id=cid,
                     description=desc,
                     depends_on=deps,
+                    workspace_path=workspace_path,
                     metadata={"parent_task_id": parent_id, "depth": child_depth},
                 )
                 spawned.append(cid)
@@ -230,6 +247,7 @@ class DecomposerAgent:
                         task_id=agg_id,
                         description=desc,
                         depends_on=list(spawned),
+                        workspace_path=workspace_path,
                         metadata={"parent_task_id": parent_id, "depth": child_depth,
                                   "aggregation": True},
                     )

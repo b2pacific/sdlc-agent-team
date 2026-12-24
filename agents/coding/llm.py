@@ -197,6 +197,8 @@ def _build_user_content(
         parts.append("\nEXISTING WORKSPACE FILES: (none — workspace is empty)")
 
     parts.append(f"\nTASK: {task.get('description', '')}")
+    if task.get("handoff_note"):
+        parts.append(task["handoff_note"])
 
     # Only feed previous_error back when it's something the agent can act on.
     # Infrastructure errors (truncation, timeout, empty response) are filtered

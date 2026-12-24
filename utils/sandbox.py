@@ -332,7 +332,7 @@ def sandbox_env(base_env: dict, workspace: str, proxy_port: int | None) -> dict:
         # download modules when it can't write there. Give each task its own, and
         # keep sharing the module cache, which is writable.
         "GOPATH": os.path.join(state, "gopath"),
-        "GOMODCACHE": env.get("GOMODCACHE") or os.path.join(_real("~"), "go/pkg/mod"),
+        "GOMODCACHE": env.get("GOMODCACHE") or os.path.join(_real("~"), "go", "pkg", "mod"),
         "CARGO_INSTALL_ROOT": os.path.join(state, "cargo"),
         "GEM_HOME": os.path.join(state, "gem"),
         "PIP_DISABLE_PIP_VERSION_CHECK": "1",

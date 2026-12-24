@@ -332,6 +332,13 @@ class DatabaseManager:
         ).fetchone()
         return row["cnt"] == 0
 
+    def get_dependencies(self, task_id: str) -> list[str]:
+        """Ids of the tasks *task_id* waits for, in the order they were given."""
+        rows = self._execute(
+            "SELECT depends_on FROM task_deps WHERE task_id = ? ORDER BY rowid", (task_id,)
+        ).fetchall()
+        return [r["depends_on"] for r in rows]
+
     def get_failed_dependencies(self, task_id: str) -> list[dict]:
         """Dependencies of *task_id* that ended in a failure status."""
         from utils.task_status import FAILURE_TERMINAL_STATUSES

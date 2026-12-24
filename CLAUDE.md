@@ -304,6 +304,8 @@ GitHub calls use the `gh` CLI with `GIT_IDENTITY` (your own login for `user`, th
 
 Internal task workspaces (`workspace/<task_id>`) live inside this repo's checkout, so each one is made **its own git repository** by the coding agent (`git_manager.ensure_workspace_repo`: `main` branch, default `.gitignore`, a "workspace baseline" commit recorded as `original_commit`). Every sandboxed command in an internal workspace also gets `GIT_CEILING_DIRECTORIES=<WORKSPACE_DIR>`, so git can never discover — and stage or commit into — the orchestrator's own repo. `WorkspaceToolRunner` strips a re-stated workspace prefix (`workspace/<task>/foo.py` → `foo.py`) when no such real subdirectory exists.
 
+**Hand-off between tasks** (`git_manager.merge_workspace`): before coding starts in an internal workspace, the finished work of every task in `depends_on` is merged in with git (carried as a bundle file, because a sandbox can't read another task's folder). `original_commit` is the point after those merges, so later stages see only the task's own changes. Files changed differently by two dependencies are committed with conflict markers and named in the coding prompt (`handoff_note`); coding fails while a marker remains. Files ignored by git are not handed on. Sub-tasks of a task with a `workspace_path` share that checkout, so the decomposer chains them to run one at a time.
+
 ## Concurrency
 
 The orchestrator uses a `ThreadPoolExecutor` (size `WORKER_THREADS`) to run task pipelines concurrently. An in-memory `_active` set prevents the same task from being dispatched twice.

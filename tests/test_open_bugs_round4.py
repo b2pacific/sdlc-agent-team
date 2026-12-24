@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import subprocess
 
 import pytest
 
@@ -25,7 +26,11 @@ class _Rules:
 
 @pytest.fixture()
 def asks(tmp_path):
-    (tmp_path / "out").symlink_to(tmp_path.parent)
+    if os.name == "nt":  # symlinks need extra rights on Windows; junctions don't
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(tmp_path / "out"), str(tmp_path.parent)],
+                       check=True, capture_output=True)
+    else:
+        (tmp_path / "out").symlink_to(tmp_path.parent)
     rc = RiskChecker(_Rules(), "t", str(tmp_path))
     return lambda command: rc.check_command(command) is not None
 
