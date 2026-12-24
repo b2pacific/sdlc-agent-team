@@ -82,7 +82,8 @@ class CodingAgent:
             if checkout.info(task) and self._db and self._db.get_parts(task_id):
                 task["handoff_note"] = _JOIN_NOTE
 
-        runner = WorkspaceToolRunner(workspace, base_runner=tool_runner)
+        runner = WorkspaceToolRunner(workspace, base_runner=tool_runner,
+                                     original_commit=task.get("original_commit"))
 
         # The loop's resolver decides success from parse + workspace state.
         # Infrastructure exceptions propagate up so the executor classifier

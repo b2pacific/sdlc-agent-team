@@ -400,7 +400,8 @@ def _workspace_root(cwd: str) -> str:
 
 
 def _run_windows(command: str | list, cwd: str, timeout: float | None, env: dict,
-                 proxy_port: int | None) -> subprocess.CompletedProcess:
+                 proxy_port: int | None, workspace: str | None = None
+                 ) -> subprocess.CompletedProcess:
     from config import SANDBOX_NETWORK
     from utils import win_sandbox
     if isinstance(command, list):
@@ -408,7 +409,7 @@ def _run_windows(command: str | list, cwd: str, timeout: float | None, env: dict
     else:
         cmdline = win_sandbox.shell_command(_WIN_PYTHON3.sub(r"\1python", command))
         encoding = locale.getpreferredencoding(False)
-    workspace = _workspace_root(cwd)
+    workspace = _workspace_root(workspace or cwd)
     try:
         code, out, err = win_sandbox.run(
             cmdline, _real(cwd), workspace, state_dir(workspace),
@@ -423,8 +424,12 @@ def _run_windows(command: str | list, cwd: str, timeout: float | None, env: dict
 
 
 def run(command: str | list, cwd: str, timeout: float | None = None,
-        env: dict | None = None, trusted: bool = False) -> subprocess.CompletedProcess:
+        env: dict | None = None, trusted: bool = False,
+        workspace: str | None = None) -> subprocess.CompletedProcess:
     """Run *command* inside the sandbox.
+
+    *workspace* is the task folder whose sandbox to use, when *cwd* is a folder
+    outside it that this sandbox may also use (its state dir).
 
     A string goes through the shell (``/bin/sh -c``, or cmd.exe on Windows); a
     list is executed directly, with no shell parsing of its arguments.
@@ -454,11 +459,11 @@ def run(command: str | list, cwd: str, timeout: float | None = None,
             from utils import egress_proxy
             proxy_port = egress_proxy.start(SANDBOX_ALLOWED_DOMAINS)
         if st.backend == "appcontainer":
-            return _run_windows(command, cwd, timeout, base, proxy_port)
-        full_env = sandbox_env(base, cwd, proxy_port)
-        argv = [SANDBOX_EXEC, "-p", build_profile(cwd)]
+            return _run_windows(command, cwd, timeout, base, proxy_port, workspace)
+        full_env = sandbox_env(base, workspace or cwd, proxy_port)
+        argv = [SANDBOX_EXEC, "-p", build_profile(workspace or cwd)]
     else:
-        full_env = with_git_ceiling(dict(base), cwd)
+        full_env = with_git_ceiling(dict(base), workspace or cwd)
         argv = []
 
     shell = False

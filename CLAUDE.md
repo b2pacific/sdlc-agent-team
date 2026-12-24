@@ -327,6 +327,12 @@ A task with a `workspace_path` whose pipeline writes code or tests (`coding`, `q
 
 Coding, QA, the reviewer and both `review_deep` stages get the repository's `AGENTS.md`, `CLAUDE.md`, `.claude/CLAUDE.md`, `.github/copilot-instructions.md` and `.cursorrules` in their prompt (24,000 characters together; identical files once), the paths of `AGENTS.md` / `CLAUDE.md` in subfolders, and a pointer to `CONTRIBUTING.md`. A file missing from a task's clone, because the user keeps it out of git, is read from the user's checkout. Links that leave the repository are ignored. The task and the user's notes win over these files. The user's personal `~/.claude/CLAUDE.md` and files in parent folders are not used.
 
+### Tests that already failed (`utils/original_code.py`)
+
+Coding, QA and the reviewer have a tool `run_on_original_code(command)` when the task started from existing code. It runs the command on a throwaway copy of the workspace reset to `original_commit`, with git-ignored files and installed packages kept, in the same sandbox. Nothing runs up front: it costs nothing unless a test fails.
+
+QA marks such a failure `pre_existing`, but `settle_old_failures` only accepts it when that test is reported as failed in the output of a run on the original code, and never for a test the task names. Accepted ones become `skipped`, are listed in the QA summary, and don't send the code back. `qa_only` has no such tool: it reports every failure.
+
 ## Concurrency
 
 The orchestrator uses a `ThreadPoolExecutor` (size `WORKER_THREADS`) to run task pipelines concurrently. An in-memory `_active` set prevents the same task from being dispatched twice.
@@ -385,6 +391,7 @@ Agents run shell commands on the host, so every agent-chosen command is constrai
 | `utils/win_sandbox.py` | Windows AppContainer backend: permissions, toolchains, processes, proxy relay |
 | `utils/egress_proxy.py` | Domain-allowlisting HTTP(S) proxy for sandboxed commands |
 | `utils/command_policy.py` | Pre-execution command policy (hard deny, read-only mode, risk rules → approval) |
+| `utils/original_code.py` | Runs a command on the code as it was before the task, to tell old test failures from new ones |
 | `utils/repo_instructions.py` | The repository's `AGENTS.md` / `CLAUDE.md` etc. for the prompts of agents that write or judge code |
 | `utils/checkout.py` | Per-task clone of the user's repository, and copying the result back as a branch |
 | `utils/safe_env.py` | Credential-free env + git safety overrides for agent and local-git subprocesses |

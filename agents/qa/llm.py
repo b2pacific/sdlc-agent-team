@@ -292,7 +292,7 @@ WORKFLOW:
    - RECORD as a genuine failure (do NOT fix) if the implementation contradicts the spec/task: wrong value, unexpected panic/throw, violating a stated contract or edge case, incorrect output. These are bugs in the code under test, not in the tests.
    - Never weaken a test to make it pass: you may change an expectation only when you can quote spec/task text that says the implementation's behaviour is the required (or an allowed) one. If the spec backs the test, the code is wrong.
    - If you are sure a test's expectation contradicts the spec but cannot get the test itself working, report it with status "failed", "failure_cause": "test", and the quote in "spec_reference". Every other failure is "failure_cause": "implementation".
-   - Do NOT try the same fix twice. If a fix did not resolve the failure, re-read the error from scratch — there is a second root cause.
+<<OLD_FAILURES>>   - Do NOT try the same fix twice. If a fix did not resolve the failure, re-read the error from scratch — there is a second root cause.
 
 6. If a test fails because the implementation is incorrect — record it as a genuine failure. Do NOT modify the implementation.
 
@@ -360,6 +360,7 @@ QA_SYSTEM_PROMPT = _fill({
     "GIVEN": "You have been given structured test cases from a TestDesigner that describe what should be tested.",
     "WRITE": "Write test files that implement the provided test cases.",
     "OTHER_TESTS": "the test cases you were handed are",
+    "OLD_FAILURES": "",
     "PASSED_ID": "<case_id of every test case whose tests all passed>",
     "TEST_ID": "<case_id from test_cases input>",
     "ACCOUNT": "Every other passed case goes in `passed` as just its case_id. Account for every test case you were given.",
@@ -376,6 +377,8 @@ QA_GAPS_PROMPT = _fill({
    - Don't repeat what is already covered. Keep it compact: parametrize, no docstrings, no comments that restate the code. If everything is proven already, write nothing and just run the suite.
    - Batch your work: read all the files you need in one command.""",
     "OTHER_TESTS": "the existing tests are",
+    "OLD_FAILURES": """   - When a test that existed before this task fails and you have run_on_original_code, run it there before you blame the change. If it fails there too and the task doesn't ask for it to be fixed, report it with status "failed", "failure_cause": "pre_existing" and, as test_id, the test's full id as the test runner prints it (e.g. tests/test_a.py::test_x). overall_status stays "failed"; such failures are checked and set aside afterwards.
+""",
     "PASSED_ID": "<name of every test function you added that passed>",
     "TEST_ID": "<test function name>",
     "ACCOUNT": "Tests you added that passed go in `passed` by name only. A failure in an existing test belongs in `results` too.",

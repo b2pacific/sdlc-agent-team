@@ -260,3 +260,22 @@ memory $0.01 (no router call: the pipeline was pinned).
   stage added "no sleeping" to the spec. The same round also fixed a real minor bug (refilled
   tokens lost when the clock steps back).
 - There is no full_sdlc run from before the cost changes to compare with.
+
+## Old test failures and planted bugs, 2026-12-25 (one run each unless noted)
+
+Agents can now run a failing test on the code as it was before the task
+(`utils/original_code.py`). Task: add a function to a module where two unrelated tests
+already failed. "Without" is the same code with the tool turned off.
+
+| Pipeline | Tool | Result | Cost | Time | Retries |
+|---|---|---|---|---|---|
+| build_and_test | without | stuck in needs_input, code correct | $0.93 | 307s | 8 |
+| build_and_test | with | qa_passed | $0.15 | 50s | 0 |
+| full_sdlc | with | qa_passed | $0.28 | 77s | 0 |
+
+`eval/bug_catch`: 10/10 planted bugs caught (all by QA), 1/5 clean cases wrongly rejected, $1.49.
+
+- The rejected one is `clean_flatten_dict`, over `flatten({}, sep='')`: the code raises, QA expects
+  `{}`. Not new: in 5 repeats each, the version before this change rejected it 4 times and this
+  one 2 times. The task says "an empty top-level dict returns {}", so QA has a point and the
+  case may need changing.

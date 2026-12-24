@@ -1,6 +1,8 @@
 from __future__ import annotations
 import logging
+import re
 from utils.retry import retry
+from utils.original_code import names_failure
 from utils.workspace import resolve_task_workspace
 from utils.result_types import QAResult
 from agents.qa.llm import run_qa_loop
@@ -37,7 +39,10 @@ class QAAgent:
         code_analysis = code_analysis or {}
 
         workspace, _ = resolve_task_workspace(task)
-        runner = WorkspaceToolRunner(workspace)
+        # With given test cases the job is to report on the code as it is, old bugs
+        # included; otherwise QA judges the task's change.
+        runner = WorkspaceToolRunner(
+            workspace, original_commit=None if test_cases else task.get("original_commit"))
         retest = {"previous_report": previous_report} if previous_report else {}
 
         if progress_callback:
@@ -51,6 +56,8 @@ class QAAgent:
         status = result.get("overall_status", "failed")
         summary = result.get("summary", "")
         results = full_results(result, test_cases)
+        status, summary = settle_old_failures(
+            status, summary, results, runner.original_output, task.get("description", ""))
         status, summary = settle_wrong_tests(status, summary, results)
 
         if progress_callback:
@@ -104,6 +111,39 @@ def full_results(report: dict, test_cases: list) -> list:
         logger.warning(f"QA did not report on {len(missing)} test case(s): {missing[:20]}")
     return results + [{"test_id": c, "name": names[c], "status": "skipped",
                        "skip_reason": "not reported by QA"} for c in missing]
+
+
+def settle_old_failures(status: str, summary: str, results: list,
+                        original_output: list[str], description: str) -> tuple[str, str]:
+    """Don't send code back to coding for tests that failed before the task.
+
+    QA's word isn't enough: the test must be reported as failed in the output of a
+    run on the original code. A test the task names is never excused.
+    """
+    if status != "failed":
+        return status, summary
+    failing = [r for r in results
+               if isinstance(r, dict) and r.get("status") in ("failed", "error")]
+    old = []
+    for r in failing:
+        if str(r.get("failure_cause", "")).strip().lower() != "pre_existing":
+            continue
+        test = str(r.get("test_id") or r.get("name") or "").strip()
+        bare = re.split(r"::|\.", test.split("[")[0])[-1]      # without file, class, parameters
+        named = bare and re.search(rf"(?<!\w){re.escape(bare)}(?!\w)", description)
+        if not named and any(names_failure(out, test) for out in original_output):
+            old.append((test, r))
+        else:
+            logger.info(f"QA: not accepting that {test!r} failed before the task")
+    if not old:
+        return status, summary
+    for _, r in old:
+        r["status"] = "skipped"
+        r["skip_reason"] = "already failed before this task"
+    names = ", ".join(t for t, _ in old[:10]) + (", ..." if len(old) > 10 else "")
+    logger.info(f"QA: {len(old)} failing test(s) already failed before the task: {names}")
+    return ("passed" if len(old) == len(failing) else status,
+            f"{summary} ({len(old)} test(s) already failed before this task: {names})")
 
 
 def _is_wrong_test(r: dict) -> bool:
