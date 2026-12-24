@@ -106,6 +106,7 @@ def test_resume_runs_only_what_is_missing(tmp_path, monkeypatch):
         return run
     monkeypatch.setattr(bench, "TASKS_DIR", str(tasks))
     monkeypatch.setattr(bench, "RUNS_DIR", str(runs))
+    monkeypatch.setattr(bench, "RESULTS_LOG", str(tmp_path / "RESULTS.md"))
     monkeypatch.setattr(bench, "expected_total", lambda t: 1)
     monkeypatch.setattr(bench, "run_hidden_tests", lambda *a, **k: {
         "passed": 1, "failed": 0, "total": 1, "error": "", "output": ""})
@@ -126,3 +127,20 @@ def test_resume_runs_only_what_is_missing(tmp_path, monkeypatch):
     assert len(list(runs.iterdir())) == 1 and len(json.loads(path.read_text())) == 4
     main("--resume", "latest")
     assert len(calls) == 4
+
+
+def test_every_run_is_logged_once(tmp_path):
+    from eval.bench_vs_claude_code import log_run
+    log = tmp_path / "RESULTS.md"
+    log.write_text("# log\n")
+
+    def result(cost):
+        return [{"task": "a", "difficulty": "easy", "system": "team", "expected": 1, "wall_s": 1,
+                 "score": {"passed": 1, "total": 1, "error": "", "output": ""},
+                 "meta": {"status": "qa_passed", "cost_usd": cost, "cost_by_stage": {"qa": cost}}}]
+    log_run(result(1.0), "/x/run1", "m", str(log))
+    log_run(result(2.0), "/x/run2", "m", str(log))
+    log_run(result(3.0), "/x/run1", "m", str(log))      # resumed
+    text = log.read_text()
+    assert text.startswith("# log\n") and text.count("## Run run1") == 1
+    assert "qa $3.00" in text and "qa $2.00" in text and "$1.00" not in text

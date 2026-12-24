@@ -122,6 +122,9 @@ class PipelineExecutor:
         # the upstream LLM stages). Clear the marker so a fresh failure here
         # doesn't wrongly re-trigger resume.
         if resume_from:
+            agents = [s.agent for s in stages]
+            if resume_from == "test_designer" and resume_from not in agents and "qa" in agents:
+                resume_from = "qa"      # QA designs its own tests in this pipeline
             try:
                 idx = self._find_stage_index(resume_from)
                 stage_idx = idx

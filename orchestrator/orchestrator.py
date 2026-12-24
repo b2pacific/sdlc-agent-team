@@ -1,3 +1,4 @@
+import contextlib
 import json
 import logging
 import os
@@ -30,6 +31,7 @@ from agents.delivery.agent import DeliveryAgent
 from agents.context_scout.agent import ContextScoutAgent
 from agents.decomposer.agent import DecomposerAgent
 from agents.test_designer.agent import TestDesignerAgent
+from utils.llm_client import current_agent, get_stage_usage, reset_task_cost
 from agents.research.agent import ResearchAgent
 from agents.memory.agent import MemoryAgent
 from agents.reflection.agent import ReflectionAgent
@@ -504,7 +506,8 @@ class Orchestrator:
             if pipeline_def is None:
                 # Route: determine which agents are needed
                 resume_from = None
-                pipeline_def = route_task(task)
+                with self._charged_to(task_id, "router"):
+                    pipeline_def = route_task(task)
                 validate_pipeline(pipeline_def)
                 self.db.save_pipeline(
                     task_id,
@@ -660,6 +663,35 @@ class Orchestrator:
         except Exception as e:
             logger.debug(f"[{task_id}] could not stop sandbox processes: {e}")
 
+    @contextlib.contextmanager
+    def _charged_to(self, task_id: str, name: str):
+        """Add the LLM calls made in this block to the task's saved cost.
+
+        The executor counts only its own stages, so the routing call before it and
+        the memory call after it were missing from every task's cost.
+        """
+        reset_task_cost()
+        token = current_agent.set(name)
+        try:
+            yield
+        finally:
+            current_agent.reset(token)
+            try:
+                spent = get_stage_usage()
+                if spent:
+                    meta = self.db.get_task_metadata(task_id) or {}
+                    saved = meta.setdefault("usage_by_stage", {})
+                    for agent, totals in spent.items():
+                        row = saved.setdefault(agent, {})
+                        for key, value in totals.items():
+                            row[key] = round(row.get(key, 0) + value, 6)
+                    meta["cost_usd_total"] = round(
+                        float(meta.get("cost_usd_total") or 0.0)
+                        + sum(t["cost_usd"] for t in spent.values()), 6)
+                    self.db.set_task_metadata(task_id, meta)
+            except Exception as e:  # noqa: BLE001 — bookkeeping only
+                logger.debug(f"[{task_id}] could not save the {name} cost: {e}")
+
     def _post_pipeline(self, task_id: str):
         try:
             task = self.db.get_task(task_id)
@@ -672,12 +704,13 @@ class Orchestrator:
 
             # Extract memories from this pipeline run
             try:
-                self._memory.run(
-                    action="store",
-                    task=task,
-                    pipeline_result={"status": task.get("status", "")},
-                    stage_outputs={},
-                )
+                with self._charged_to(task_id, "memory"):
+                    self._memory.run(
+                        action="store",
+                        task=task,
+                        pipeline_result={"status": task.get("status", "")},
+                        stage_outputs={},
+                    )
             except Exception as e:
                 logger.warning(f"Memory extraction failed for {task_id}: {e}")
 

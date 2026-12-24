@@ -25,39 +25,33 @@ def _patch_verify(monkeypatch, payload):
 
 class TestVerdict:
     def test_no_criteria_and_nothing_derivable_passes_through(self, tmp_path, monkeypatch):
-        import agents.verifier.agent as mod
-        monkeypatch.setattr(mod, "derive_acceptance_criteria", lambda *a, **k: [])
+        _patch_verify(monkeypatch, {"criteria": [], "oracles": []})
         res = VerifierAgent().run(_task(tmp_path), acceptance_criteria=[])
         assert res.verdict == "verified"
+        assert res.summary == "No acceptance criteria to verify."
 
     def test_no_spec_derives_criteria_and_verifies(self, tmp_path, monkeypatch):
         """build_and_test has no PM stage: criteria come from the description."""
         import agents.verifier.agent as mod
-        monkeypatch.setattr(mod, "derive_acceptance_criteria",
-                            lambda *a, **k: ["get on missing key returns None"])
         seen = {}
 
         def fake_verify(task, criteria, *a, **k):
-            seen["criteria"] = criteria
-            return {"criteria": [{"criterion": criteria[0], "status": "unmet"}],
+            seen.update(criteria=criteria, derive=k["derive"])
+            return {"criteria": [{"criterion": "get returns None", "status": "unmet"}],
                     "oracles": []}
 
         _patch_verify(monkeypatch, None)
         monkeypatch.setattr(mod, "verify", fake_verify)
         res = VerifierAgent().run(_task(tmp_path), acceptance_criteria=[])
-        assert seen["criteria"] == ["get on missing key returns None"]
+        assert seen == {"criteria": [], "derive": True}
         assert res.verdict == "unmet"
         assert "derived from the task description" in res.summary
 
-    def test_derivation_failure_passes_through(self, tmp_path, monkeypatch):
-        import agents.verifier.agent as mod
-
-        def boom(*a, **k):
-            raise ValueError("bad json")
-
-        monkeypatch.setattr(mod, "derive_acceptance_criteria", boom)
-        res = VerifierAgent().run(_task(tmp_path), acceptance_criteria=[])
-        assert res.verdict == "verified"
+    def test_an_answer_without_requirements_is_an_error_not_a_pass(self, monkeypatch):
+        import agents.verifier.llm as llm
+        monkeypatch.setattr(llm, "call_llm", lambda *a, **k: '{"criteria": []}')
+        with pytest.raises(ValueError, match="requirements"):
+            llm.verify({"description": "d"}, [], {}, [], {}, derive=True)
 
     def test_all_satisfied_is_verified(self, tmp_path, monkeypatch):
         _patch_verify(monkeypatch, {
@@ -199,3 +193,11 @@ class TestOracleCommandNormalization:
                 "run_command": "cd '/definitely/not/the/workspace' && python3 verify_oracle_1.py"}
         res = VerifierAgent()._run_oracles("t1", str(tmp_path), [spec])
         assert res[0]["executed"] and res[0]["passed"] is True, res[0]
+
+
+def test_verifier_model_is_pinned_apart_from_the_tier():
+    """Sonnet 5.6 at the smart tier's effort is the setup eval/bug_catch tested."""
+    import config
+    from utils.model_router import AGENT_TIERS
+    assert config.CLAUDE_CODE_AGENT_MODEL_OVERRIDES["verifier"].startswith("claude-")
+    assert AGENT_TIERS["verifier"] == "smart"

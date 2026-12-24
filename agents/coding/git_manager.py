@@ -142,7 +142,9 @@ def _generate_commit_message(task_id: str, description: str, diff: str) -> str:
     return f"chore({task_id}): apply agent changes"
 
 
-def commit_changes(task_id, workspace, branch_name=None, task_description: str = ""):
+def commit_changes(task_id, workspace, branch_name=None, task_description: str = "",
+                   message: str = ""):
+    """Commit everything in *workspace*. Without a *message* a model writes one."""
     env = _local_git_env()
     _run(["git", "add", "-A"], cwd=workspace, env=env)
 
@@ -151,7 +153,9 @@ def commit_changes(task_id, workspace, branch_name=None, task_description: str =
         logger.info(f"No changes to commit for {task_id}")
         return
 
-    msg = _generate_commit_message(task_id, task_description, diff.stdout)
+    lines = str(message or "").strip().splitlines()
+    msg = (lines[0].strip()[:100] if lines
+           else _generate_commit_message(task_id, task_description, diff.stdout))
     # argv form: the message is LLM-written and must never reach a shell.
     result = _run(["git", "commit", "-m", msg], cwd=workspace, env=env)
     if result.returncode != 0:

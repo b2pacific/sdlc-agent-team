@@ -66,12 +66,16 @@ ROUTER_MODEL = os.environ.get("ROUTER_MODEL", FAST_MODEL)
 # Per-agent escape hatch. Keys are agent names from utils/model_router.AGENT_TIERS;
 # values are model name strings that override the tier-based default.
 AGENT_MODEL_OVERRIDES: dict[str, str] = {}
-CLAUDE_CODE_AGENT_MODEL_OVERRIDES: dict[str, str] = {}
+CLAUDE_CODE_AGENT_MODEL_OVERRIDES: dict[str, str] = {
+    # Half the price of Opus 5.6, and in eval/bug_catch it caught the same bugs. It keeps
+    # the smart tier's effort: that is what was tested (eval/bench/RESULTS.md, 2026-12-24).
+    "verifier": os.getenv("CLAUDE_CODE_VERIFIER_MODEL", "claude-sonnet-5-6"),
+}
 
 # Claude Code subprocess backend (alternative to OpenAI API)
 USE_CLAUDE_CODE            = os.getenv("USE_CLAUDE_CODE", "true").lower() == "true"
-CLAUDE_CODE_SMART_MODEL    = os.getenv("CLAUDE_CODE_SMART_MODEL", os.getenv("CLAUDE_CODE_MODEL", "claude-sonnet-4-6"))
-CLAUDE_CODE_FAST_MODEL     = os.getenv("CLAUDE_CODE_FAST_MODEL",  "claude-haiku-4-5")
+CLAUDE_CODE_SMART_MODEL    = os.getenv("CLAUDE_CODE_SMART_MODEL", os.getenv("CLAUDE_CODE_MODEL", "claude-sonnet-5-6"))
+CLAUDE_CODE_FAST_MODEL     = os.getenv("CLAUDE_CODE_FAST_MODEL",  "claude-haiku-5-5")
 # Deprecated alias — kept so existing .env keeps working.
 CLAUDE_CODE_MODEL          = CLAUDE_CODE_SMART_MODEL
 
@@ -257,6 +261,7 @@ _KNOWN_CLAUDE_CODE_VARS = frozenset({
     "USE_CLAUDE_CODE",
     "CLAUDE_CODE_MODEL",  # deprecated alias, still read
     "CLAUDE_CODE_SMART_MODEL",
+    "CLAUDE_CODE_VERIFIER_MODEL",
     "CLAUDE_CODE_FAST_MODEL",
     "CLAUDE_CODE_SMART_MAX_TURNS",
     "CLAUDE_CODE_FAST_MAX_TURNS",
