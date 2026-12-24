@@ -166,6 +166,19 @@ def commit_changes(task_id, workspace, branch_name=None, task_description: str =
         logger.info(f"Committed changes for {task_id}: {msg}")
 
 
+def amend_or_commit(workspace, message: str, amend: bool) -> None:
+    """Commit everything, with *amend* as part of the last commit, which must be a local
+    one made a moment ago."""
+    env = _local_git_env()
+    _run(["git", "add", "-A"], cwd=workspace, env=env)
+    if _run(["git", "diff", "--cached", "--quiet"], cwd=workspace, env=env).returncode == 0:
+        return
+    r = _run(["git", "commit", "-q", *(["--amend", "--no-edit"] if amend else ["-m", message])],
+             cwd=workspace, env=env)
+    if r.returncode != 0:
+        logger.error(f"Git commit failed: {r.stderr}")
+
+
 _DEFAULT_GITIGNORE = (
     ".venv/\nvenv/\n__pycache__/\n*.pyc\n.pytest_cache/\nnode_modules/\n"
     ".DS_Store\n"

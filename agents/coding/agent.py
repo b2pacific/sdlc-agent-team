@@ -9,12 +9,14 @@ from utils.workspace_tools import WorkspaceToolRunner
 from utils.tool_runner import tool_runner
 from agents.coding.llm import run_coding_loop
 from agents.coding.git_manager import (
+    amend_or_commit,
     commit_changes,
     capture_repo_state,
     create_agent_branch,
     ensure_workspace_repo,
     has_commit,
     merge_workspace,
+    stash_and_reset,
     stash_preexisting_changes,
     unresolved_clashes,
 )
@@ -129,7 +131,11 @@ class CodingAgent:
                     warnings=warnings + (raw.get("warnings", []) or []),
                 )
 
+        report = None
         if success:
+            from utils import repo_checks
+            before = capture_repo_state(workspace)[1]
+            report = repo_checks.check(task, workspace)     # also repairs the formatting
             try:
                 commit_changes(task_id, workspace, branch_name=task.get("agent_branch"),
                                task_description=task.get("description", ""),
@@ -137,6 +143,11 @@ class CodingAgent:
             except Exception as e:
                 logger.warning(f"{task_id}: commit failed (non-fatal): {e}")
                 warnings.append(f"git commit failed: {e}")
+            report = self._fix_check_problems(task, workspace, runner, report, before)
+            repo_checks.record(self._db, task_id, report)
+            if report.problems:
+                warnings.append("The repository's checks still report new problems:\n"
+                                + report.describe()[:1500])
 
         return CodingResult(
             success=success,
@@ -145,6 +156,40 @@ class CodingAgent:
             error=raw.get("error", ""),
             warnings=warnings + (raw.get("warnings", []) or []),
         )
+
+    def _fix_check_problems(self, task: dict, workspace: str, runner, report, before):
+        """Have the model fix what the repository's checks report about the new code.
+
+        On top of the committed work, so nothing is redone, and a fix that breaks the
+        build is thrown away. *before* is the commit from before the task's own one.
+        """
+        from config import REPO_CHECK_FIX_ROUNDS
+        from utils import repo_checks, usage_pause
+        from utils.build_check import run_build_check
+        from utils.stage_context import is_cancelled
+        for _ in range(REPO_CHECK_FIX_ROUNDS):
+            done = capture_repo_state(workspace)[1]
+            if not report.problems or not done:
+                break
+            logger.info(f"{task['task_id']}: fixing new problems from {', '.join(report.problems)}")
+            note = {"handoff_note": repo_checks.FIX_NOTE + report.describe(), "review_feedback": None}
+            try:
+                ok = run_coding_loop(task={**task, **note}, workspace_path=workspace,
+                                     runner=runner).get("success")
+            except Exception as e:
+                if usage_pause.is_paused() or is_cancelled():
+                    raise
+                logger.warning(f"{task['task_id']}: fixing them failed: {e}")
+                ok = False
+            if not ok or not run_build_check(workspace, task.get("original_commit"))[0]:
+                stash_and_reset(workspace, done, "checks")
+                break
+            again = repo_checks.check(task, workspace)
+            amend_or_commit(workspace, "fix: resolve lint and type errors", amend=done != before)
+            if again.problems == report.problems:
+                break       # no progress
+            report = again
+        return report
 
     def _ensure_agent_branch(self, task: dict, workspace: str, warnings: list[str]):
         if task.get("agent_branch"):

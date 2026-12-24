@@ -238,6 +238,7 @@ These step types come from the old Planner/Builder plan format. The Coding agent
 | `REPO_CACHE_DIR` | `<workspace>/_repo_cache` | Where `clone_if_missing` clones org repos not found locally |
 | `LOCAL_WRITE_EXTRA_ROOTS` | `""` | Extra roots `write_local_file` may write into, beyond DEV_ROOTS/workspace/repo-cache/temp |
 | `ISOLATED_CHECKOUTS` | `true` | Tasks that change an existing repository work in their own clone and return a branch (see **Task workspaces**) |
+| `REPO_CHECKS` / `REPO_CHECK_FIX_ROUNDS` / `REPO_CHECK_TIMEOUT_SEC` | `true` / `2` / `180` | Run the repository's own linters and type checkers on a task's changes; how often new problems go back to the coding agent; limit per check |
 | `CLEANUP_AFTER_DAYS` | `7` | Delete clones of finished tasks and unused installed packages after this many days (see **Task workspaces**). `0` = never |
 | `CONTEXT_SCOUT_ENABLED` / `CONTEXT_SCOUT_MAX_TURNS` | `false` / `12` | Opt-in pre-flight context stage and its tool-turn budget |
 | `DECOMPOSITION_ENABLED` | `false` | Opt-in: makes the `decompose` pipeline selectable |
@@ -349,6 +350,17 @@ A task with a `workspace_path` whose pipeline writes code or tests (`coding`, `q
 
 Coding, QA, the reviewer and both `review_deep` stages get the repository's `AGENTS.md`, `CLAUDE.md`, `.claude/CLAUDE.md`, `.github/copilot-instructions.md` and `.cursorrules` in their prompt (24,000 characters together; identical files once), the paths of `AGENTS.md` / `CLAUDE.md` in subfolders, and a pointer to `CONTRIBUTING.md`. A file missing from a task's clone, because the user keeps it out of git, is read from the user's checkout. Links that leave the repository are ignored. The task and the user's notes win over these files. The user's personal `~/.claude/CLAUDE.md` and files in parent folders are not used.
 
+### The repository's own checks (`utils/repo_checks.py`)
+
+After the compile gate, the coding agent runs the linters, formatters and type checkers the repository itself configures, on the files the task changed: gofmt, golangci-lint, cargo fmt, clippy, ruff, black, flake8, mypy, and the `lint` / `typecheck` / `format:check` scripts in `package.json`; `make lint` only when none of these apply.
+
+- Only new problems count. A check that complains runs again on a copy of the code from before the task, and lines it already said there (ignoring numbers) are left out. Checks run on throwaway copies, because many `lint` scripts rewrite files.
+- Formatting is repaired without a model, only in files that were well formatted before.
+- The rest goes to the coding agent (`_fix_check_problems`, at most `REPO_CHECK_FIX_ROUNDS` times), on top of its committed work and as part of the same commit. A fix that breaks the build is thrown away.
+- What is left never fails the task. It becomes a warning, and the result is listed in the PR description.
+- When QA adds tests, the checks run again and repair the formatting; other problems in QA's tests are only reported.
+- Missing Python tools are installed for the task, in the version the repository pins. Other missing tools, and scripts whose packages aren't installed, are reported as not run.
+
 ### Tests that already failed (`utils/original_code.py`)
 
 Coding, QA and the reviewer have a tool `run_on_original_code(command)` when the task started from existing code. It runs the command on a throwaway copy of the workspace reset to `original_commit`, with git-ignored files and installed packages kept, in the same sandbox. Nothing runs up front: it costs nothing unless a test fails.
@@ -416,6 +428,7 @@ Agents run shell commands on the host, so every agent-chosen command is constrai
 | `agents/delivery/followup.py` | Review comments and merge conflicts on the team's open PRs → another round of the task |
 | `utils/secret_scan.py` | Finds passwords and keys in unpublished commits before delivery pushes them |
 | `utils/cleanup.py` | Deletes finished tasks' clones and unused installed packages |
+| `utils/repo_checks.py` | Runs the repository's own linters, formatters and type checkers, and keeps only new problems |
 | `utils/original_code.py` | Runs a command on the code as it was before the task, to tell old test failures from new ones |
 | `utils/repo_instructions.py` | The repository's `AGENTS.md` / `CLAUDE.md` etc. for the prompts of agents that write or judge code |
 | `utils/checkout.py` | Per-task clone of the user's repository, and copying the result back as a branch |

@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager
 
 from utils import sandbox
 
@@ -98,6 +99,17 @@ def _installed_from(workspace: str) -> bool:
 def run(command: str, workspace: str, commit: str, timeout: float) -> subprocess.CompletedProcess:
     """Run *command* on the workspace as it was at *commit*. Raises OriginalCodeError,
     or TimeoutExpired like ``sandbox.run``."""
+    workspace = os.path.realpath(workspace)
+    with copy_of(workspace, commit) as (copy, env):
+        # A command that names the workspace by its full path would test the new code.
+        command = re.sub(rf"{re.escape(workspace)}(?![\w.-])", lambda _: copy, command)
+        return sandbox.run(command, cwd=copy, workspace=workspace, timeout=timeout, env=env)
+
+
+@contextmanager
+def copy_of(workspace: str, commit: str | None = None):
+    """A throwaway copy of the workspace, as it is or as it was at *commit*: its path and
+    the environment for commands in it. Raises OriginalCodeError."""
     from utils.safe_env import scrubbed_env
     from utils.workspace import remove_tree
     workspace = os.path.realpath(workspace)
@@ -107,7 +119,7 @@ def run(command: str, workspace: str, commit: str, timeout: float) -> subprocess
     try:
         try:
             _copy(workspace, copy)
-            for args in (["reset", "--hard", "--quiet", commit], ["clean", "-fdq"]):
+            for args in (["reset", "--hard", "--quiet", commit], ["clean", "-fdq"]) if commit else ():
                 r = _git(args, copy, workspace)
                 if r.returncode != 0:
                     raise OriginalCodeError(f"git {args[0]} failed: {r.stderr.strip()[-300:]}")
@@ -117,9 +129,7 @@ def run(command: str, workspace: str, commit: str, timeout: float) -> subprocess
         if _installed_from(workspace):
             paths = [os.path.join(copy, "src"), copy, env.get("PYTHONPATH", "")]
             env["PYTHONPATH"] = os.pathsep.join(p for p in paths if p)
-        # A command that names the workspace by its full path would test the new code.
-        command = re.sub(rf"{re.escape(workspace)}(?![\w.-])", lambda _: copy, command)
-        return sandbox.run(command, cwd=copy, workspace=workspace, timeout=timeout, env=env)
+        yield copy, env
     finally:
         try:
             remove_tree(parent)
