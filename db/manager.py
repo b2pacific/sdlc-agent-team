@@ -236,6 +236,24 @@ class DatabaseManager:
         ).fetchall()
         return [r["task_id"] for r in rows]
 
+    def get_tasks_not_in(self, statuses: list[str]) -> list[dict]:
+        rows = self._execute(
+            f"SELECT task_id FROM tasks WHERE status NOT IN ({','.join('?' * len(statuses))})",
+            tuple(statuses)).fetchall()
+        return [self.get_task(r["task_id"]) for r in rows]
+
+    def has_unfinished_dependents(self, task_id: str, finished: list[str]) -> bool:
+        return any(t["task_id"] != task_id and task_id in self.get_dependencies(t["task_id"])
+                   for t in self.get_tasks_not_in(finished))
+
+    def forget_checkout(self, task_id: str, source: str, metadata: dict) -> None:
+        """Point a finished task back at the user's repository. Leaves updated_at alone:
+        this isn't activity on the task."""
+        self._execute(
+            "UPDATE tasks SET workspace_path = ?, agent_branch = NULL, original_commit = NULL, "
+            "metadata_json = ? WHERE task_id = ?", (source, json.dumps(metadata), task_id))
+        self._commit()
+
     def update_task_status(self, task_id: str, status: str):
         self._execute(
             "UPDATE tasks SET status = ?, updated_at = ? WHERE task_id = ?",
@@ -856,22 +874,23 @@ class DatabaseManager:
 
     def store_memory(self, memory_type: str, category: str, content: str,
                      tags: list, source_task_id: str = "",
-                     relevance_score: float = 0.0) -> int:
+                     relevance_score: float = 0.0, repo: str | None = None) -> int:
         now = _now()
         cur = self._execute(
             "INSERT INTO memories "
             "(memory_type, category, content, tags_json, source_task_id, "
-            "relevance_score, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "relevance_score, repo, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (memory_type, category, content, json.dumps(tags),
-             source_task_id or None, relevance_score, now, now),
+             source_task_id or None, relevance_score, repo, now, now),
         )
         self._commit()
         return cur.lastrowid
 
     def query_memories(self, keywords: list, memory_type: str = None,
                        category: str = None, limit: int = 10,
-                       min_score: float = 0.0) -> list:
+                       min_score: float = 0.0, repo: str | None = None) -> list:
+        """With *repo*, only memories about that project or about none in particular."""
         from config import MEMORY_DECAY_LAMBDA, MEMORY_QUERY_FETCH_MULTIPLIER
 
         conditions = []
@@ -889,6 +908,10 @@ class DatabaseManager:
         if category:
             conditions.append("category = ?")
             params.append(category)
+
+        if repo is not None:
+            conditions.append("(repo IS NULL OR repo = ?)")
+            params.append(repo)
 
         if min_score > 0.0:
             conditions.append("relevance_score >= ?")

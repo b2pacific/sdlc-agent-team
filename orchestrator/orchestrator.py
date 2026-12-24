@@ -151,6 +151,7 @@ class Orchestrator:
         self._monitor_future = None
         self._last_self_monitor_check: float = 0.0
         self._last_pr_check: float = 0.0
+        self._last_clean_up: float = 0.0
         self._pr_future = None
 
     def start(self):
@@ -169,7 +170,7 @@ class Orchestrator:
             while True:
                 steps = [self._ingest_task_files, self._check_schedules,
                          self._check_monitors, self._check_self_health,
-                         self._check_pull_requests,
+                         self._check_pull_requests, self._clean_up,
                          self._dispatch_ready_tasks]
                 _sweep_counter += 1
                 if _sweep_counter % 12 == 0:   # every ~60s at 5s interval
@@ -623,14 +624,30 @@ class Orchestrator:
         self._last_pr_check = time.time()
         self._pr_future = self._monitor_pool.submit(self._run_pr_sweep)
 
+    def _is_active(self, task_id: str) -> bool:
+        with self._active_lock:
+            return task_id in self._active
+
+    def _clean_up(self):
+        """Once a day, and at the start. On the same single thread as the PR check, so a
+        task can't get a follow-up round while its clone is being deleted."""
+        import config
+        if config.CLEANUP_AFTER_DAYS <= 0 or time.time() - self._last_clean_up < 86400:
+            return
+        self._last_clean_up = time.time()
+        self._monitor_pool.submit(self._run_clean_up)
+
+    def _run_clean_up(self):
+        from utils import cleanup
+        try:
+            cleanup.run(self.db, self._is_active)
+        except Exception as e:
+            logger.warning(f"Clean-up failed: {e}", exc_info=True)
+
     def _run_pr_sweep(self):
         from agents.delivery.followup import PRFollowup
-
-        def busy(task_id):
-            with self._active_lock:
-                return task_id in self._active
         try:
-            return PRFollowup(self.db, charge=self._charged_to).sweep(busy)
+            return PRFollowup(self.db, charge=self._charged_to).sweep(self._is_active)
         except Exception as e:
             logger.warning(f"Pull request check failed: {e}", exc_info=True)
             return []

@@ -2,6 +2,7 @@ from __future__ import annotations
 import json
 import logging
 from db.manager import DatabaseManager
+from utils.memory_recall import project_of
 from utils.retry import retry
 from utils.result_types import MemoryEntry, MemoryStoreResult, MemoryQueryResult
 from agents.memory.llm import extract_learnings
@@ -27,6 +28,7 @@ class MemoryAgent:
                 memory_type=kwargs.get("memory_type"),
                 limit=kwargs.get("limit", MEMORY_MAX_QUERY_RESULTS),
                 min_score=kwargs.get("min_score", 0.0),
+                repo=kwargs.get("repo"),
             )
         else:
             raise ValueError(f"Unknown memory action: {action}")
@@ -40,6 +42,7 @@ class MemoryAgent:
             return MemoryStoreResult(stored_count=0)
 
         entries = []
+        repo = project_of(task)
         for m in raw.get("memories", []):
             try:
                 self._db.store_memory(
@@ -48,6 +51,7 @@ class MemoryAgent:
                     content=m["content"],
                     tags=m.get("tags", []),
                     source_task_id=task.get("task_id", ""),
+                    repo=repo,
                 )
                 entries.append(MemoryEntry(
                     memory_type=m["memory_type"],
@@ -64,12 +68,13 @@ class MemoryAgent:
         return MemoryStoreResult(stored_count=len(entries), memories=entries)
 
     def _query(self, keywords: list, memory_type: str = None,
-               limit: int = None, min_score: float = 0.0) -> MemoryQueryResult:
+               limit: int = None, min_score: float = 0.0,
+               repo: str | None = None) -> MemoryQueryResult:
         if limit is None:
             limit = MEMORY_MAX_QUERY_RESULTS
 
         rows = self._db.query_memories(
-            keywords, memory_type=memory_type, limit=limit, min_score=min_score
+            keywords, memory_type=memory_type, limit=limit, min_score=min_score, repo=repo
         )
         memories = []
         for r in rows:
@@ -92,7 +97,7 @@ class MemoryAgent:
         return MemoryQueryResult(memories=memories)
 
     def _store_single(self, memory_type: str, category: str, content: str,
-                      tags: list, source_task_id: str = ""):
+                      tags: list, source_task_id: str = "", repo: str | None = None):
         """Store a single memory entry without LLM extraction. Used by ReflectionAgent."""
         try:
             self._db.store_memory(
@@ -101,6 +106,7 @@ class MemoryAgent:
                 content=content,
                 tags=tags,
                 source_task_id=source_task_id,
+                repo=repo,
             )
         except Exception as e:
             logger.warning(f"Failed to store single memory: {e}")

@@ -137,6 +137,9 @@ LOCAL_WRITE_EXTRA_ROOTS = [
 # workspace/_checkouts, and the result comes back as a branch (utils/checkout.py).
 # false = work directly in the repository; then run one task at a time per repository.
 ISOLATED_CHECKOUTS = (os.getenv("ISOLATED_CHECKOUTS") or "true").lower() == "true"
+# Delete a finished task's clone (once its work is in your repository) and installed
+# packages nobody used after this many days (utils/cleanup.py). 0 = never.
+CLEANUP_AFTER_DAYS = int(os.getenv("CLEANUP_AFTER_DAYS") or "7")
 
 # ---------------------------------------------------------------------------
 # Context-acquisition pre-flight stage (Workstream D). When enabled, a
@@ -433,6 +436,9 @@ DELIVERY_CI_POLL_SEC = int(os.getenv("DELIVERY_CI_POLL_SEC") or "20")
 DELIVERY_NO_CI_GRACE_SEC = int(os.getenv("DELIVERY_NO_CI_GRACE_SEC") or "90")
 # CI failures sent back to the coding agent before giving up.
 DELIVERY_MAX_CI_FIXES = int(os.getenv("DELIVERY_MAX_CI_FIXES") or "2")
+# Delivery refuses to push commits that seem to hold a password or key
+# (utils/secret_scan.py). Ids of findings you checked and want to let through:
+SECRET_SCAN_ALLOW = os.getenv("SECRET_SCAN_ALLOW") or ""
 # Opt-in: watch the open PRs of delivered tasks. Comments by people with write access
 # and merge conflicts send the task back to coding; the fix goes to the same PR.
 PR_FOLLOWUP_ENABLED = (os.getenv("PR_FOLLOWUP_ENABLED") or "false").lower() == "true"

@@ -20,6 +20,7 @@ temporal decay on top). Semantic recall via embeddings is a deliberate future
 upgrade — the knowledge agent already has an embedder to borrow.
 """
 import logging
+import os
 import re
 from typing import Any
 
@@ -66,6 +67,24 @@ def _extract_keywords(task: dict) -> list[str]:
     return list(seen.keys())
 
 
+def project_of(task: dict) -> str:
+    """The project a task's lessons belong to: "owner/name" on GitHub, so that every copy
+    of a repository counts as the same one; else its folder; "" without a repository."""
+    from agents.delivery.agent import parse_github_remote
+    from utils import checkout
+    path = checkout.info(task).get("source") or task.get("workspace_path")
+    if not path:
+        return ""
+    if not os.path.isdir(path):         # moved or deleted; the task's clone may still be there
+        path = task.get("workspace_path") or path
+    if not os.path.isdir(path):
+        return path
+    github = parse_github_remote(checkout._out(["config", "--get", "remote.origin.url"], path))
+    if github:
+        return "/".join(github).lower()
+    return os.path.realpath(checkout._out(["rev-parse", "--show-toplevel"], path) or path)
+
+
 def recall(task: dict, agent: str, db: Any,
            k: int = MEMORY_RECALL_TOP_K,
            min_score: float = MEMORY_RECALL_MIN_SCORE) -> list[dict]:
@@ -82,7 +101,8 @@ def recall(task: dict, agent: str, db: Any,
         if not keywords:
             task[TASK_KEY] = []
             return []
-        rows = db.query_memories(keywords=keywords, limit=k, min_score=min_score)
+        rows = db.query_memories(keywords=keywords, limit=k, min_score=min_score,
+                                 repo=project_of(task))
     except Exception as e:  # recall is best-effort — never break a pipeline
         logger.warning("Memory recall failed for %s/%s: %s",
                        task.get("task_id"), agent, e)

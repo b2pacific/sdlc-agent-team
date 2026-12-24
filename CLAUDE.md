@@ -238,6 +238,7 @@ These step types come from the old Planner/Builder plan format. The Coding agent
 | `REPO_CACHE_DIR` | `<workspace>/_repo_cache` | Where `clone_if_missing` clones org repos not found locally |
 | `LOCAL_WRITE_EXTRA_ROOTS` | `""` | Extra roots `write_local_file` may write into, beyond DEV_ROOTS/workspace/repo-cache/temp |
 | `ISOLATED_CHECKOUTS` | `true` | Tasks that change an existing repository work in their own clone and return a branch (see **Task workspaces**) |
+| `CLEANUP_AFTER_DAYS` | `7` | Delete clones of finished tasks and unused installed packages after this many days (see **Task workspaces**). `0` = never |
 | `CONTEXT_SCOUT_ENABLED` / `CONTEXT_SCOUT_MAX_TURNS` | `false` / `12` | Opt-in pre-flight context stage and its tool-turn budget |
 | `DECOMPOSITION_ENABLED` | `false` | Opt-in: makes the `decompose` pipeline selectable |
 | `MAX_DECOMPOSITION_DEPTH` / `MAX_SUBTASKS` | `2` / `8` | Decomposition recursion-depth and fan-out caps |
@@ -271,6 +272,7 @@ These step types come from the old Planner/Builder plan format. The Coding agent
 | `DELIVERY_CI_TIMEOUT_SEC` / `DELIVERY_CI_POLL_SEC` | `1200` / `20` | How long / how often the deliver stage waits on PR checks |
 | `DELIVERY_NO_CI_GRACE_SEC` | `90` | No checks after this long = the repo has no CI |
 | `DELIVERY_MAX_CI_FIXES` | `2` | CI failures sent back to coding before giving up |
+| `SECRET_SCAN_ALLOW` | `""` | Ids of secret-scan findings a human has checked and lets through (comma-separated) |
 | `PR_FOLLOWUP_ENABLED` / `PR_FOLLOWUP_INTERVAL` | `false` / `300` | Watch the PRs the team opened for comments and conflicts, and how often (seconds) |
 | `PR_FOLLOWUP_MAX_ROUNDS` / `PR_FOLLOWUP_QUIET_SEC` | `5` / `120` | Follow-up rounds per PR; how long nobody must have commented before a round starts |
 | `PR_FOLLOWUP_TRUSTED` | `""` | GitHub users whose PR comments count without write access: `owner/repo: alice bob; owner/other: carol`. No wildcards |
@@ -305,6 +307,10 @@ Opt in per task with `"deliver": true` in the task JSON (stored as task metadata
 
 Live test against real GitHub: `python eval/delivery_live.py` uses the private fixture repo `b2pacific/sdlc-agent-delivery-test` (no CI; never push to its `main`); details in `eval/RUNBOOK.md` §9.
 
+### Secrets are never pushed (`utils/secret_scan.py`)
+
+Before every push delivery checks all commits GitHub doesn't have yet, commit messages included (a key removed by a later commit would still be public). It looks for known key formats, private keys, passwords in URLs, random-looking values assigned to `password` / `token` / `api_key` (not in test files), newly added files such as `.env` or `id_rsa`, and the values of this machine's own secret environment variables. A finding, or a check that fails, means nothing is pushed: the delivery result is an error with file, line and id (never the value), and a human is notified. `SECRET_SCAN_ALLOW` lets checked findings through by id; there is no marker for the code, because agents write the code. The PR title and body are redacted.
+
 ### Following up on the PR (`agents/delivery/followup.py`, opt-in: `PR_FOLLOWUP_ENABLED`)
 
 Delivery remembers its PR in the task metadata (`pull_request`). A sweep every `PR_FOLLOWUP_INTERVAL` checks the open ones. A comment that asks for a change, or a conflict with the base branch, queues the **original task** again at `coding`, in the same clone and branch; QA, the verifier and delivery follow, and the commits go to the same PR.
@@ -336,7 +342,8 @@ A task with a `workspace_path` whose pipeline writes code or tests (`coding`, `q
 - A task that names no repository but depends on tasks that all worked in one continues there (`follow`). Not when one of them left code in its own folder, or with `"workspace_path": ""`.
 - Read-only pipelines (`review_only`, `review_deep`, `test_design`) read the user's checkout directly, unless they depend on a task that has a clone. Then they get a clone with that work merged in; `original_commit` stays before it, so it is what gets reviewed, and no branch is added to the user's repository.
 - Not a git worktree: that commits into the user's `.git`, which would have to be opened to agent commands.
-- Checkouts are not deleted automatically. `ISOLATED_CHECKOUTS=false` works directly in the repository, as before; then run one task at a time per repository.
+- Clean-up (`utils/cleanup.py`): once a day the orchestrator deletes the clones of tasks finished more than `CLEANUP_AFTER_DAYS` ago, and installed packages (`SANDBOX_STATE_DIR`) unused for as long. A clone stays when it has uncommitted changes or commits missing from the user's repository, when another task still depends on it, while its PR is being followed, or when a failed task's stash holds earlier attempts. A deleted clone is marked `removed` in the metadata; running the task again starts a new one. `workspace/<task_id>` folders are never deleted: they are the only copy of the result.
+- `ISOLATED_CHECKOUTS=false` works directly in the repository, as before; then run one task at a time per repository.
 
 ### The repository's own instructions (`utils/repo_instructions.py`)
 
@@ -407,6 +414,8 @@ Agents run shell commands on the host, so every agent-chosen command is constrai
 | `utils/egress_proxy.py` | Domain-allowlisting HTTP(S) proxy for sandboxed commands |
 | `utils/command_policy.py` | Pre-execution command policy (hard deny, read-only mode, risk rules → approval) |
 | `agents/delivery/followup.py` | Review comments and merge conflicts on the team's open PRs → another round of the task |
+| `utils/secret_scan.py` | Finds passwords and keys in unpublished commits before delivery pushes them |
+| `utils/cleanup.py` | Deletes finished tasks' clones and unused installed packages |
 | `utils/original_code.py` | Runs a command on the code as it was before the task, to tell old test failures from new ones |
 | `utils/repo_instructions.py` | The repository's `AGENTS.md` / `CLAUDE.md` etc. for the prompts of agents that write or judge code |
 | `utils/checkout.py` | Per-task clone of the user's repository, and copying the result back as a branch |
@@ -455,7 +464,7 @@ Agents run shell commands on the host, so every agent-chosen command is constrai
 Four capabilities let the team improve itself, watch its own health, verify it built the right thing, and escalate crisply instead of dead-ending.
 
 ### 1. Closed learning loop (`utils/memory_recall.py`)
-The Reflection → Memory relevance loop already existed (`orchestrator._post_pipeline` boosts/decays `relevance_score` by task outcome), but the core agents never *retrieved* memories, so it was starved of data. `memory_recall.recall(task, agent, db)` runs in the PM/coding/test_designer/verifier input resolvers: it pulls the top-`MEMORY_RECALL_TOP_K` relevant memories, logs the access (feeding the relevance loop), and stashes them on the task dict. Prompt builders render them via `format_recall_block(task)` — mirroring `format_steering_block`, so no `run()` signatures changed.
+The Reflection → Memory relevance loop already existed (`orchestrator._post_pipeline` boosts/decays `relevance_score` by task outcome), but the core agents never *retrieved* memories, so it was starved of data. `memory_recall.recall(task, agent, db)` runs in the PM/coding/test_designer/verifier input resolvers: it pulls the top-`MEMORY_RECALL_TOP_K` relevant memories, logs the access (feeding the relevance loop), and stashes them on the task dict. Each memory records its project (`memories.repo`, from `project_of`: `owner/name` on GitHub, else the folder, `""` for tasks without a repository); a task only sees memories of its own project and those that apply everywhere (`NULL`: older ones, and reflection findings that span projects). Prompt builders render them via `format_recall_block(task)` — mirroring `format_steering_block`, so no `run()` signatures changed.
 
 ### 2. Self-monitoring (`agents/self_monitor/agent.py`)
 A periodic orchestrator sweep (`SELF_MONITOR_INTERVAL`) scores vital signs — rolling success rate over the last `SELF_MONITOR_WINDOW` terminal tasks, stuck-task count (reuses `get_orphaned_tasks`), escalation backlog (`needs_input` count) — and fires `monitor_alerts` against a reserved `__self__` monitor row (created by `db.ensure_system_monitor()`, `enabled=0` so the external sweep skips it). Alerts reuse the external monitor's WebSocket push + briefing surfacing and dedupe on a `[kind]` content prefix (`db.has_open_self_alert`).

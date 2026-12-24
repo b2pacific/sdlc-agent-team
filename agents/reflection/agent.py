@@ -2,6 +2,7 @@ from __future__ import annotations
 import logging
 from db.manager import DatabaseManager
 from agents.memory.agent import MemoryAgent
+from utils.memory_recall import project_of
 from utils.retry import retry
 from utils.result_types import ReflectionResult
 from agents.reflection.llm import analyze_outcomes
@@ -65,10 +66,13 @@ class ReflectionAgent:
             summary=raw.get("summary", ""),
         )
 
-        # 5. Store findings as memories
+        # 5. Store findings as memories. What spans several projects applies everywhere.
+        projects = {t["task_id"]: project_of(t) for t in tasks}
+        shared = set(projects.values())
+        repo = shared.pop() if len(shared) == 1 else None
         for pattern in result.patterns_detected:
             self._memory._store_single(
-                "semantic", "pattern", pattern, ["reflection"]
+                "semantic", "pattern", pattern, ["reflection"], repo=repo
             )
 
         for analysis in result.failure_analysis:
@@ -78,12 +82,12 @@ class ReflectionAgent:
             content = f"Task {task_id}: {root_cause} -> {recommendation}"
             self._memory._store_single(
                 "episodic", "error", content, ["reflection", "failure"],
-                source_task_id=task_id,
+                source_task_id=task_id, repo=projects.get(task_id, repo),
             )
 
         for suggestion in result.improvement_suggestions:
             self._memory._store_single(
-                "semantic", "decision", suggestion, ["reflection"]
+                "semantic", "decision", suggestion, ["reflection"], repo=repo
             )
 
         logger.info(
