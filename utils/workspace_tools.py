@@ -19,7 +19,7 @@ import re
 import subprocess
 
 from config import QA_COMMAND_TIMEOUT
-from utils import sandbox
+from utils import original_code, sandbox
 from utils.command_policy import check_command
 from utils.safe_env import scrubbed_env
 from utils.stage_context import get_stage, is_cancelled
@@ -263,20 +263,24 @@ class WorkspaceToolRunner:
 
     _CALL_LOG_CAP = 500   # bounds memory; coding loops rarely exceed 120 tool calls
 
-    def __init__(self, workspace: str, base_runner=None):
+    def __init__(self, workspace: str, base_runner=None, original_commit: str | None = None):
         self._workspace = workspace
         self._base = base_runner if base_runner is not None else tool_runner
         self._call_log: list[dict] = []
         stage = get_stage()
         self._agent = stage.agent if stage else ""
         self._allowed = workspace_tools_for(self._agent)
+        # With the task's starting commit, agents can also run things on the old code.
+        self._original = (original_commit if "run_command" in self._allowed
+                          and original_code.available(workspace, original_commit) else None)
+        self.original_output: list[str] = []        # full output of the runs on it
 
     @property
     def definitions(self) -> list:
         return self._base.definitions + [
             self._with_notes(d) for d in WORKSPACE_TOOL_DEFINITIONS
             if d["function"]["name"] in self._allowed
-        ]
+        ] + ([original_code.TOOL_DEFINITION] if self._original else [])
 
     @staticmethod
     def _with_notes(definition: dict) -> dict:
@@ -310,7 +314,7 @@ class WorkspaceToolRunner:
         self._call_log.append(entry)
 
     def execute(self, name: str, args: dict) -> dict:
-        if name in _ALL_WORKSPACE_TOOLS and is_cancelled():
+        if (name in _ALL_WORKSPACE_TOOLS or name == original_code.TOOL_NAME) and is_cancelled():
             # The stage that owns this call blew its wall-clock budget and a
             # retry may already be working in this workspace. Refuse.
             result = {
@@ -334,6 +338,9 @@ class WorkspaceToolRunner:
                                      bool(args.get("replace_all")))
         elif name == "run_command":
             result = self._run_command(args.get("command", ""))
+        elif name == original_code.TOOL_NAME:
+            result = (self._run_command(args.get("command", ""), original=True) if self._original
+                      else {"error": "This task did not start from existing code."})
         else:
             return self._base.execute(name, args)
         self._record(name, args, result)
@@ -468,7 +475,8 @@ class WorkspaceToolRunner:
         except Exception as e:
             return {"error": str(e)}
 
-    def _run_command(self, command: str, read_only: bool = False) -> dict:
+    def _run_command(self, command: str, read_only: bool = False,
+                     original: bool = False) -> dict:
         # Block direct access to module-cache paths (Go mod cache, site-packages,
         # ~/.m2, ~/.gradle). Agents must use resolve_dependency / read_dependency_source
         # tools instead so all dependency access is version-checked and cited.
@@ -498,10 +506,16 @@ class WorkspaceToolRunner:
         # no GitHub token, no git credential helper, no SSH agent.
         # LLM-chosen commands run in the OS sandbox (utils/sandbox.py).
         try:
-            result = sandbox.run(
-                command, cwd=self._workspace, timeout=QA_COMMAND_TIMEOUT,
-                env=scrubbed_env(),
-            )
+            if original:
+                result = original_code.run(command, self._workspace, self._original,
+                                           timeout=QA_COMMAND_TIMEOUT)
+                # Whatever the exit code: `pytest | tail` exits 0 with failing tests.
+                self.original_output.append(f"{result.stdout}\n{result.stderr}")
+            else:
+                result = sandbox.run(
+                    command, cwd=self._workspace, timeout=QA_COMMAND_TIMEOUT,
+                    env=scrubbed_env(),
+                )
             return {
                 "stdout": clip_output(result.stdout, _WORKSPACE_CMD_MAX),
                 "stderr": clip_output(result.stderr, _WORKSPACE_ERR_MAX),

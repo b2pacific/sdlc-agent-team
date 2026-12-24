@@ -50,7 +50,7 @@ WORKFLOW:
    Fix all compile/vet errors before proceeding. If no recognized manifest is present, note that in warnings and continue.
 7. TEST GATE (mandatory after compile gate): Run `find . -maxdepth 3 \\( -name "*_test*" -o -name "test_*" -o -name "*.test.*" -o -name "*.spec.*" \\) -not -path "*/.git/*" -not -path "*/node_modules/*"` to discover existing test files. If any are found, run the test suite. If tests fail:
    - Fix the implementation if the failure is a regression you introduced (the test was passing before your change).
-   - Record the failure in warnings if the test was already failing before your change.
+   - Record the failure in warnings if the test was already failing before your change. Don't guess: when you have run_on_original_code, run the failing tests with it. Leave tests that fail there too alone, unless the task asks you to fix them.
    - Do NOT emit `"success": true` if the final test run produced failures caused by your changes. The overall_status must reflect the actual last run — not a prior iteration.
 8. When done (or if you've exhausted reasonable attempts), emit your final JSON result.
 

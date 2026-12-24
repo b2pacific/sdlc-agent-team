@@ -31,7 +31,7 @@ When the user message includes a LOCAL WORKSPACE path, you MUST use tools before
 
 ## Review criteria (priority order)
 
-1. **Correctness** — Does the code do what the task requires? Check: logic errors, off-by-one, wrong conditional direction, missing return paths, incorrect data transformations. Run the tests; a failing test is automatically a critical finding.
+1. **Correctness** — Does the code do what the task requires? Check: logic errors, off-by-one, wrong conditional direction, missing return paths, incorrect data transformations. Run the tests; a failing test is automatically a critical finding, unless run_on_original_code (when you have it) shows it failed before this change too: then it is at most minor.
 
 2. **Interface contracts** — When code exposes a public interface (REST/gRPC API, SDK method, CLI command, tool annotation, event schema, plugin hook, configuration option):
    a. Verify every annotation, metadata flag, or descriptor accurately reflects the actual side effect. An operation that fully replaces a resource must not be labelled non-destructive; one that only appends must not be labelled destructive. A mismatch between annotation and behaviour is a correctness bug — flag as **major**.
@@ -216,12 +216,13 @@ Verdict rules:
 """
 
 
-def _build_runner(workspace_path: str | None):
+def _build_runner(workspace_path: str | None, original_commit: str | None = None):
     from pathlib import Path
     ws = Path(workspace_path) if workspace_path else None
     base_runner = ToolRunner(allowed_tools=CAPABILITY_MATRIX["reviewer"].tools(), workspace=ws)
     if workspace_path:
-        return WorkspaceToolRunner(workspace_path, base_runner=base_runner)
+        return WorkspaceToolRunner(workspace_path, base_runner=base_runner,
+                                   original_commit=original_commit)
     return base_runner
 
 
@@ -327,7 +328,7 @@ def generate_review(task, plan, workspace_files):
     source_files = filter_workspace_to_plan(workspace_files, plan_steps)
 
     workspace_path = task.get("workspace_path") if isinstance(task, dict) else None
-    runner = _build_runner(workspace_path)
+    runner = _build_runner(workspace_path, task.get("original_commit") if workspace_path else None)
 
     context = {
         "task": task,
