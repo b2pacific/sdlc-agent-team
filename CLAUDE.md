@@ -237,6 +237,7 @@ These step types come from the old Planner/Builder plan format. The Coding agent
 | `DEV_ROOTS` | `~/Documents,~/code,~/go/src,~/workspace,~/projects` | Roots scanned by `locate_repo`; also form the `write_local_file` allowlist |
 | `REPO_CACHE_DIR` | `<workspace>/_repo_cache` | Where `clone_if_missing` clones org repos not found locally |
 | `LOCAL_WRITE_EXTRA_ROOTS` | `""` | Extra roots `write_local_file` may write into, beyond DEV_ROOTS/workspace/repo-cache/temp |
+| `ISOLATED_CHECKOUTS` | `true` | Tasks that change an existing repository work in their own clone and return a branch (see **Task workspaces**) |
 | `CONTEXT_SCOUT_ENABLED` / `CONTEXT_SCOUT_MAX_TURNS` | `false` / `12` | Opt-in pre-flight context stage and its tool-turn budget |
 | `DECOMPOSITION_ENABLED` | `false` | Opt-in: makes the `decompose` pipeline selectable |
 | `MAX_DECOMPOSITION_DEPTH` / `MAX_SUBTASKS` | `2` / `8` | Decomposition recursion-depth and fan-out caps |
@@ -307,6 +308,18 @@ GitHub calls use the `gh` CLI with `GIT_IDENTITY` (your own login for `user`, th
 
 Internal task workspaces (`workspace/<task_id>`) live inside this repo's checkout, so each one is made **its own git repository** by the coding agent (`git_manager.ensure_workspace_repo`: `main` branch, default `.gitignore`, a "workspace baseline" commit recorded as `original_commit`). Every sandboxed command in an internal workspace also gets `GIT_CEILING_DIRECTORIES=<WORKSPACE_DIR>`, so git can never discover — and stage or commit into — the orchestrator's own repo. `WorkspaceToolRunner` strips a re-stated workspace prefix (`workspace/<task>/foo.py` → `foo.py`) when no such real subdirectory exists.
 
+### Tasks on an existing repository (`utils/checkout.py`)
+
+A task with a `workspace_path` whose pipeline writes code or tests (`coding`, `qa`, `verifier`) works in its own clone, `workspace/_checkouts/<task_id>`, on its own agent branch. The executor creates it before the first stage that isn't `context_scout` and points the task's `workspace_path` at it.
+
+- The user's checkout is never touched: not its files, current branch, index or stash. When a run ends or pauses, `publish` copies the agent branch into the user's repository. It never overwrites a branch someone else changed or that is checked out; then the work stays in the clone and the output says so.
+- The clone starts from the **committed** state of the current branch. Uncommitted changes are left out and reported in the output's `checkout.notes`. Ignored files (`.env`, `node_modules`), submodules and Git LFS contents aren't there either.
+- A task that depends on others in the same repository starts with their branches merged in; a conflict goes to a human.
+- Agents see the clone's path wherever the description names the repository (`localise`).
+- Read-only pipelines (`review_only`, `review_deep`, `test_design`) still read the user's checkout directly.
+- Not a git worktree: that commits into the user's `.git`, which would have to be opened to agent commands.
+- Checkouts are not deleted automatically. `ISOLATED_CHECKOUTS=false` works directly in the repository, as before; then run one task at a time per repository.
+
 ## Concurrency
 
 The orchestrator uses a `ThreadPoolExecutor` (size `WORKER_THREADS`) to run task pipelines concurrently. An in-memory `_active` set prevents the same task from being dispatched twice.
@@ -365,6 +378,7 @@ Agents run shell commands on the host, so every agent-chosen command is constrai
 | `utils/win_sandbox.py` | Windows AppContainer backend: permissions, toolchains, processes, proxy relay |
 | `utils/egress_proxy.py` | Domain-allowlisting HTTP(S) proxy for sandboxed commands |
 | `utils/command_policy.py` | Pre-execution command policy (hard deny, read-only mode, risk rules → approval) |
+| `utils/checkout.py` | Per-task clone of the user's repository, and copying the result back as a branch |
 | `utils/safe_env.py` | Credential-free env + git safety overrides for agent and local-git subprocesses |
 | `utils/workspace.py` | Shared workspace file reader; per-file cap 50 KB, aggregate cap 400 KB (safety net against token overflow) |
 | `utils/risk_checker.py` | Evaluates the DB risk rules for a shell command (called by `utils/command_policy.py`) |
@@ -398,7 +412,7 @@ Agents run shell commands on the host, so every agent-chosen command is constrai
 
 ## Error Recovery
 
-- Coding failure: error recorded on the task, workspace snapshotted then wiped (internal tasks) or stashed and reset (external repos), Coding retries with the error as context
+- Coding failure: error recorded on the task, workspace snapshotted then wiped (internal tasks) or stashed and reset (the task's clone of an existing repo), Coding retries with the error as context
 - Reviewer rejection / QA failure / Verifier `unmet`: findings fed back, Coding retries
 - Retries are counted per stage in memory; when a stage runs out, the task escalates to `needs_input`
 - A process crash leaves tasks in an in-progress status; on the next start `reset_stale_tasks()` puts them back to `pending`. A periodic sweep resets only tasks past `TASK_STALE_TIMEOUT` that no live worker owns; slow running tasks are left alone and reported by the self-monitor

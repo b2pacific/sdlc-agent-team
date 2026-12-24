@@ -133,6 +133,11 @@ LOCAL_WRITE_EXTRA_ROOTS = [
     if p.strip()
 ]
 
+# Tasks that change an existing repository work in their own clone of it, under
+# workspace/_checkouts, and the result comes back as a branch (utils/checkout.py).
+# false = work directly in the repository; then run one task at a time per repository.
+ISOLATED_CHECKOUTS = (os.getenv("ISOLATED_CHECKOUTS") or "true").lower() == "true"
+
 # ---------------------------------------------------------------------------
 # Context-acquisition pre-flight stage (Workstream D). When enabled, a
 # `context_scout` stage runs first on code/investigation pipelines: it gathers

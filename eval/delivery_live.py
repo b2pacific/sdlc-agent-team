@@ -143,7 +143,7 @@ def main() -> int:
     prs = gh_json("pr", "list", "--repo", repo, "--head", branch, "--state", "all", "--json", "number")
     check("exactly one PR for the branch", len(prs) == 1, str(prs))
 
-    subprocess.run(["git", "checkout", "-q", "main"], cwd=ws, check=True)
+    subprocess.run(["git", "checkout", "-q", "main"], cwd=task["workspace_path"], check=True)
     refused = DeliveryAgent().run(task)
     check("delivering from main is refused", refused.status == "error" and "Refusing" in refused.error,
           refused.error[:200])

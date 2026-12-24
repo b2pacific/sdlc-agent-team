@@ -157,6 +157,8 @@ def run_team(task: dict, ws: str, run_dir: str) -> dict:
     from main import seed_risk_rules
     from orchestrator.orchestrator import Orchestrator
     from utils import decider
+    import config
+    config.ISOLATED_CHECKOUTS = False   # ws is already a throwaway copy, and is what gets scored
 
     dbp = os.path.join(run_dir, f"team_{task['id']}.db")
     initialize_db(dbp)
