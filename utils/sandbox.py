@@ -391,7 +391,9 @@ def _workspace_root(cwd: str) -> str:
     from config import WORKSPACE_DIR
     cwd, root = _real(cwd), _real(WORKSPACE_DIR)
     if cwd.startswith(root + os.sep):
-        name = cwd[len(root) + 1:].split(os.sep)[0]
+        name, *rest = cwd[len(root) + 1:].split(os.sep)
+        if name == "_checkouts" and rest:       # utils/checkout.py
+            return os.path.join(root, name, rest[0])
         if not name.startswith("_"):  # _repo_cache, _sandbox: not task workspaces
             return os.path.join(root, name)
     return cwd

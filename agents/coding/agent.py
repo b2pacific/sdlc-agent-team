@@ -78,6 +78,10 @@ class CodingAgent:
                 logger.error(f"{task_id}: aborting before branch creation: {e}")
                 return CodingResult(success=False, error=str(e), warnings=warnings)
 
+            from utils import checkout
+            if checkout.info(task) and self._db and self._db.get_parts(task_id):
+                task["handoff_note"] = _JOIN_NOTE
+
         runner = WorkspaceToolRunner(workspace, base_runner=tool_runner)
 
         # The loop's resolver decides success from parse + workspace state.

@@ -13,7 +13,7 @@ from config import (
     OUTPUTS_DIR, WORKSPACE_DIR, RETRY_ALERT_THRESHOLD, TASK_COST_CEILING_USD,
     STAGE_WALLCLOCK_BUDGET_SEC, STAGE_WALLCLOCK_BUDGET_OVERRIDES, WORKER_THREADS,
 )
-from utils import task_inbox, usage_pause
+from utils import checkout, task_inbox, usage_pause
 from utils.llm_client import reset_task_cost, get_task_cost, get_stage_usage
 from utils.result_types import (
     PipelineDefinition,
@@ -291,6 +291,25 @@ class PipelineExecutor:
                     )
                     return
 
+            # ----- Own clone of the user's repository ----------------------
+            # Here, not at the start: context_scout may only just have found it, and
+            # a task that gets split needs the work of its parts.
+            if agent_name not in ("context_scout", "decomposer"):
+                if checkout.needed(task, [s.agent for s in stages]):
+                    try:
+                        checkout.prepare(task, self._db)
+                    except checkout.CheckoutError as e:
+                        logger.error(f"[{task_id}] no checkout: {e}")
+                        self._stage_started = _stage_clock.time()
+                        self._escalate_or_fail(
+                            task_id, agent_name, f"Could not prepare the repository: {e}",
+                            human_only=True)
+                        return
+                    # Keep what was added in memory (steering notes).
+                    task = {**task, **self._db.get_task(task_id)}
+                if agent_name != "deliver":     # the PR text quotes the user's words
+                    task = checkout.localise(task)
+
             # Crash-recovery checkpoint: a restart resumes near here instead of
             # re-running the whole pipeline (see db.reset_stale_tasks).
             try:
@@ -509,8 +528,14 @@ class PipelineExecutor:
         output = self._write_output(task_id, ctx.stage_outputs, steering_applied)
         if self._pipeline.pipeline_type in ("research_quick", "research_deep"):
             self._write_research_md(task_id, ctx.stage_outputs)
+        extra = get_task_cost()
+        done = output.get("checkout")
+        if done:
+            where = (f"✓ Done: branch {done['branch']} in {done['repo']}" if done["published"]
+                     else f"✓ Done, no branch added to {done['repo']}")
+            extra = {**extra, "message": " ".join([where, *done["notes"]])}
         self._notify(task_id, self._pipeline.terminal_status,
-                     result=output.get("result"), extra=get_task_cost())
+                     result=output.get("result"), extra=extra)
         logger.info(
             f"Pipeline '{self._pipeline.pipeline_type}' completed for {task_id} "
             f"-> {self._pipeline.terminal_status}"
@@ -843,6 +868,15 @@ class PipelineExecutor:
             "agent": agent_name, "resume_after": when,
         })
 
+    def _publish_checkout(self, task_id: str) -> dict:
+        """Hand the task's branch to the user's repository; what to put in the output."""
+        try:
+            report = checkout.publish(task_id, self._db)
+        except Exception as e:  # noqa: BLE001 — the work is still in the checkout
+            logger.warning(f"[{task_id}] could not publish the task's branch: {e}", exc_info=True)
+            return {}
+        return {"checkout": report} if report else {}
+
     def _decisions(self, task_id: str) -> list:
         try:
             from utils import decider
@@ -869,6 +903,7 @@ class PipelineExecutor:
                     "error": (error_context or "")[:2000],
                     "autonomous_decisions": self._decisions(task_id),
                     "cost_usd_total": round(self._spent_total(), 4),
+                    **self._publish_checkout(task_id),
                 }, f, indent=2)
         except Exception as write_err:
             logger.warning(f"Failed to write status output for {task_id}: {write_err}")
@@ -934,6 +969,7 @@ class PipelineExecutor:
                 "failed_stage": agent_name,
                 "error_type": type(exc).__name__,
                 "error": str(exc),
+                **self._publish_checkout(task_id),
             }
             with open(output_path, "w") as f:
                 json.dump(payload, f, indent=2)
@@ -970,6 +1006,7 @@ class PipelineExecutor:
             "pipeline_type": self._pipeline.pipeline_type,
             "status": self._pipeline.terminal_status,
             "result": last_result.model_dump() if last_result else None,
+            **self._publish_checkout(task_id),
         }
         if delivery is not None and delivery is not last_result:
             output["delivery"] = delivery.model_dump()
@@ -1030,6 +1067,7 @@ class PipelineExecutor:
             "status": "cancelled",
             "cancellation_reason": reason,
             "completed_stages": completed_stages,
+            **self._publish_checkout(task_id),
         }
         if steering_applied:
             payload["steering_notes_applied"] = steering_applied
