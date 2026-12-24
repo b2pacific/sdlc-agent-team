@@ -7,8 +7,9 @@ coding stage, in the same clone and on the same branch. QA, the verifier and del
 then run as usual, and the new commits are pushed to the same PR.
 
 Hard rules, in code:
-- only comments by people with write access to the repository count: anyone can comment
-  on a public PR, and these comments become instructions for the agents;
+- only comments by people with write access to the repository, or listed for it in
+  PR_FOLLOWUP_TRUSTED, count: anyone can comment on a public PR, and these comments
+  become instructions for the agents;
 - nothing is posted, merged into the base branch or force-pushed. Conflicts are
   resolved by merging the base branch into the PR's branch;
 - at most PR_FOLLOWUP_MAX_ROUNDS rounds per PR, each with its own cost ceiling.
@@ -18,6 +19,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import subprocess
 from datetime import datetime, timezone
 
@@ -43,6 +45,30 @@ Return STRICT JSON only: {"change_requested": true|false, "reason": "<short>"}""
 
 class FollowupError(RuntimeError):
     """This PR can't be handled right now."""
+
+
+_REPO = re.compile(r"[\w.-]+/[\w.-]+")
+_LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
+
+
+def listed_reviewers(setting: str, repo: str) -> set[str]:
+    """Lower-case logins listed for *repo* in ``owner/repo: alice bob; other/repo: carol``.
+    Anything unclear is left out with a warning: no wildcards, no entry for every repo."""
+    found = set()
+    for entry in filter(None, (e.strip() for e in setting.split(";"))):
+        name, colon, people = entry.partition(":")
+        if not colon or not _REPO.fullmatch(name.strip()):
+            logger.warning(f"PR_FOLLOWUP_TRUSTED: ignoring {entry!r}, expected 'owner/repo: user user'")
+            continue
+        if name.strip().lower() != repo.lower():
+            continue
+        for person in re.split(r"[\s,]+", people.strip()):
+            person = person.removeprefix("@")
+            if _LOGIN.fullmatch(person):
+                found.add(person.lower())
+            elif person:
+                logger.warning(f"PR_FOLLOWUP_TRUSTED: ignoring {person!r}, not a GitHub user name")
+    return found
 
 
 def record(db, task_id: str, repo: str, number: int, url: str) -> None:
@@ -80,7 +106,7 @@ def notes_for(task: dict | None) -> list[str]:
     lines = [f"This task's work is finished and in the open pull request {pr.get('url')}. "
              "Change only what is needed for the points below; keep everything else."]
     if now.get("request"):
-        lines.append("People with write access to the repository commented on it. Do what they "
+        lines.append("Reviewers the user trusts commented on it. Do what they "
                      "ask, also where it differs from the original task. Change nothing for "
                      f"questions and remarks:\n{now['request']}")
     if now.get("base"):
@@ -149,7 +175,9 @@ class PRFollowup:
         asked = [c for c in fresh if c["user"] in trusted and not c["bot"]]
         for c in fresh:
             if c not in asked:
-                logger.info(f"[{task_id}] ignoring a comment by {c['user']}: no write access")
+                logger.info(f"[{task_id}] ignoring a comment by {c['user']}: "
+                            + ("a bot" if c["bot"] else "no known write access to "
+                               f"{pr['repo']}, and not in PR_FOLLOWUP_TRUSTED"))
         handled = sorted(seen | {c["key"] for c in fresh})
         if asked and not self._wants_change(task_id, asked):
             asked = []
@@ -225,10 +253,12 @@ class PRFollowup:
                       key=lambda c: c["at"])
 
     def _trusted(self, repo: str, users: set[str]) -> set[str]:
-        """Those with write access. GitHub only tells people who can push themselves, so
-        on a repository we can't push to nobody counts."""
-        trusted = set()
-        for user in sorted(users - {""}):
+        """Those the user listed for *repo*, and those with write access. GitHub tells the
+        latter only to people who can push, so elsewhere only the list counts."""
+        import config
+        listed = listed_reviewers(config.PR_FOLLOWUP_TRUSTED, repo)
+        trusted = {u for u in users if u.lower() in listed}
+        for user in sorted(users - trusted - {""}):
             r = self._gh(["api", f"repos/{repo}/collaborators/{user}/permission",
                           "--jq", ".permission"])
             if r.returncode == 0:

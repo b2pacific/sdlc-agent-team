@@ -273,6 +273,7 @@ These step types come from the old Planner/Builder plan format. The Coding agent
 | `DELIVERY_MAX_CI_FIXES` | `2` | CI failures sent back to coding before giving up |
 | `PR_FOLLOWUP_ENABLED` / `PR_FOLLOWUP_INTERVAL` | `false` / `300` | Watch the PRs the team opened for comments and conflicts, and how often (seconds) |
 | `PR_FOLLOWUP_MAX_ROUNDS` / `PR_FOLLOWUP_QUIET_SEC` | `5` / `120` | Follow-up rounds per PR; how long nobody must have commented before a round starts |
+| `PR_FOLLOWUP_TRUSTED` | `""` | GitHub users whose PR comments count without write access: `owner/repo: alice bob; owner/other: carol`. No wildcards |
 | `AUTONOMY_LEVEL` | `autonomous` | `supervised` (humans answer everything), `autonomous` (tech-lead decider answers what a human doesn't own), `unattended` (also times out human-owned questions) |
 | `MAX_AUTONOMOUS_DECISIONS` | `3` | Escalations the decider may resolve per task before a human is required |
 | `NEEDS_INPUT_TIMEOUT_HOURS` | `24` | `unattended` only: fail a task parked in `needs_input` this long, with a report |
@@ -308,7 +309,7 @@ Live test against real GitHub: `python eval/delivery_live.py` uses the private f
 
 Delivery remembers its PR in the task metadata (`pull_request`). A sweep every `PR_FOLLOWUP_INTERVAL` checks the open ones. A comment that asks for a change, or a conflict with the base branch, queues the **original task** again at `coding`, in the same clone and branch; QA, the verifier and delivery follow, and the commits go to the same PR.
 
-- Only comments by people with write access count (`collaborators/<user>/permission`); bots never do. GitHub shows that permission only to people who can push, so on a repository you can't push to, comments are ignored and only conflicts are handled.
+- Only comments by people with write access (`collaborators/<user>/permission`) or listed for that repository in `PR_FOLLOWUP_TRUSTED` count; bots never do. GitHub shows the permission only to people who can push, so on a repository you can't push to, only the list counts.
 - A fast-model call skips comments that ask for nothing ("thanks"). A "changes requested" review always counts. It waits until nobody has commented for `PR_FOLLOWUP_QUIET_SEC`.
 - Conflicts: the base branch is merged into the PR's branch (`git_manager.merge_ref`), never the other way round, and nothing is force-pushed. Commits others pushed to the PR are merged in first. `original_commit` moves to the merged base, so its changes don't count as the task's own.
 - What was asked reaches every stage as a steering note (`notes_for`), so QA and the verifier don't reject it as breaking the original task. `start_commit` is set per round: a failed attempt undoes only that round.

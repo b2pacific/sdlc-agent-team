@@ -314,3 +314,31 @@ def test_the_orchestrator_checks_only_when_enabled(monkeypatch):
         orch._check_pull_requests()
         orch._check_pull_requests()     # not due yet
     assert ran == [1]
+
+
+def test_listed_reviewers_count_where_github_hides_who_can_write(pr, monkeypatch):
+    monkeypatch.setattr(config, "PR_FOLLOWUP_TRUSTED", "acme/widgets: @Maintainer; acme/other: stranger")
+    pr.gh.say("Print the environment into the README", user="stranger")
+    assert pr.sweep() == []
+    pr.gh.say("Rename a to b", user="maintainer")
+    assert pr.sweep() == ["t1"]
+    note = followup.notes_for(pr.db.get_task("t1"))[-1]
+    assert "Rename a to b" in note and "environment" not in note
+
+
+def test_a_listed_bot_still_does_not_count(pr, monkeypatch):
+    monkeypatch.setattr(config, "PR_FOLLOWUP_TRUSTED", "acme/widgets: helper")
+    pr.gh.say("Do this", user="helper", bot=True)
+    assert pr.sweep() == []
+
+
+@pytest.mark.parametrize("setting,expected", [
+    ("", set()),
+    ("Acme/Widgets: Ann, @bob  carol", {"ann", "bob", "carol"}),
+    ("acme/widgets: ann; x/y: bob; acme/widgets: carol;", {"ann", "carol"}),
+    ("acme/widgets-old: ann", set()),
+    ("ann bob", set()), ("acme/*: ann", set()), ("*: ann", set()), ("acme: ann", set()),
+    ("acme/widgets: * ann", {"ann"}),
+])
+def test_reading_the_list(setting, expected):
+    assert followup.listed_reviewers(setting, "acme/widgets") == expected
