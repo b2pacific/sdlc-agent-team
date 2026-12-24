@@ -47,6 +47,7 @@ AGENT_TIERS: dict[str, str] = {
     "knowledge":           "fast",
     "monitor":             "fast",
     "escalation":          "fast",
+    "pr_followup":         "fast",      # does a PR comment ask for a change?
     # Tech-lead decider: answers the team's own escalations / questions —
     # judgment-heavy, so smart tier.
     "decider":             "smart",

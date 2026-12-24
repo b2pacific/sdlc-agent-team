@@ -227,6 +227,15 @@ class DatabaseManager:
         ).fetchall()
         return [dict(r) for r in rows]
 
+    def get_tasks_with_open_pr(self, key: str, statuses: list[str]) -> list[str]:
+        """Ids of tasks in *statuses* whose metadata[*key*] says their PR is open."""
+        rows = self._execute(
+            "SELECT task_id FROM tasks WHERE json_extract(metadata_json, ?) = 1 "
+            f"AND status IN ({','.join('?' * len(statuses))}) ORDER BY id",
+            (f"$.{key}.open", *statuses),
+        ).fetchall()
+        return [r["task_id"] for r in rows]
+
     def update_task_status(self, task_id: str, status: str):
         self._execute(
             "UPDATE tasks SET status = ?, updated_at = ? WHERE task_id = ?",

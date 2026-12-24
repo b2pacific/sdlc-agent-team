@@ -433,6 +433,14 @@ DELIVERY_CI_POLL_SEC = int(os.getenv("DELIVERY_CI_POLL_SEC") or "20")
 DELIVERY_NO_CI_GRACE_SEC = int(os.getenv("DELIVERY_NO_CI_GRACE_SEC") or "90")
 # CI failures sent back to the coding agent before giving up.
 DELIVERY_MAX_CI_FIXES = int(os.getenv("DELIVERY_MAX_CI_FIXES") or "2")
+# Opt-in: watch the open PRs of delivered tasks. Comments by people with write access
+# and merge conflicts send the task back to coding; the fix goes to the same PR.
+PR_FOLLOWUP_ENABLED = (os.getenv("PR_FOLLOWUP_ENABLED") or "false").lower() == "true"
+PR_FOLLOWUP_INTERVAL = int(os.getenv("PR_FOLLOWUP_INTERVAL") or "300")
+# Rounds per PR. Each one may spend up to TASK_COST_CEILING_USD.
+PR_FOLLOWUP_MAX_ROUNDS = int(os.getenv("PR_FOLLOWUP_MAX_ROUNDS") or "5")
+# Wait until nobody has commented for this long, so a series of comments is one round.
+PR_FOLLOWUP_QUIET_SEC = int(os.getenv("PR_FOLLOWUP_QUIET_SEC") or "120")
 # The deliver stage waits for CI, so its wall-clock budget must exceed the CI timeout.
 STAGE_WALLCLOCK_BUDGET_OVERRIDES["deliver"] = int(
     os.getenv("STAGE_BUDGET_DELIVER") or str(DELIVERY_CI_TIMEOUT_SEC + 600)

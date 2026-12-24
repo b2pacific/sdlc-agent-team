@@ -271,6 +271,8 @@ These step types come from the old Planner/Builder plan format. The Coding agent
 | `DELIVERY_CI_TIMEOUT_SEC` / `DELIVERY_CI_POLL_SEC` | `1200` / `20` | How long / how often the deliver stage waits on PR checks |
 | `DELIVERY_NO_CI_GRACE_SEC` | `90` | No checks after this long = the repo has no CI |
 | `DELIVERY_MAX_CI_FIXES` | `2` | CI failures sent back to coding before giving up |
+| `PR_FOLLOWUP_ENABLED` / `PR_FOLLOWUP_INTERVAL` | `false` / `300` | Watch the PRs the team opened for comments and conflicts, and how often (seconds) |
+| `PR_FOLLOWUP_MAX_ROUNDS` / `PR_FOLLOWUP_QUIET_SEC` | `5` / `120` | Follow-up rounds per PR; how long nobody must have commented before a round starts |
 | `AUTONOMY_LEVEL` | `autonomous` | `supervised` (humans answer everything), `autonomous` (tech-lead decider answers what a human doesn't own), `unattended` (also times out human-owned questions) |
 | `MAX_AUTONOMOUS_DECISIONS` | `3` | Escalations the decider may resolve per task before a human is required |
 | `NEEDS_INPUT_TIMEOUT_HOURS` | `24` | `unattended` only: fail a task parked in `needs_input` this long, with a report |
@@ -301,6 +303,18 @@ Opt in per task with `"deliver": true` in the task JSON (stored as task metadata
 5. Polls `gh pr checks` until done (`DELIVERY_CI_TIMEOUT_SEC`; no checks within `DELIVERY_NO_CI_GRACE_SEC` = no CI). On failure, `gh run view --log-failed` tails become the coding agent's `last_error` (`delivery_ci_failed` predicate); fix commits are pushed to the same PR on the next pass.
 
 Live test against real GitHub: `python eval/delivery_live.py` uses the private fixture repo `b2pacific/sdlc-agent-delivery-test` (no CI; never push to its `main`); details in `eval/RUNBOOK.md` §9.
+
+### Following up on the PR (`agents/delivery/followup.py`, opt-in: `PR_FOLLOWUP_ENABLED`)
+
+Delivery remembers its PR in the task metadata (`pull_request`). A sweep every `PR_FOLLOWUP_INTERVAL` checks the open ones. A comment that asks for a change, or a conflict with the base branch, queues the **original task** again at `coding`, in the same clone and branch; QA, the verifier and delivery follow, and the commits go to the same PR.
+
+- Only comments by people with write access count (`collaborators/<user>/permission`); bots never do. GitHub shows that permission only to people who can push, so on a repository you can't push to, comments are ignored and only conflicts are handled.
+- A fast-model call skips comments that ask for nothing ("thanks"). A "changes requested" review always counts. It waits until nobody has commented for `PR_FOLLOWUP_QUIET_SEC`.
+- Conflicts: the base branch is merged into the PR's branch (`git_manager.merge_ref`), never the other way round, and nothing is force-pushed. Commits others pushed to the PR are merged in first. `original_commit` moves to the merged base, so its changes don't count as the task's own.
+- What was asked reaches every stage as a steering note (`notes_for`), so QA and the verifier don't reject it as breaking the original task. `start_commit` is set per round: a failed attempt undoes only that round.
+- At most `PR_FOLLOWUP_MAX_ROUNDS` per PR, each with its own `TASK_COST_CEILING_USD`; then a human is told once. The team posts no comments. A merged or closed PR is no longer watched, and a round that was still running doesn't push.
+- Needs the task's clone, so not with `ISOLATED_CHECKOUTS=false`.
+- Live test: `python eval/pr_followup_live.py` (same private repository; never pushes to its `main`).
 
 GitHub calls use the `gh` CLI with `GIT_IDENTITY` (your own login for `user`, the bot token for `bot`). The output JSON carries the delivery result (PR URL, CI status) plus the verifier/QA verdict. Verifier oracle files are deleted after running (and may never overwrite an existing file), so they are never pushed.
 
@@ -391,6 +405,7 @@ Agents run shell commands on the host, so every agent-chosen command is constrai
 | `utils/win_sandbox.py` | Windows AppContainer backend: permissions, toolchains, processes, proxy relay |
 | `utils/egress_proxy.py` | Domain-allowlisting HTTP(S) proxy for sandboxed commands |
 | `utils/command_policy.py` | Pre-execution command policy (hard deny, read-only mode, risk rules → approval) |
+| `agents/delivery/followup.py` | Review comments and merge conflicts on the team's open PRs → another round of the task |
 | `utils/original_code.py` | Runs a command on the code as it was before the task, to tell old test failures from new ones |
 | `utils/repo_instructions.py` | The repository's `AGENTS.md` / `CLAUDE.md` etc. for the prompts of agents that write or judge code |
 | `utils/checkout.py` | Per-task clone of the user's repository, and copying the result back as a branch |

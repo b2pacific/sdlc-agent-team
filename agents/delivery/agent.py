@@ -31,6 +31,7 @@ import subprocess
 import tempfile
 import time
 
+from agents.delivery import followup
 from utils.result_types import DeliveryResult
 from utils.workspace import resolve_task_workspace
 
@@ -136,6 +137,17 @@ class DeliveryAgent:
                       f"their own agent branch, never {default!r} or a detached HEAD.",
             )
 
+        known = followup.info(task)
+        if known.get("number") and known.get("repo") == full:
+            state = self._gh(["pr", "view", str(known["number"]), "--repo", full,
+                              "--json", "state", "--jq", ".state"])
+            if state.returncode == 0 and state.stdout.strip() in ("MERGED", "CLOSED"):
+                # A person ended this PR: don't push to it or open another one.
+                return DeliveryResult(
+                    status="skipped", remote_repo=full, branch=branch, pr_url=known["url"],
+                    pr_number=known["number"],
+                    summary=f"Not delivered: {known['url']} is already {state.stdout.strip().lower()}.")
+
         warnings: list[str] = []
         dirty = self._git_local(["status", "--porcelain"], workspace)
         if dirty.returncode == 0 and dirty.stdout.strip():
@@ -158,6 +170,7 @@ class DeliveryAgent:
             return DeliveryResult(status="error", remote_repo=full, branch=branch,
                                   error=pr_error, warnings=warnings)
 
+        followup.record(self._db, task_id, full, pr_number, pr_url)
         ci_status, failures = self._watch_ci(task_id, full, pr_number)
         summary = {
             "passed": "CI passed.", "none": "No CI checks are configured.",
