@@ -137,6 +137,12 @@ LOCAL_WRITE_EXTRA_ROOTS = [
 # workspace/_checkouts, and the result comes back as a branch (utils/checkout.py).
 # false = work directly in the repository; then run one task at a time per repository.
 ISOLATED_CHECKOUTS = (os.getenv("ISOLATED_CHECKOUTS") or "true").lower() == "true"
+# Run the linters, formatters and type checkers a repository uses on what a task changed
+# (utils/repo_checks.py). New problems go to the coding agent this many times; what is left
+# is listed in the pull request and doesn't fail the task.
+REPO_CHECKS = (os.getenv("REPO_CHECKS") or "true").lower() == "true"
+REPO_CHECK_FIX_ROUNDS = int(os.getenv("REPO_CHECK_FIX_ROUNDS") or "2")
+REPO_CHECK_TIMEOUT_SEC = int(os.getenv("REPO_CHECK_TIMEOUT_SEC") or "180")
 # Delete a finished task's clone (once its work is in your repository) and installed
 # packages nobody used after this many days (utils/cleanup.py). 0 = never.
 CLEANUP_AFTER_DAYS = int(os.getenv("CLEANUP_AFTER_DAYS") or "7")

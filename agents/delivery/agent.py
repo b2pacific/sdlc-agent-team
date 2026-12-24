@@ -287,6 +287,15 @@ class DeliveryAgent:
             parts.append(f"- QA: **{qa.get('overall_status', '?')}** — {str(qa.get('summary', ''))[:400]}")
         if ver:
             parts.append(f"- Verifier: **{ver.get('verdict', '?')}** — {str(ver.get('summary', ''))[:400]}")
+        checks = (task.get("metadata_json") or {}).get("repo_checks") if isinstance(
+            task.get("metadata_json"), dict) else ""
+        if self._db is not None:        # the task dict may be from before the checks ran
+            try:
+                checks = (self._db.get_task_metadata(task["task_id"]) or {}).get("repo_checks")
+            except Exception as e:  # noqa: BLE001
+                logger.debug(f"could not read the check results: {e}")
+        if checks:
+            parts.append(f"- The repository's own checks: {checks[:800]}")
         if not qa and not ver:
             parts.append("- No QA/verifier results were recorded for this run.")
         try:

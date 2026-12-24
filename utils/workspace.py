@@ -239,6 +239,17 @@ def git_touched_files(workspace: str, base_commit: str) -> set[str]:
     return touched
 
 
+def has_uncommitted_changes(workspace: str) -> bool:
+    """False too when git can't answer."""
+    from utils.safe_env import trusted_git_env
+    try:
+        r = subprocess.run(["git", "status", "--porcelain"], cwd=workspace, capture_output=True,
+                           text=True, timeout=60, env=trusted_git_env())
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+    return r.returncode == 0 and bool(r.stdout.strip())
+
+
 def task_touched_files(task: dict) -> set[str]:
     """Files the agents changed for *task*. Empty when there is no baseline."""
     base = task.get("original_commit") if isinstance(task, dict) else None

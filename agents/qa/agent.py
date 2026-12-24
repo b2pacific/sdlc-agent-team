@@ -66,6 +66,11 @@ class QAAgent:
 
         logger.info(f"QA {status} for {task_id}: {summary}")
 
+        from utils import repo_checks
+        from utils.workspace import has_uncommitted_changes
+        if has_uncommitted_changes(workspace):      # QA's own tests go into the pull request too
+            repo_checks.record(self._db, task_id, repo_checks.check(task, workspace))
+
         try:
             commit_changes(task_id, workspace, branch_name=task.get("agent_branch"),
                            task_description=task.get("description", ""),

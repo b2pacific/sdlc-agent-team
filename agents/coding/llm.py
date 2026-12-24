@@ -48,6 +48,7 @@ WORKFLOW:
      package.json     → `npm run build` if a "build" script exists in package.json
      pyproject.toml / setup.py → `python3 -m py_compile` on every .py file you wrote or modified
    Fix all compile/vet errors before proceeding. If no recognized manifest is present, note that in warnings and continue.
+   If the repository configures a linter, formatter or type checker (e.g. ruff, mypy, golangci-lint, eslint, a `lint` or `typecheck` script), run it on the files you changed and fix the problems you added. Leave old ones alone, and don't change the tool's configuration.
 7. TEST GATE (mandatory after compile gate): Run `find . -maxdepth 3 \\( -name "*_test*" -o -name "test_*" -o -name "*.test.*" -o -name "*.spec.*" \\) -not -path "*/.git/*" -not -path "*/node_modules/*"` to discover existing test files. If any are found, run the test suite. If tests fail:
    - Fix the implementation if the failure is a regression you introduced (the test was passing before your change).
    - Record the failure in warnings if the test was already failing before your change. Don't guess: when you have run_on_original_code, run the failing tests with it. Leave tests that fail there too alone, unless the task asks you to fix them.
