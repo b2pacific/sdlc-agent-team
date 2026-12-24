@@ -256,12 +256,12 @@ def test_unusual_repositories(env, source_kind):
 def test_when_a_checkout_is_needed(env):
     task = {"task_id": "t", "workspace_path": str(env.repo)}
     code = ["coding", "qa", "verifier"]
-    assert checkout.needed(task, code)
-    assert not checkout.needed(task, ["reviewer"])                      # only reads
-    assert not checkout.needed({"task_id": "t"}, code)                  # own empty folder
-    assert not checkout.needed({**task, "agent_branch": "fix/t"}, code)  # already started in place
+    assert checkout.needed(task, code, env.db)
+    assert not checkout.needed(task, ["reviewer"], env.db)                      # only reads
+    assert not checkout.needed({"task_id": "t"}, code, env.db)                  # own empty folder
+    assert not checkout.needed({**task, "agent_branch": "fix/t"}, code, env.db)  # already started in place
     env.patch.setattr(config, "ISOLATED_CHECKOUTS", False)
-    assert not checkout.needed(task, code)
+    assert not checkout.needed(task, code, env.db)
 
 
 def test_folder_without_git_is_used_in_place(env):
@@ -346,3 +346,58 @@ def test_a_task_is_split_before_it_gets_a_clone(env, monkeypatch):
     task = run(env, "p", None, pipeline="decompose", decomposer=Splitter())
     assert seen["at"] == str(env.repo) == task["workspace_path"]
     assert (task["status"], task["resume_from"]) == ("pending", "coding")
+
+
+def test_follow_up_without_a_path_continues_in_the_repo_of_its_dependency(env):
+    agent = coder(env, add_file)
+    env.db.create_task("t1", "add a thing", workspace_path=str(env.repo))
+    run(env, "t1", agent)
+    env.db.create_task("r1", "research")            # no code, so it doesn't matter here
+    env.db.create_task("t2", "add more", depends_on=["r1", "t1"])
+    before = state(env.repo)
+    task = run(env, "t2", agent)
+    assert git(env.repo, "ls-tree", "--name-only", "feature/t2").split() == ["app.py", "t1.py", "t2.py"]
+    assert git(env.repo, "diff", "--name-only", task["original_commit"], "feature/t2") == "t2.py"
+    assert state(env.repo) == before
+
+
+@pytest.mark.parametrize("case", ["two repos", "code of its own", "explicitly none", "already started"])
+def test_follow_up_does_not_guess_a_repo(env, case):
+    env.db.create_task("t1", "a", workspace_path=str(env.repo))
+    env.db.create_task("t2", "b", workspace_path=str(env.tmp) if case == "two repos" else None)
+    if case == "code of its own":
+        (env.tmp / "workspace" / "t2" / ".git").mkdir(parents=True)
+    path = "" if case == "explicitly none" else None
+    env.db.create_task("t3", "c", depends_on=["t1", "t2"], workspace_path=path)
+    if case == "already started":
+        env.db.update_task_fields("t3", original_commit="abc")
+    task = env.db.get_task("t3")
+    assert checkout.follow(task, ["coding"], env.db) == task
+    assert env.db.get_task("t3")["workspace_path"] == path
+
+
+@pytest.mark.parametrize("named", [True, False])
+def test_review_of_an_earlier_task_sees_exactly_its_work(env, named):
+    import agents.reviewer.agent as ra
+    env.db.create_task("t1", "add a thing", workspace_path=str(env.repo))
+    run(env, "t1", coder(env, add_file))
+    before = state(env.repo), git(env.repo, "branch")
+    env.db.create_task("t2", "review it", depends_on=["t1"],
+                       workspace_path=str(env.repo) if named else None)
+    seen = {}
+
+    def review(task, plan, files):
+        seen.update(files=files, text=task["description"])
+        return {"verdict": "approved", "summary": "ok", "findings": []}
+    env.patch.setattr(ra, "generate_review", review)
+    task = run(env, "t2", None, pipeline="review_only", reviewer=ra.ReviewerAgent())
+    assert task["status"] == "completed", task["last_error"]
+    assert list(seen["files"]) == ["t1.py"]
+    assert f"git diff {git(env.repo, 'rev-parse', 'main')} HEAD" in seen["text"]
+    assert (state(env.repo), git(env.repo, "branch")) == before
+    assert env.output("t2")["checkout"]["published"] is False
+
+
+def test_review_without_earlier_tasks_still_reads_the_users_checkout(env):
+    env.db.create_task("t1", "review it", workspace_path=str(env.repo))
+    assert run(env, "t1", None, pipeline="review_only")["workspace_path"] == str(env.repo)

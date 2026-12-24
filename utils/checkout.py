@@ -28,6 +28,9 @@ META_KEY = "checkout"
 # Stages that write to the workspace. Pipelines without them only read, and stay
 # in the user's checkout, where a review can also see uncommitted changes.
 WRITING_STAGES = frozenset({"coding", "qa", "verifier"})
+# Stages that read it. They get a clone only to see the work of the tasks they
+# depend on, which is on branches the user hasn't checked out.
+READING_STAGES = frozenset({"reviewer", "test_designer", "evidence_collector"})
 _TIMEOUT = 900  # a large repository can take minutes to copy
 _TMP_REMOTE = "agent-source"
 
@@ -76,9 +79,39 @@ def _save(db, task_id: str, checkout: dict) -> None:
     db.set_task_metadata(task_id, meta)
 
 
-def needed(task: dict, stage_agents) -> bool:
+def follow(task: dict, stage_agents, db) -> dict:
+    """A task that names no repository continues in the one its dependencies used.
+
+    Returns the task, updated if so. Only when that is unambiguous: they used a single
+    repository, and none left code in a folder of its own (coding merges those).
+    """
+    from utils.workspace import resolve_task_workspace
+    # "" is an explicit "no repository"; None means nobody said. With an
+    # original_commit the task already started in its own folder.
+    if (task.get("workspace_path") is not None or task.get("original_commit")
+            or not (WRITING_STAGES | READING_STAGES).intersection(stage_agents)):
+        return task
+    repos = set()
+    for dep in filter(None, map(db.get_task, db.get_dependencies(task["task_id"]))):
+        path = info(dep).get("source") or dep.get("workspace_path")
+        if path:
+            repos.add(os.path.realpath(path))
+        elif os.path.isdir(os.path.join(resolve_task_workspace(dep)[0], ".git")):
+            return task
+    if len(repos) != 1 or not os.path.isdir(path := repos.pop()):
+        return task
+    db.update_task_fields(task["task_id"], workspace_path=path)
+    logger.info(f"[{task['task_id']}] continuing in {path}, where its dependencies worked")
+    return {**task, "workspace_path": path}
+
+
+def needed(task: dict, stage_agents, db) -> bool:
     import config
-    if not config.ISOLATED_CHECKOUTS or not WRITING_STAGES.intersection(stage_agents):
+    if not config.ISOLATED_CHECKOUTS:
+        return False
+    if not WRITING_STAGES.intersection(stage_agents) and not (
+            READING_STAGES.intersection(stage_agents)
+            and any(info(db.get_task(d)) for d in db.get_dependencies(task["task_id"]))):
         return False
     path = task.get("workspace_path")
     # agent_branch without a checkout: started in place by an older version.
@@ -86,10 +119,12 @@ def needed(task: dict, stage_agents) -> bool:
                 and not task.get("agent_branch"))
 
 
-def prepare(task: dict, db) -> None:
+def prepare(task: dict, db, read_only: bool = False) -> None:
     """Give *task* its own clone and branch, and record both on the task.
 
     Leaves the task alone when its folder isn't a git repository with a commit.
+    With *read_only* the clone is for looking at the work of its dependencies: that
+    work counts as the change to look at, and no branch goes back to the user.
     """
     import config
     from utils.workspace import remove_tree
@@ -112,6 +147,7 @@ def prepare(task: dict, db) -> None:
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     try:
         original_branch = _clone(source, dest)
+        cloned = _must(["rev-parse", "HEAD"], dest, "reading the starting commit failed")
         parts = db.get_parts(task_id)
         deps = db.get_dependencies(task_id)
         _merge_dependencies([d for d in deps if d not in parts], source, dest, db)
@@ -130,12 +166,14 @@ def prepare(task: dict, db) -> None:
                      f"from commit {base[:8]}. They were left untouched.")
     if os.path.exists(os.path.join(dest, ".gitmodules")):
         notes.append("The repository uses submodules, which are not checked out for the task.")
-    checkout = {"source": source, "path": dest, "branch": branch, "published": "", "notes": notes}
+    checkout = {"source": source, "path": dest, "branch": branch, "published": "", "notes": notes,
+                "read_only": read_only}
     with db.transact():
         # A task that was split answers for its parts too: all of their work counts as
         # its change and gets checked, but a retry only undoes its own (start_commit).
         db.update_task_fields(task_id, workspace_path=dest, original_branch=original_branch,
-                              original_commit=before_parts if parts else start,
+                              original_commit=(cloned if read_only
+                                               else before_parts if parts else start),
                               agent_branch=branch)
         _save(db, task_id, checkout)
         if parts:
@@ -204,6 +242,8 @@ def publish(task_id: str, db) -> dict:
     report = {"repo": source, "branch": branch, "path": path, "notes": list(c.get("notes") or [])}
     start = (db.get_task(task_id) or {}).get("original_commit")
     head = _commit_of(path, branch)
+    if c.get("read_only"):
+        return {**report, "published": False}
     if not head or (head == start and not c.get("published")):
         return {**report, "published": False}       # nothing was committed
     theirs = _commit_of(source, branch)
@@ -243,4 +283,10 @@ def localise(task: dict) -> dict:
     text = task["description"]
     for name in names:
         text = re.sub(rf"(?<![\w/]){re.escape(name)}(?![\w-]|\.\w)", lambda _: c["path"], text)
+    start = task.get("original_commit")
+    if c.get("read_only") and start:
+        # Without this an agent has to guess which part of the repository is meant.
+        note = (f"\n\nThe work of the tasks this one depends on is in {c['path']}. "
+                f"To see what they changed: git diff {start} HEAD")
+        text = text if text.endswith(note) else text + note
     return {**task, "description": text}

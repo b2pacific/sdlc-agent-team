@@ -292,12 +292,15 @@ class PipelineExecutor:
                     return
 
             # ----- Own clone of the user's repository ----------------------
+            agents = [s.agent for s in stages]
+            task = checkout.follow(task, agents, self._db)
             # Here, not at the start: context_scout may only just have found it, and
             # a task that gets split needs the work of its parts.
             if agent_name not in ("context_scout", "decomposer"):
-                if checkout.needed(task, [s.agent for s in stages]):
+                if checkout.needed(task, agents, self._db):
                     try:
-                        checkout.prepare(task, self._db)
+                        checkout.prepare(task, self._db, read_only=not
+                                         checkout.WRITING_STAGES.intersection(agents))
                     except checkout.CheckoutError as e:
                         logger.error(f"[{task_id}] no checkout: {e}")
                         self._stage_started = _stage_clock.time()

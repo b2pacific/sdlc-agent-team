@@ -318,7 +318,8 @@ A task with a `workspace_path` whose pipeline writes code or tests (`coding`, `q
 - The clone starts from the **committed** state of the current branch. Uncommitted changes are left out and reported in the output's `checkout.notes`. Ignored files (`.env`, `node_modules`), submodules and Git LFS contents aren't there either.
 - A task that depends on others in the same repository starts with their branches merged in; a conflict goes to a human. A split task starts with its parts' branches, and `original_commit` stays before them, so all of their work is checked; a retry goes back to `start_commit` (task metadata) and keeps it.
 - Agents see the clone's path wherever the description names the repository (`localise`).
-- Read-only pipelines (`review_only`, `review_deep`, `test_design`) still read the user's checkout directly.
+- A task that names no repository but depends on tasks that all worked in one continues there (`follow`). Not when one of them left code in its own folder, or with `"workspace_path": ""`.
+- Read-only pipelines (`review_only`, `review_deep`, `test_design`) read the user's checkout directly, unless they depend on a task that has a clone. Then they get a clone with that work merged in; `original_commit` stays before it, so it is what gets reviewed, and no branch is added to the user's repository.
 - Not a git worktree: that commits into the user's `.git`, which would have to be opened to agent commands.
 - Checkouts are not deleted automatically. `ISOLATED_CHECKOUTS=false` works directly in the repository, as before; then run one task at a time per repository.
 
