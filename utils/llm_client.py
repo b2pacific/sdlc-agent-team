@@ -724,6 +724,9 @@ async def _sdk_call(prompt: str, system_prompt: str, model: str, idle_timeout: i
         can_use_tool=can_use_tool_cb,
         extra_args=dict(_STRICT_MCP),
         effort=opts["effort"],
+        # One request, nothing to reuse: writing the prompt to the cache would
+        # only add 25% to the price of the input.
+        env={"DISABLE_PROMPT_CACHING": "1"},
         **_budget_option(model, budget),
         stderr=_log_sdk_stderr,
     )

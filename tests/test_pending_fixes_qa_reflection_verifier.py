@@ -161,7 +161,6 @@ class TestVerifierEdgeCases:
         """No acceptance criteria and nothing derivable, but edge cases exist:
         the verifier still checks them instead of passing through."""
         import agents.verifier.agent as mod
-        monkeypatch.setattr(mod, "derive_acceptance_criteria", lambda *a, **k: [])
         monkeypatch.setattr(mod, "verify", lambda task, c, *a, **k: {
             "criteria": [{"criterion": c[0], "status": "satisfied"}],
             "oracles": [], "summary": ""})

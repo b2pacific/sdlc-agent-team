@@ -83,6 +83,7 @@ When finished, respond with STRICT JSON only (no markdown, no code fences). The 
 {
   "success": true,
   "summary": "<ONE short sentence, max 150 chars. Status only — no file contents, no quoted code.>",
+  "commit_message": "<conventional commit, max 72 chars, e.g. 'fix: keep the last page when it is full'>",
   "completed_steps": ["<short bullet, max 80 chars>", "..."],
   "error": "",
   "warnings": []
@@ -433,6 +434,7 @@ def _coerce_clean(parsed: dict, *, resolution: str) -> dict:
     return {
         "success": bool(parsed.get("success", False)),
         "summary": parsed.get("summary", "") or "",
+        "commit_message": parsed.get("commit_message", "") or "",
         "completed_steps": parsed.get("completed_steps", []) or [],
         "error": parsed.get("error", "") or "",
         "warnings": parsed.get("warnings", []) or [],

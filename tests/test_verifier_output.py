@@ -54,3 +54,22 @@ def test_other_languages_keep_their_own_path_and_command():
         {"id": 2, "path": "b.js", "content": "y"}]}, CRITERIA)["oracles"]
     assert got[0]["run_command"] == "go test a_test.go" and got[0]["content"] == "x\n"
     assert got[1]["run_command"] == ""      # reported as not run, never guessed
+
+
+def test_requirements_are_derived_and_checked_in_one_call(monkeypatch):
+    """No spec stage: ids continue after the given criteria, blanks keep their place."""
+    calls = []
+
+    def fake(messages, **_k):
+        calls.append(messages[0]["content"])
+        return json.dumps({
+            "requirements": ["adds", "", "rounds"],
+            "criteria": [{"id": 1, "status": "satisfied"}, {"id": 2, "status": "satisfied"},
+                         {"id": 4, "status": "unmet"}],
+            "oracles": [{"id": 4, "content": "assert True"}]})
+    monkeypatch.setattr(llm, "call_llm", fake)
+    got = llm.verify({"description": "d"}, ["Edge case: empty"], {}, [], {}, derive=True)
+    assert [(c["criterion"], c["status"]) for c in got["criteria"]] == [
+        ("Edge case: empty", "satisfied"), ("adds", "satisfied"), ("rounds", "unmet")]
+    assert got["oracles"][0]["criterion"] == "rounds"
+    assert len(calls) == 1 and "number them from 2" in calls[0]

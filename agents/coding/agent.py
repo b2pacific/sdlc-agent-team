@@ -117,7 +117,8 @@ class CodingAgent:
         if success:
             try:
                 commit_changes(task_id, workspace, branch_name=task.get("agent_branch"),
-                               task_description=task.get("description", ""))
+                               task_description=task.get("description", ""),
+                               message=raw.get("commit_message", ""))
             except Exception as e:
                 logger.warning(f"{task_id}: commit failed (non-fatal): {e}")
                 warnings.append(f"git commit failed: {e}")

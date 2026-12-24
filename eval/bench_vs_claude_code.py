@@ -50,6 +50,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 TASKS_DIR = os.path.join(ROOT, "eval", "bench", "tasks")
 RUNS_DIR = os.path.join(ROOT, "eval", "bench", "runs")
+RESULTS_LOG = os.path.join(ROOT, "eval", "bench", "RESULTS.md")
 HIDDEN_DIRNAME = ".bench_hidden"
 
 _SESSION_VARS = (
@@ -174,6 +175,8 @@ def run_team(task: dict, ws: str, run_dir: str) -> dict:
     return {
         "status": row["status"],
         "cost_usd": float(meta.get("cost_usd_total") or 0.0),
+        "cost_by_stage": {a: round(u.get("cost_usd", 0.0), 4)
+                          for a, u in (meta.get("usage_by_stage") or {}).items()},
         "pipeline": pipeline.get("pipeline_type", ""),
         "human_needed": row["status"] == "needs_input",
         "autonomous_decisions": len([d for d in decider.decisions_for(db, tid)
@@ -290,6 +293,38 @@ def _report(results: list[dict], run_dir: str, model: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+def log_run(results: list[dict], run_dir: str, model: str, path: str = "",
+            commit: str = "") -> None:
+    """Add this run to RESULTS.md, which is in git (the run folders are not).
+
+    A resumed run replaces its own earlier entry."""
+    path = path or RESULTS_LOG
+    name = os.path.basename(run_dir)
+    commit = commit or subprocess.run(["git", "describe", "--always", "--dirty"], cwd=ROOT,
+                                      capture_output=True, text=True).stdout.strip()
+    report = _report(results, run_dir, model)
+    tables = report.split("## Totals", 1)[1].split("## Failing hidden-test output")[0]
+    stages: dict[str, float] = {}
+    for r in results:
+        for agent, cost in (r["meta"].get("cost_by_stage") or {}).items():
+            stages[agent] = stages.get(agent, 0.0) + cost
+    entry = [f"<!-- run {name} -->", f"## Run {name}", "",
+             f"Code: `{commit}`. Smart model: `{model or 'default'}`.", "",
+             tables.replace("## Per task", "### Per task").strip()]
+    if stages:
+        entry += ["", "Team cost by stage: " + ", ".join(
+            f"{a} ${c:.2f}" for a, c in sorted(stages.items(), key=lambda x: -x[1])) + "."]
+    entry = "\n".join(entry) + f"\n<!-- end {name} -->\n"
+    text = open(path, encoding="utf-8").read() if os.path.exists(path) else ""
+    start, end = text.find(f"<!-- run {name} -->"), text.find(f"<!-- end {name} -->")
+    if start >= 0 and end >= 0:
+        text = text[:start] + entry + text[end + len(f"<!-- end {name} -->\n"):]
+    else:
+        text = text.rstrip("\n") + "\n\n" + entry
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--only", action="append", help="task id (repeatable)")
@@ -369,6 +404,7 @@ def main() -> int:
             json.dump(results, open(os.path.join(run_dir, "results.json"), "w"), indent=2)
     report = _report(results, run_dir, model)
     open(os.path.join(run_dir, "REPORT.md"), "w", encoding="utf-8").write(report)
+    log_run(results, run_dir, model)
     print("\n" + report)
     print(f"[bench] wrote {run_dir}")
     return 0

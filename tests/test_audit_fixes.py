@@ -63,6 +63,7 @@ def test_learning_only_after_the_run_is_over(db, status, learns):
     fake = SimpleNamespace(db=db, _memory=memory, _reflection=mock.Mock(),
                            _reflection_lock=__import__("threading").Lock(),
                            _tasks_since_reflection=0, _reflections_since_audit=0)
+    fake._charged_to = lambda *a: Orchestrator._charged_to(fake, *a)
     Orchestrator._post_pipeline(fake, "t")
     assert memory.run.called is learns
 
