@@ -177,7 +177,8 @@ def test_long_output_keeps_the_end():
 
 def test_command_output_keeps_the_failure(tmp_path):
     (tmp_path / "log").write_text("ok\n" * 5000 + "FAILED test_x")
-    r = WorkspaceToolRunner(str(tmp_path)).execute("run_command", {"command": "cat log"})
+    r = WorkspaceToolRunner(str(tmp_path)).execute("run_command", {
+        "command": "python3 -c \"print(open('log').read(), end='')\""})
     assert r["stdout"].endswith("FAILED test_x")
 
 

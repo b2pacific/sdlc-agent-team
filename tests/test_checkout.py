@@ -300,3 +300,49 @@ def test_each_checkout_is_its_own_sandbox_workspace(env):
     from utils.sandbox import _workspace_root
     root = os.path.realpath(config.WORKSPACE_DIR)
     assert _workspace_root(f"{root}/_checkouts/t1/src") == f"{root}/_checkouts/t1"
+
+
+def test_a_split_task_checks_all_its_parts_and_a_retry_keeps_them(env):
+    """Parts work in clones of the user's repository; the task they came from joins them."""
+    from agents.coding.git_manager import stash_and_reset
+    env.db.create_task("p", "big change", workspace_path=str(env.repo))
+    for n, deps in (("1", []), ("2", ["p__1"])):
+        env.db.create_task(f"p__{n}", "part", deps, workspace_path=str(env.repo),
+                           metadata={"parent_task_id": "p", "root_task_id": "p"})
+        run(env, f"p__{n}", coder(env, add_file), pipeline="plan_and_build")
+    env.db.add_dependencies("p", ["p__1", "p__2"])
+    notes = []
+
+    def join(task, ws):
+        notes.append(task.get("handoff_note", ""))
+        assert {"p__1.py", "p__2.py"} <= set(os.listdir(ws))
+        add_file(task, ws)
+    before = state(env.repo)
+    task = run(env, "p", coder(env, join))
+    assert task["status"] == "qa_passed" and "parts are already built" in notes[0]
+    ws = task["workspace_path"]
+    changed = git(ws, "diff", "--name-only", task["original_commit"], "HEAD").split()
+    assert changed == ["p.py", "p__1.py", "p__2.py"]        # what QA and the verifier look at
+    assert git(env.repo, "diff", "--name-only", "main", task["agent_branch"]).split() == changed
+    assert state(env.repo) == before
+    stash_and_reset(ws, env.db.get_task_metadata("p")["start_commit"], 1)
+    assert sorted(f for f in os.listdir(ws) if f.endswith(".py")) == ["app.py", "p__1.py", "p__2.py"]
+
+
+def test_a_task_is_split_before_it_gets_a_clone(env, monkeypatch):
+    """Otherwise its parts would inherit the clone instead of the user's repository."""
+    import orchestrator.router as router
+    from utils.result_types import DecompositionResult, PipelineStage
+    code = router.PIPELINE_TEMPLATES["build_and_test"]
+    monkeypatch.setitem(router.PIPELINE_TEMPLATES, "decompose", code.model_copy(update={
+        "pipeline_type": "decompose", "stages": [PipelineStage(agent="decomposer"), *code.stages]}))
+    env.db.create_task("p", "big change", workspace_path=str(env.repo))
+    seen = {}
+
+    class Splitter:
+        def run(self, task, **_):
+            seen["at"] = task["workspace_path"]
+            return DecompositionResult(needs_build=True, spawned_task_ids=["p__1"])
+    task = run(env, "p", None, pipeline="decompose", decomposer=Splitter())
+    assert seen["at"] == str(env.repo) == task["workspace_path"]
+    assert (task["status"], task["resume_from"]) == ("pending", "coding")

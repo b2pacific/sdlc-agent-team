@@ -1,7 +1,6 @@
 from __future__ import annotations
 import logging
 import os
-import shutil
 
 from config import WORKSPACE_DIR
 from utils.result_types import CodingResult
@@ -14,10 +13,19 @@ from agents.coding.git_manager import (
     capture_repo_state,
     create_agent_branch,
     ensure_workspace_repo,
+    has_commit,
+    merge_workspace,
     stash_preexisting_changes,
+    unresolved_clashes,
 )
 
 logger = logging.getLogger(__name__)
+
+
+_JOIN_NOTE = (
+    "\nThis task was split and its parts are already built in this workspace. Connect them, "
+    "fix what doesn't fit together and run the tests. Don't rewrite parts that work; if "
+    "nothing is missing, change nothing and report success.")
 
 
 class CodingAgent:
@@ -45,25 +53,34 @@ class CodingAgent:
         workspace, is_external = resolve_task_workspace(task)
         if not is_external:
             os.makedirs(workspace, exist_ok=True)
-            self._seed_dep_workspaces(task, workspace)
             # Give the workspace its own repo so commits land here, never in
             # the orchestrator's checkout that contains it.
             baseline = ensure_workspace_repo(workspace)
-            if baseline and not task.get("original_commit"):
-                task["original_commit"] = baseline
+            # Unknown commit: a new workspace, or one wiped after a failed attempt.
+            start = task.get("original_commit")
+            if baseline and not (start and has_commit(workspace, start)):
+                parts = self._db.get_parts(task_id) if self._db else []
+                try:
+                    self._merge_dependencies(task, workspace, warnings)
+                except (RuntimeError, OSError) as e:
+                    logger.error(f"{task_id}: {e}")
+                    return CodingResult(success=False, error=str(e), warnings=warnings)
+                # A task that was split answers for its parts too, so all of their
+                # work counts as its change and gets checked here.
+                task["original_commit"] = (
+                    baseline if parts else capture_repo_state(workspace)[1])
                 if self._db:
-                    self._db.update_task_fields(task_id, original_commit=baseline)
+                    self._db.update_task_fields(task_id, original_commit=task["original_commit"])
         else:
-            if task.get("depends_on"):
-                logger.warning(
-                    f"{task_id}: skipping dep-workspace seed for external "
-                    f"workspace {workspace}"
-                )
             try:
                 self._ensure_agent_branch(task, workspace, warnings)
             except RuntimeError as e:
                 logger.error(f"{task_id}: aborting before branch creation: {e}")
                 return CodingResult(success=False, error=str(e), warnings=warnings)
+
+            from utils import checkout
+            if checkout.info(task) and self._db and self._db.get_parts(task_id):
+                task["handoff_note"] = _JOIN_NOTE
 
         runner = WorkspaceToolRunner(workspace, base_runner=tool_runner)
 
@@ -83,6 +100,16 @@ class CodingAgent:
 
         success = raw.get("success", False)
         if success:
+            clashes = unresolved_clashes(workspace)
+            if clashes:
+                return CodingResult(
+                    success=False,
+                    summary="Merge conflicts were left unresolved.",
+                    completed_steps=raw.get("completed_steps", []),
+                    error="UNRESOLVED CONFLICTS: keep what both sides need and remove the "
+                          "<<<<<<< / ======= / >>>>>>> markers in: " + ", ".join(clashes),
+                    warnings=warnings + (raw.get("warnings", []) or []),
+                )
             from utils.build_check import run_build_check
             passed, compile_out = run_build_check(
                 workspace,
@@ -140,6 +167,15 @@ class CodingAgent:
             logger.error(f"{task['task_id']}: failed to create agent branch: {e}")
             return
 
+        parts = self._db.get_parts(task["task_id"]) if self._db else []
+        if parts:
+            # The parts were built in this checkout before us: check from before the first
+            # one, but a retry must only undo our own work (see _wipe_workspace).
+            meta = self._db.get_task_metadata(task["task_id"])
+            self._db.set_task_metadata(task["task_id"], {**meta, "start_commit": original_commit})
+            original_commit = self._db.get_task(parts[0]).get("original_commit") or original_commit
+            task["handoff_note"] = _JOIN_NOTE
+
         if self._db:
             self._db.update_task_fields(
                 task["task_id"],
@@ -151,12 +187,29 @@ class CodingAgent:
         task["original_commit"] = original_commit
         task["agent_branch"] = agent_branch
 
-    def _seed_dep_workspaces(self, task: dict, workspace: str):
-        for dep_id in task.get("depends_on", []):
-            dep_workspace = os.path.join(WORKSPACE_DIR, dep_id)
-            if os.path.isdir(dep_workspace):
-                try:
-                    shutil.copytree(dep_workspace, workspace, dirs_exist_ok=True)
-                    logger.info(f"Seeded {task['task_id']} workspace from {dep_id}")
-                except Exception as e:
-                    logger.warning(f"Could not seed from {dep_id}: {e}")
+    def _merge_dependencies(self, task: dict, workspace: str, warnings: list[str]):
+        """Bring in the finished work of the tasks this one depends on, and leave a
+        note for the prompt (``task["handoff_note"]``)."""
+        lines, clashes = [], []
+        for i, dep_id in enumerate(self._db.get_dependencies(task["task_id"]) if self._db else []):
+            dep = self._db.get_task(dep_id) or {"task_id": dep_id}
+            source, is_external = resolve_task_workspace(dep)
+            if is_external:
+                warnings.append(f"The work of {dep_id} is in {source} and was not copied here.")
+                continue
+            if not os.path.isdir(source):  # e.g. research: no files
+                continue
+            clashes += merge_workspace(source, workspace, i, dep_id)
+            lines.append(f"- {dep_id}: {(dep.get('description') or '')[:200]}")
+            logger.info(f"{task['task_id']}: merged the work of {dep_id}")
+        if lines:
+            task["handoff_note"] = (
+                "\nFINISHED WORK ALREADY IN THIS WORKSPACE (build on it, don't redo it):\n"
+                + "\n".join(lines))
+            if self._db.get_parts(task["task_id"]):
+                task["handoff_note"] += _JOIN_NOTE
+        if clashes:
+            task["handoff_note"] += (
+                "\nThese files were changed differently by more than one of them. Resolve them "
+                "first: keep what each side needs and remove any <<<<<<< / ======= / >>>>>>> "
+                "markers: " + ", ".join(dict.fromkeys(clashes)))

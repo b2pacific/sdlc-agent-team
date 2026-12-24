@@ -1,8 +1,10 @@
 from __future__ import annotations
 import logging
 import os
+import shutil
 import subprocess
 import tempfile
+import threading
 from typing import Optional
 
 from config import (
@@ -201,6 +203,84 @@ def ensure_workspace_repo(workspace) -> str | None:
         logger.info(f"Initialised task repository in {workspace}")
     head = _run(["git", "rev-parse", "HEAD"], cwd=workspace, env=env)
     return head.stdout.strip() if head.returncode == 0 else None
+
+
+def has_commit(workspace, commit) -> bool:
+    return _run(["git", "cat-file", "-e", f"{commit}^{{commit}}"], cwd=workspace).returncode == 0
+
+
+_HANDOFF_REF = "refs/handoff/"
+_handoff_lock = threading.Lock()  # two tasks may collect the same finished work at once
+
+
+def _handoff_file(workspace) -> str:
+    """Path of the bundle inside .git. Our own unsandboxed copy reads and writes it,
+    so nothing an agent planted there (a link) may lead outside the workspace."""
+    git_dir = os.path.join(os.path.realpath(workspace), ".git")
+    path = os.path.join(git_dir, "handoff.bundle")
+    if os.path.realpath(git_dir) != git_dir or not os.path.isdir(git_dir):
+        raise RuntimeError(f"{git_dir} is not a plain folder")
+    if os.path.lexists(path):
+        os.remove(path)
+    return path
+
+
+def merge_workspace(source, workspace, index: int, label: str) -> list[str]:
+    """Merge the finished work in task workspace *source* into *workspace*.
+
+    Returns the files both sides changed differently. They are committed with
+    conflict markers in them, for the coding agent to resolve. A sandboxed git can't
+    read another task's folder, so the work travels as a bundle file.
+    shortcut: repos cloned inside *source* are not carried over, only their own files;
+    add them to the bundle step if tasks start handing over clones.
+    """
+    env = _local_git_env()
+
+    def git(cwd, *args, ok=(0,)):
+        r = _run(["git", *args], cwd=cwd, env=env)
+        if r.returncode not in ok:
+            raise RuntimeError(f"could not merge the work of {label}: git {args[0]} failed: "
+                               f"{(r.stderr or r.stdout).strip()[:500]}")
+        return r
+
+    with _handoff_lock:
+        if not ensure_workspace_repo(source):
+            raise RuntimeError(f"could not merge the work of {label}: no git history")
+        git(source, "add", "-A")
+        if git(source, "diff", "--cached", "--quiet", ok=(0, 1)).returncode:
+            git(source, "commit", "-q", "-m", "work left uncommitted")
+        sent, received = _handoff_file(source), _handoff_file(workspace)
+        git(source, "bundle", "create", "-q", sent, "HEAD")
+        if os.path.islink(sent):
+            raise RuntimeError(f"could not merge the work of {label}: {sent} is a link")
+        shutil.copyfile(sent, received)  # a move would keep the other task's permissions
+        os.remove(sent)
+
+    ref = f"{_HANDOFF_REF}{index}"
+    try:
+        git(workspace, "fetch", "-q", received, f"+HEAD:{ref}")
+    finally:
+        os.remove(received)
+    message = f"merge the work of {label}"
+    # Sibling tasks start in separate repos, so they may share no history.
+    merge = git(workspace, "merge", "-q", "--no-edit", "--allow-unrelated-histories",
+                "-m", message, ref, ok=(0, 1))
+    if merge.returncode == 0:
+        return []
+    clashes = git(workspace, "diff", "--name-only", "--diff-filter=U", "-z").stdout.split("\0")
+    clashes = [c for c in clashes if c]
+    if not clashes:
+        raise RuntimeError(f"could not merge the work of {label}: "
+                           f"{(merge.stderr or merge.stdout).strip()[:500]}")
+    git(workspace, "add", "-A")
+    git(workspace, "commit", "-q", "-m", message)
+    return clashes
+
+
+def unresolved_clashes(workspace) -> list[str]:
+    """Files that still hold a conflict marker left by ``merge_workspace``."""
+    r = _run(["git", "grep", "-l", "-z", "-I", "-e", f"^>>>>>>> {_HANDOFF_REF}"], cwd=workspace)
+    return [f for f in r.stdout.split("\0") if f] if r.returncode == 0 else []
 
 
 def capture_repo_state(workspace) -> tuple[str | None, str | None]:

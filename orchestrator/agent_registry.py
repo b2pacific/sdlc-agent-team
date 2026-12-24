@@ -662,12 +662,13 @@ def _file_path(text: str) -> str:
     import re
     if text.startswith("//"):       # file:///home/me/a.md
         text = text[2:]
+    text = re.sub(r"^/(?=[A-Za-z]:[\\/])", "", text)    # file:///C:/me/a.md
     ends = [len(text)] + [m.start() for m in re.finditer(r"\s", text)][::-1]
     for end in ends:
         path = os.path.expanduser(text[:end].strip().strip("'\"").rstrip(",;"))
         for candidate in (path, path.rstrip(".!?'\"")):
             if os.path.isfile(candidate):
-                return candidate
+                return os.path.normpath(candidate)
     return os.path.expanduser(text.split()[0].strip("'\"").rstrip(",;"))
 
 
@@ -699,8 +700,8 @@ def _parse_knowledge_task(task: dict, action: str) -> dict:
     if m:
         return {"source_type": "url", "source_path": _clean_url(m.group(1))}
 
-    # Auto-detect file path (absolute or ~)
-    m = re.search(r"(?:^|(?<=[\s'\"]))([~/][^\s,;]*.*\.\w+.*)", description)
+    # Auto-detect file path (absolute, ~ or Windows drive)
+    m = re.search(r"(?:^|(?<=[\s'\"]))((?:[~/]|[A-Za-z]:[\\/])[^\s,;]*.*\.\w+.*)", description)
     if m:
         return {"source_type": "file", "source_path": _file_path(m.group(1))}
 
@@ -708,7 +709,7 @@ def _parse_knowledge_task(task: dict, action: str) -> dict:
     import os, tempfile, uuid
     from config import KNOWLEDGE_DIR
     note_path = os.path.join(KNOWLEDGE_DIR, f"note-{uuid.uuid4().hex[:8]}.txt")
-    with open(note_path, "w") as f:
+    with open(note_path, "w", encoding="utf-8") as f:
         f.write(description)
     return {"source_type": "file", "source_path": note_path}
 

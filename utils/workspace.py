@@ -1,7 +1,10 @@
 from __future__ import annotations
 import os
 import re
+import shutil
+import stat
 import subprocess
+import sys
 
 from config import BASE_DIR, RELATED_CONTEXT_MAX_CHARS, WORKSPACE_DIR
 
@@ -69,6 +72,17 @@ def rel_path(workspace_root: str, path: str) -> str:
         if rel.startswith(".."):
             return path
         return rel
+
+
+def remove_tree(path: str) -> None:
+    """``shutil.rmtree`` that also deletes read-only files on Windows: git marks its
+    objects read-only, and Windows refuses to delete those."""
+    def retry(func, target, _exc):
+        if os.name != "nt" or os.path.islink(target):
+            raise
+        os.chmod(target, stat.S_IWRITE)
+        func(target)
+    shutil.rmtree(path, **{"onexc" if sys.version_info >= (3, 12) else "onerror": retry})
 
 
 def _git_root_for(path: str) -> str | None:
@@ -300,7 +314,8 @@ def read_workspace_files(workspace, include_tests=False):
                 if fname.startswith(_TEST_PREFIXES) or fname.endswith(_TEST_SUFFIXES):
                     continue
             fpath = os.path.join(root, fname)
-            rel_path = os.path.relpath(fpath, workspace)
+            # "/" on every OS: these are matched against paths from git.
+            rel_path = os.path.relpath(fpath, workspace).replace(os.sep, "/")
             try:
                 with open(fpath, "r", errors="replace") as f:
                     content = f.read(_MAX_FILE_BYTES)

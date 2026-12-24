@@ -27,17 +27,21 @@ you decline, the work still gets done as one task, just not split.
 
 Each sub-task needs:
 - sub_id: a short, unique, kebab/number id (e.g. "1", "auth-api", "cli-wrapper")
-- description: a complete, self-contained instruction for that piece
+- description: a complete, self-contained instruction for that piece. For code, name \
+the files it owns and the exact names and signatures other pieces rely on
 - depends_on: the sub_ids of siblings that must finish first (a DAG — no cycles)
-- pipeline_hint: which pipeline runs it. Choose from: full_sdlc, build_and_test, \
-plan_and_build, research_deep, research_quick, review_deep, qa_only, test_design, \
-spec_only. NEVER use "decompose" as a hint.
+- pipeline_hint: "plan_and_build" for anything that writes code (it includes that \
+piece's own tests), otherwise one of: research_deep, research_quick, review_deep, spec_only.
+
+Two pieces that can run at the same time must not change the same file: give the shared \
+file to one of them, make one depend on the other, or don't split. Don't add pieces for \
+integrating, testing or reviewing the code: after all pieces are done they are joined \
+and the combined result is checked once.
 
 ## Aggregation
 
-If the sub-tasks produce parts that must be combined into one final deliverable, \
-set "aggregation" to a description of that final assembly step (it will depend on \
-all sub-tasks). If no assembly is needed, leave aggregation null.
+Only for work without code (research, specs): if the results must be combined into one \
+final deliverable, set "aggregation" to a description of that step. Otherwise null.
 
 ## Output
 
@@ -46,11 +50,11 @@ Respond with STRICT JSON only (no markdown, no code fences):
   "should_decompose": true,
   "summary": "one sentence on how you split it (or why you didn't)",
   "subtasks": [
-    {"sub_id": "core", "description": "...", "depends_on": [], "pipeline_hint": "full_sdlc"},
-    {"sub_id": "cli", "description": "...", "depends_on": ["core"], "pipeline_hint": "build_and_test"}
+    {"sub_id": "core", "description": "...", "depends_on": [], "pipeline_hint": "plan_and_build"},
+    {"sub_id": "cli", "description": "...", "depends_on": ["core"], "pipeline_hint": "plan_and_build"}
   ],
-  "aggregation": "Integrate the CLI with the core module and verify end-to-end",
-  "aggregation_pipeline_hint": "build_and_test"
+  "aggregation": null,
+  "aggregation_pipeline_hint": "research_quick"
 }
 
 Keep the graph small and correct. Prefer fewer, larger sub-tasks over many tiny \

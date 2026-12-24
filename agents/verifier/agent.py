@@ -136,7 +136,7 @@ class VerifierAgent:
         """The Python and pytest that oracles run under. The sandbox's python3 is
         often older than the one the model assumes, and may lack pytest."""
         try:
-            res = run_shell("python3 --version; python3 -m pytest --version",
+            res = run_shell("python3 --version && python3 -m pytest --version",
                             cwd=workspace, timeout=20)
             return " | ".join(f"{res.stdout}\n{res.stderr}".split("\n")).strip(" |")[:200]
         except Exception:  # noqa: BLE001 — a hint, never worth failing over

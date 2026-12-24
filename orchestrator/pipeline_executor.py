@@ -11,7 +11,7 @@ import shutil
 
 from config import (
     OUTPUTS_DIR, WORKSPACE_DIR, RETRY_ALERT_THRESHOLD, TASK_COST_CEILING_USD,
-    STAGE_WALLCLOCK_BUDGET_SEC, STAGE_WALLCLOCK_BUDGET_OVERRIDES,
+    STAGE_WALLCLOCK_BUDGET_SEC, STAGE_WALLCLOCK_BUDGET_OVERRIDES, WORKER_THREADS,
 )
 from utils import checkout, task_inbox, usage_pause
 from utils.llm_client import reset_task_cost, get_task_cost, get_stage_usage
@@ -56,6 +56,9 @@ class PipelineExecutor:
         )
         self._recorder = ResultRecorder(db)
 
+    # resume_from marker: every part is done and there is no code to join.
+    _PARTS_DONE = "parts_done"
+
     def execute(self, task_id: str, resume_from: str | None = None):
         """Run the pipeline, persisting cumulative LLM spend across resumes.
 
@@ -63,7 +66,8 @@ class PipelineExecutor:
         escalation — now routinely, by the tech-lead decider — could exceed its
         cost ceiling many times over. ``cost_usd_total`` accumulates across
         runs; the ceiling applies to spend since ``cost_baseline_usd``, which a
-        human answer resets (see escalation.resume_escalated_task).
+        human answer resets (see escalation.resume_escalated_task). A split task and
+        its parts share one ceiling (``db.job_cost``).
         """
         meta = {}
         try:
@@ -71,7 +75,6 @@ class PipelineExecutor:
         except Exception:
             pass
         self._cost_prior = float(meta.get("cost_usd_total", 0.0) or 0.0)
-        self._cost_baseline = float(meta.get("cost_baseline_usd", 0.0) or 0.0)
         self._usage_prior = meta.get("usage_by_stage") or {}
         try:
             return self._execute(task_id, resume_from)
@@ -80,6 +83,29 @@ class PipelineExecutor:
 
     def _spent_total(self) -> float:
         return getattr(self, "_cost_prior", 0.0) + (get_task_cost().get("cost_usd", 0.0) or 0.0)
+
+    def _job_cost(self, task_id: str) -> tuple[float, int]:
+        """Spend that counts towards the ceiling, and how many tasks share what is left."""
+        try:
+            job = self._db.job_cost(task_id)
+            return (self._spent_total() + job["others_usd"] - job["baseline_usd"],
+                    min(job["runnable"], WORKER_THREADS))
+        except Exception as e:
+            logger.warning(f"[{task_id}] could not read the job's cost: {e}")
+            return self._spent_total(), 1
+
+    def _wait_for_parts(self, task_id: str, result) -> None:
+        """Park a split task until its parts are done. It depends on them, so the normal
+        dispatch picks it up again then, or fails it when a part fails."""
+        parts = result.spawned_task_ids
+        self._db.update_task_fields(
+            task_id, status="pending", dispatched_at=None,
+            resume_from="coding" if result.needs_build else self._PARTS_DONE)
+        logger.info(f"[{task_id}] waiting for {len(parts)} part(s): {', '.join(parts)}")
+        self._notify(task_id, "waiting_for_parts", extra={
+            "message": f"⏳ Split into {len(parts)} part(s); this task finishes after them",
+            "parts": parts,
+        })
 
     def _persist_cost(self, task_id: str) -> None:
         try:
@@ -103,11 +129,12 @@ class PipelineExecutor:
         stages = self._pipeline.stages
         ctx = PipelineContext()
         reflection_triggered = False
-        reset_task_cost(
-            TASK_COST_CEILING_USD
-            - (getattr(self, "_cost_prior", 0.0) - getattr(self, "_cost_baseline", 0.0))
-            if TASK_COST_CEILING_USD > 0 else None
-        )
+        reset_task_cost(None)
+        if TASK_COST_CEILING_USD > 0:
+            # Parts running at the same time can't see each other's unsaved spend, so
+            # each may use only its share of what is left.
+            spent, sharing = self._job_cost(task_id)
+            reset_task_cost((TASK_COST_CEILING_USD - spent) / sharing)
 
         # Track steering messages applied across the run for the output JSON.
         # Each entry: {stage: <agent_name>, kind: <note|context>, content: <str>}
@@ -121,7 +148,10 @@ class PipelineExecutor:
         # upstream outputs the resume target consumes from DB (not a re-run of
         # the upstream LLM stages). Clear the marker so a fresh failure here
         # doesn't wrongly re-trigger resume.
-        if resume_from:
+        if resume_from == self._PARTS_DONE:
+            stage_idx = len(stages)
+            self._db.update_task_fields(task_id, resume_from=None)
+        elif resume_from:
             agents = [s.agent for s in stages]
             if resume_from == "test_designer" and resume_from not in agents and "qa" in agents:
                 resume_from = "qa"      # QA designs its own tests in this pipeline
@@ -155,7 +185,9 @@ class PipelineExecutor:
             # Checked between every stage. Cancel exits gracefully (workspace
             # preserved). Note/context messages get merged into the task dict
             # so each agent's prompt builder can surface them.
-            if task_inbox.is_cancel_pending(task_id, self._db):
+            root = (self._db.get_task_metadata(task_id) or {}).get("root_task_id")
+            if (task_inbox.is_cancel_pending(task_id, self._db)
+                    or (root and task_inbox.is_cancel_pending(root, self._db))):
                 drained = task_inbox.drain(task_id, stage_idx, agent_name, self._db)
                 reasons = [m.content for m in drained if m.kind == "cancel"]
                 reason = reasons[0] if reasons else "user requested"
@@ -235,7 +267,7 @@ class PipelineExecutor:
             # silently. Only bites on backends that report cost (SDK path);
             # on the raw OpenAI path cost stays 0 and the A1 turn cap bounds it.
             if TASK_COST_CEILING_USD > 0:
-                spent = self._spent_total() - getattr(self, "_cost_baseline", 0.0)
+                spent, _ = self._job_cost(task_id)
                 if spent >= TASK_COST_CEILING_USD:
                     logger.warning(
                         f"[{task_id}] cost ceiling ${TASK_COST_CEILING_USD:.2f} "
@@ -260,8 +292,9 @@ class PipelineExecutor:
                     return
 
             # ----- Own clone of the user's repository ----------------------
-            # Here, not at the start: context_scout may only just have found it.
-            if agent_name != "context_scout":
+            # Here, not at the start: context_scout may only just have found it, and
+            # a task that gets split needs the work of its parts.
+            if agent_name not in ("context_scout", "decomposer"):
                 if checkout.needed(task, [s.agent for s in stages]):
                     try:
                         checkout.prepare(task, self._db)
@@ -404,6 +437,10 @@ class PipelineExecutor:
 
             self._notify(task_id, status_label,
                          extra={"message": stage_done_label(agent_name, result)})
+
+            if agent_name == "decomposer" and result.spawned_task_ids:
+                self._wait_for_parts(task_id, result)
+                return
 
             agent_fail = reg.is_failure(result) if reg else False
             policy_fail = False
@@ -683,10 +720,11 @@ class PipelineExecutor:
             logger.warning(f"Workspace snapshot failed for {task_id}: {e}")
 
     def _cleanup_snapshots(self, task_id: str):
+        from utils.workspace import remove_tree
         pattern = os.path.join(WORKSPACE_DIR, f"{task_id}__snapshot_*")
         for snap in globmod.glob(pattern):
             try:
-                shutil.rmtree(snap)
+                remove_tree(snap)
             except Exception as e:
                 logger.warning(f"Snapshot cleanup failed for {snap}: {e}")
 
@@ -986,6 +1024,11 @@ class PipelineExecutor:
         if decisions:
             output["autonomous_decisions"] = decisions
         output["cost_usd_total"] = round(self._spent_total(), 4)
+        parts = self._db.get_parts(task_id)
+        if parts:
+            output["parts"] = {p: self._db.get_task(p)["status"] for p in parts}
+            output["job_cost_usd_total"] = round(
+                self._spent_total() + self._db.job_cost(task_id)["others_usd"], 4)
         usage = self._usage_by_stage()
         if usage:
             output["usage_by_stage"] = usage

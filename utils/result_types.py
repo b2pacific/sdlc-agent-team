@@ -271,11 +271,12 @@ class SubTaskSpec(_Strict):
 class DecompositionResult(_Strict):
     """Output of the decomposer stage (Workstream E).
 
-    Describes how one task was split into a dependency DAG of sub-tasks (plus an
-    optional final aggregation task). The decomposer materialises the sub-tasks
-    as real DB tasks and records their ids in ``spawned_task_ids``.
+    Describes how one task was split into a dependency DAG of sub-tasks. The
+    decomposer materialises them as real DB tasks and records their ids in
+    ``spawned_task_ids``; empty means the task itself does the work.
     """
     should_decompose: bool = False
+    needs_build: bool = False                        # the task then joins and checks code
     subtasks: list[SubTaskSpec] = Field(default_factory=list)
     aggregation: Optional[str] = None                # description of the assembly task
     aggregation_pipeline_hint: str = "research_quick"

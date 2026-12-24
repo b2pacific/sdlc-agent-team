@@ -238,6 +238,7 @@ def test_other_content_is_left_alone(fetch):
 # ---------------------------------------------------------------- note paths
 def test_note_paths(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))    # "~" on Windows
     monkeypatch.setattr("config.KNOWLEDGE_DIR", str(tmp_path))
     note = tmp_path / "My Notes" / "ideas v2.md"
     note.parent.mkdir()
@@ -246,7 +247,8 @@ def test_note_paths(tmp_path, monkeypatch):
     def path(text):
         return _parse_knowledge_task({"description": text}, "ingest")["source_path"]
     for text in (f"Ingest file:{note}", f"Ingest file:{note}, please.", f'Ingest file:"{note}"',
-                 "ingest file:~/My Notes/ideas v2.md", f"Remember this: {note}", f"ingest file://{note}"):
+                 "ingest file:~/My Notes/ideas v2.md", f"Remember this: {note}", f"ingest file://{note}",
+                 f"ingest {note.as_uri().replace('%20', ' ')}"):
         assert path(text) == str(note), text
     assert path("ingest file:/no/such.md now") == "/no/such.md"
     assert path("Add https://x.org/Foo_(bar), thanks") == "https://x.org/Foo_(bar)"

@@ -29,7 +29,7 @@ When a task is picked up, the router LLM classifies it and selects a pipeline te
 | `knowledge_ingest` | Knowledge | Ingest a document/URL into the second brain |
 | `knowledge_query` | Knowledge | Query the second brain with semantic search |
 | `monitor` | Monitor | Register a monitor from a plain request ("Monitor acme/api for new issues") |
-| `decompose` | Decomposer | Split one large, multi-part task into a dependency DAG of sub-tasks (opt-in; `DECOMPOSITION_ENABLED`) |
+| `decompose` | Decomposer → (parts run as their own tasks) → Coding → QA → Verifier → (Deliver, opt-in) | Split one large, multi-part task into a dependency DAG of sub-tasks (opt-in; `DECOMPOSITION_ENABLED`) |
 
 Falls back to `full_sdlc` if the router LLM call fails.
 
@@ -308,13 +308,15 @@ GitHub calls use the `gh` CLI with `GIT_IDENTITY` (your own login for `user`, th
 
 Internal task workspaces (`workspace/<task_id>`) live inside this repo's checkout, so each one is made **its own git repository** by the coding agent (`git_manager.ensure_workspace_repo`: `main` branch, default `.gitignore`, a "workspace baseline" commit recorded as `original_commit`). Every sandboxed command in an internal workspace also gets `GIT_CEILING_DIRECTORIES=<WORKSPACE_DIR>`, so git can never discover — and stage or commit into — the orchestrator's own repo. `WorkspaceToolRunner` strips a re-stated workspace prefix (`workspace/<task>/foo.py` → `foo.py`) when no such real subdirectory exists.
 
+**Hand-off between tasks** (`git_manager.merge_workspace`): before coding starts in an internal workspace, the finished work of every task in `depends_on` is merged in with git (carried as a bundle file, because a sandbox can't read another task's folder). `original_commit` is the point after those merges, so later stages see only the task's own changes. Files changed differently by two dependencies are committed with conflict markers and named in the coding prompt (`handoff_note`); coding fails while a marker remains. Files ignored by git are not handed on. Sub-tasks of a task with a `workspace_path` are chained by the decomposer to run one at a time, each on top of the last.
+
 ### Tasks on an existing repository (`utils/checkout.py`)
 
-A task with a `workspace_path` whose pipeline writes code or tests (`coding`, `qa`, `verifier`) works in its own clone, `workspace/_checkouts/<task_id>`, on its own agent branch. The executor creates it before the first stage that isn't `context_scout` and points the task's `workspace_path` at it.
+A task with a `workspace_path` whose pipeline writes code or tests (`coding`, `qa`, `verifier`) works in its own clone, `workspace/_checkouts/<task_id>`, on its own agent branch. The executor creates it before the first stage that isn't `context_scout` or `decomposer` and points the task's `workspace_path` at it.
 
 - The user's checkout is never touched: not its files, current branch, index or stash. When a run ends or pauses, `publish` copies the agent branch into the user's repository. It never overwrites a branch someone else changed or that is checked out; then the work stays in the clone and the output says so.
 - The clone starts from the **committed** state of the current branch. Uncommitted changes are left out and reported in the output's `checkout.notes`. Ignored files (`.env`, `node_modules`), submodules and Git LFS contents aren't there either.
-- A task that depends on others in the same repository starts with their branches merged in; a conflict goes to a human.
+- A task that depends on others in the same repository starts with their branches merged in; a conflict goes to a human. A split task starts with its parts' branches, and `original_commit` stays before them, so all of their work is checked; a retry goes back to `start_commit` (task metadata) and keeps it.
 - Agents see the clone's path wherever the description names the repository (`localise`).
 - Read-only pipelines (`review_only`, `review_deep`, `test_design`) still read the user's checkout directly.
 - Not a git worktree: that commits into the user's `.git`, which would have to be opened to agent commands.
@@ -445,7 +447,7 @@ Five capabilities let the team run a single task end-to-end — gathering its ow
 - **Tool-loop cap**: the raw OpenAI `run_with_tools` loop is bounded by a per-tier `MAX_TOOL_TURNS_*`; on cap-hit it drops tools and forces a final answer (the SDK path already enforces its own `max_turns`).
 - **Usage by stage**: routing and memory calls are included (`Orchestrator._charged_to`); tokens (cache reads and writes included) and cost per agent are saved as `usage_by_stage` in the task metadata and `outputs/<task>.json`. A call killed before it reports its cost is estimated from the messages that arrived (`utils/llm_pricing.py`), a lower bound.
 - **Per-call cap**: a call may spend at most what the task has left under its ceiling (minimum $0.25), so one long loop can't overshoot it by much. `llm_client` enforces it from the token counts instead of passing it to the CLI, which would show the model its remaining money; models without a known price still use the CLI's own limit.
-- **Cost ceiling**: `pipeline_executor` checks `get_task_cost()` before each stage against `TASK_COST_CEILING_USD` and escalates (parks in `needs_input`) rather than overspending. Enforced on the SDK backend (which reports cost); the OpenAI path relies on the turn cap.
+- **Cost ceiling**: `pipeline_executor` checks `get_task_cost()` before each stage against `TASK_COST_CEILING_USD` and escalates (parks in `needs_input`) rather than overspending. Enforced on the SDK backend (which reports cost); the OpenAI path relies on the turn cap. A split task and its parts share **one** ceiling (`db.job_cost`); parts that can run at the same time each get an equal share of what is left, and a human's answer to any of them resets the window for the whole job.
 - **Gather-before-you-ask**: the `ask_user` tool description, the escalation prompt, and the coding/evidence prompts require agents to exhaust local → GitHub → web discovery first, and to escalate only human-owned decisions (scope, credentials, irreversible actions) — never factual gaps.
 
 ### 2. Public web search (`web_search`, `utils/tool_runner.py`)
@@ -456,7 +458,7 @@ Keyless DuckDuckGo backend (pluggable via `WEB_SEARCH_PROVIDER`) so agents can D
 
 ### 4. Context scout (opt-in — `CONTEXT_SCOUT_ENABLED`) & auto-decomposition (opt-in — `DECOMPOSITION_ENABLED`)
 - **Context scout** (`agents/context_scout/agent.py`): a pre-flight stage prepended to the code/investigation pipelines that composes the governor + web search + repo discovery into "gather everything before starting". Emits a `ContextBundle` (injected into pm/coding prompts via `utils/context_recall.py`) and sets `workspace_path` on a confident single-repo locate. Never blocks the pipeline.
-- **Decomposition** (`agents/decomposer/agent.py`): the `decompose` pipeline splits one big task into a dependency DAG of sub-tasks (each carrying a `Pipeline type:` hint) plus an optional aggregation task, materialised via `db.create_task` with `depends_on` edges and `parent_task_id`/`depth` metadata (mirrors `_spawn_comparison_tasks`). A depth backstop in `route_task` plus a fan-out cap prevent runaway recursion/fan-out.
+- **Decomposition** (`agents/decomposer/agent.py`): the `decompose` pipeline splits one big task into a dependency DAG of sub-tasks, created via `db.create_task` with `depends_on` edges and `parent_task_id`/`root_task_id`/`depth` metadata. Parts that write code run `plan_and_build` (coding and their own tests only). The split task itself then waits: `PipelineExecutor._wait_for_parts` parks it as `pending`, depending on all its parts, and it resumes at `coding` to join their work and run QA and the verifier **once**, against the original request, with all the parts' files counted as changed. A failed part fails it; cancelling it stops its parts. A plan with a single code part isn't split off. Work without code (research, specs) skips the join and may get an aggregation task. A depth backstop in `route_task` plus a fan-out cap prevent runaway recursion/fan-out.
 
 
 ### Usage-limit pause (`utils/usage_pause.py`)

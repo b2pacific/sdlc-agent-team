@@ -20,7 +20,6 @@ from __future__ import annotations
 import logging
 import os
 import re
-import shutil
 import subprocess
 
 logger = logging.getLogger(__name__)
@@ -93,6 +92,7 @@ def prepare(task: dict, db) -> None:
     Leaves the task alone when its folder isn't a git repository with a commit.
     """
     import config
+    from utils.workspace import remove_tree
     task_id = task["task_id"]
     source = _out(["rev-parse", "--show-toplevel"], task["workspace_path"])
     base = _out(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], source) if source else ""
@@ -112,11 +112,16 @@ def prepare(task: dict, db) -> None:
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     try:
         original_branch = _clone(source, dest)
-        _merge_dependencies(task_id, source, dest, db)
+        parts = db.get_parts(task_id)
+        deps = db.get_dependencies(task_id)
+        _merge_dependencies([d for d in deps if d not in parts], source, dest, db)
+        before_parts = _must(["rev-parse", "HEAD"], dest, "reading the starting commit failed")
+        _merge_dependencies([d for d in deps if d in parts], source, dest, db)
         branch = _new_branch(task, source, dest)
         start = _must(["rev-parse", "HEAD"], dest, "reading the starting commit failed")
     except CheckoutError:
-        shutil.rmtree(dest, ignore_errors=True)     # ours, made a moment ago
+        if os.path.isdir(dest):
+            remove_tree(dest)       # ours, made a moment ago
         raise
 
     notes = []
@@ -127,9 +132,15 @@ def prepare(task: dict, db) -> None:
         notes.append("The repository uses submodules, which are not checked out for the task.")
     checkout = {"source": source, "path": dest, "branch": branch, "published": "", "notes": notes}
     with db.transact():
+        # A task that was split answers for its parts too: all of their work counts as
+        # its change and gets checked, but a retry only undoes its own (start_commit).
         db.update_task_fields(task_id, workspace_path=dest, original_branch=original_branch,
-                              original_commit=start, agent_branch=branch)
+                              original_commit=before_parts if parts else start,
+                              agent_branch=branch)
         _save(db, task_id, checkout)
+        if parts:
+            db.set_task_metadata(
+                task_id, {**db.get_task_metadata(task_id), "start_commit": start})
     logger.info(f"[{task_id}] working on {branch} in {dest}, a copy of {source}")
 
 
@@ -150,9 +161,9 @@ def _clone(source: str, dest: str) -> str:
     return current
 
 
-def _merge_dependencies(task_id: str, source: str, dest: str, db) -> None:
+def _merge_dependencies(deps: list[str], source: str, dest: str, db) -> None:
     """Start from the work of the tasks this one depends on in the same repository."""
-    for dep_id in db.get_dependencies(task_id):
+    for dep_id in deps:
         dep = info(db.get_task(dep_id))
         if dep.get("source") != source:
             continue

@@ -217,9 +217,11 @@ def resume_escalated_task(task_id: str, answer: str, db) -> bool:
     # A human answering is an explicit go-ahead: restart the cost-ceiling
     # window from what has been spent so far.
     try:
-        meta = db.get_task_metadata(task_id) or {}
-        meta["cost_baseline_usd"] = float(meta.get("cost_usd_total", 0.0) or 0.0)
-        db.set_task_metadata(task_id, meta)
+        job = db.job_cost(task_id)      # a split task and its parts share one window
+        own = float((db.get_task_metadata(task_id) or {}).get("cost_usd_total", 0.0) or 0.0)
+        meta = db.get_task_metadata(job["root"]) or {}
+        meta["cost_baseline_usd"] = job["others_usd"] + own
+        db.set_task_metadata(job["root"], meta)
     except Exception as e:  # noqa: BLE001
         logger.debug("[%s] could not reset cost window: %s", task_id, e)
     db.update_task_fields(task_id, status="pending", dispatched_at=None)

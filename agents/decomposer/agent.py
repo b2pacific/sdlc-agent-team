@@ -1,6 +1,7 @@
 from __future__ import annotations
 import logging
 import re
+from graphlib import CycleError, TopologicalSorter
 
 from config import MAX_DECOMPOSITION_DEPTH, MAX_SUBTASKS
 from utils.result_types import DecompositionResult, SubTaskSpec
@@ -29,6 +30,17 @@ def _wants_decomposition(description: str) -> bool:
     return any(p in d for p in _DECOMPOSE_INTENT)
 
 
+_BUILD_LINE = "Pipeline type: plan_and_build"
+
+
+def _is_code(hint: str) -> bool:
+    """Parts that write or test code. An unknown pipeline name counts as code."""
+    from orchestrator.router import PIPELINE_TEMPLATES
+    template = PIPELINE_TEMPLATES.get(hint)
+    return template is None or any(
+        s.agent in ("coding", "qa", "test_designer") for s in template.stages)
+
+
 def _norm_sub_id(raw: str, fallback: str) -> str:
     s = _SUBID_RE.sub("-", (raw or "").strip().lower()).strip("-")
     return s or fallback
@@ -37,9 +49,11 @@ def _norm_sub_id(raw: str, fallback: str) -> str:
 class DecomposerAgent:
     """Splits one task into a dependency DAG of sub-tasks (Workstream E).
 
-    Materialises the sub-tasks (and an optional aggregation task) as real DB
-    tasks with `depends_on` edges; the orchestrator's normal dependency-gated
-    dispatch then runs them. Depth- and fan-out-bounded, idempotent on restart.
+    Materialises the sub-tasks as real DB tasks with `depends_on` edges; the
+    orchestrator's normal dependency-gated dispatch then runs them. The split task
+    depends on all of them and afterwards joins and checks their work. Code parts
+    only code: checking happens once, on the combined result. Depth- and
+    fan-out-bounded, idempotent on restart.
     """
 
     def __init__(self, db=None):
@@ -50,6 +64,13 @@ class DecomposerAgent:
             self._db = db
         parent_id = task["task_id"]
         description = task.get("description", "")
+
+        parts = self._db.get_parts(parent_id) if self._db is not None else []
+        if parts:   # already split: a second plan would build everything twice
+            return DecompositionResult(
+                should_decompose=True, spawned_task_ids=parts,
+                needs_build=any(_BUILD_LINE in self._db.get_task(p)["description"]
+                                for p in parts))
 
         depth = 0
         if self._db is not None:
@@ -118,6 +139,10 @@ class DecomposerAgent:
                                            pipeline_hint="full_sdlc")]
             result.should_decompose = False
 
+        result.needs_build = any(_is_code(s.pipeline_hint) for s in result.subtasks)
+        if result.needs_build and len(result.subtasks) == 1:
+            return result       # nothing to split: the task builds it itself
+
         result.spawned_task_ids = self._materialize(parent_id, depth, result)
         logger.info(
             f"[decomposer] {parent_id}: spawned {len(result.spawned_task_ids)} task(s) "
@@ -183,13 +208,27 @@ class DecomposerAgent:
         valid = {s.sub_id for s in out}
         for s in out:
             s.depends_on = [d for d in s.depends_on if d and d in valid and d != s.sub_id]
-        return out
+        # Dependencies first: a task can only depend on one that already exists.
+        by_id = {s.sub_id: s for s in out}
+        try:
+            return [by_id[i] for i in TopologicalSorter(
+                {s.sub_id: s.depends_on for s in out}).static_order()]
+        except CycleError:
+            earlier: set[str] = set()
+            for s in out:
+                s.depends_on = [d for d in s.depends_on if d in earlier]
+                earlier.add(s.sub_id)
+            return out
 
     def _materialize(self, parent_id: str, depth: int, result: DecompositionResult) -> list[str]:
         if self._db is None:
             return []
         child_depth = depth + 1
         spawned: list[str] = []
+        workspace_path = (self._db.get_task(parent_id) or {}).get("workspace_path")
+        root = self._db.get_task_metadata(parent_id).get("root_task_id") or parent_id
+        metadata = {"parent_task_id": parent_id, "root_task_id": root, "depth": child_depth}
+        inherited = self._db.get_dependencies(parent_id)    # work the task itself builds on
 
         def _full_id(sub_id: str) -> str:
             return f"{parent_id}__{sub_id}"
@@ -199,23 +238,28 @@ class DecomposerAgent:
             if self._db.task_exists(cid):
                 spawned.append(cid)
                 continue
-            hint = s.pipeline_hint or "full_sdlc"
-            desc = f"Pipeline type: {hint}\n\n{s.description}"
-            deps = [_full_id(d) for d in s.depends_on]
+            head = _BUILD_LINE if _is_code(s.pipeline_hint) else f"Pipeline type: {s.pipeline_hint}"
+            desc = f"{head}\n\n{s.description}"
+            deps = inherited + [_full_id(d) for d in s.depends_on]
+            # shortcut: sub-tasks in an existing project share its one checkout, so they
+            # run one by one, each on top of the last; give each a clone to run in parallel.
+            if workspace_path and spawned and spawned[-1] not in deps:
+                deps.append(spawned[-1])
             try:
                 self._db.create_task(
                     task_id=cid,
                     description=desc,
                     depends_on=deps,
-                    metadata={"parent_task_id": parent_id, "depth": child_depth},
+                    workspace_path=workspace_path,
+                    metadata=metadata,
                 )
                 spawned.append(cid)
             except Exception as e:
                 logger.warning(f"[decomposer] failed to create sub-task {cid}: {e}")
                 result.warnings.append(f"could not create sub-task {s.sub_id}: {e}")
 
-        # Aggregation task — only meaningful when there are ≥2 real sub-tasks.
-        if result.aggregation and len(result.subtasks) >= 2:
+        # Code is joined by the split task itself; anything else needs its own step.
+        if result.aggregation and len(result.subtasks) >= 2 and not result.needs_build:
             agg_id = f"{parent_id}__aggregate"
             if self._db.task_exists(agg_id):
                 spawned.append(agg_id)  # idempotent on rerun
@@ -230,12 +274,13 @@ class DecomposerAgent:
                         task_id=agg_id,
                         description=desc,
                         depends_on=list(spawned),
-                        metadata={"parent_task_id": parent_id, "depth": child_depth,
-                                  "aggregation": True},
+                        workspace_path=workspace_path,
+                        metadata={**metadata, "aggregation": True},
                     )
                     spawned.append(agg_id)
                 except Exception as e:
                     logger.warning(f"[decomposer] failed to create aggregation task: {e}")
                     result.warnings.append(f"could not create aggregation task: {e}")
 
+        self._db.add_dependencies(parent_id, spawned)
         return spawned
