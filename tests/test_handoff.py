@@ -97,17 +97,18 @@ def test_failed_merge_is_an_error_not_a_silent_gap(team, monkeypatch):
 def _split(db, parent, subs):  # noqa: F811
     agent = dc.DecomposerAgent(db)
     return agent._materialize(parent, 0, DecompositionResult(
-        should_decompose=True, subtasks=agent._sanitize(subs), aggregation="join them"))
+        should_decompose=True, needs_build=True, subtasks=agent._sanitize(subs)))
 
 
 def test_sub_tasks_keep_the_project_and_take_turns_in_it(db, tmp_path):  # noqa: F811
     db.create_task("p", "x", workspace_path=str(tmp_path))
     ids = _split(db, "p", [SubTaskSpec(sub_id=i, description=i) for i in ("a", "b", "c")])
     assert {db.get_task(i)["workspace_path"] for i in ids} == {str(tmp_path)}
-    assert [db.get_dependencies(i) for i in ids[:3]] == [[], ["p__a"], ["p__b"]]
+    assert [db.get_dependencies(i) for i in ids] == [[], ["p__a"], ["p__b"]]
     db.create_task("q", "no project")                           # these may run side by side
     ids = _split(db, "q", [SubTaskSpec(sub_id=i, description=i) for i in ("a", "b")])
-    assert [db.get_dependencies(i) for i in ids] == [[], [], ["q__a", "q__b"]]
+    assert [db.get_dependencies(i) for i in ids] == [[], []]
+    assert db.get_dependencies("q") == ids
 
 
 def test_sub_tasks_listed_out_of_order_or_in_a_circle_are_all_created(db):  # noqa: F811
@@ -119,3 +120,30 @@ def test_sub_tasks_listed_out_of_order_or_in_a_circle_are_all_created(db):  # no
     _split(db, "q", [SubTaskSpec(sub_id="a", description="a", depends_on=["b"]),
                      SubTaskSpec(sub_id="b", description="b", depends_on=["a"])])
     assert db.get_dependencies("q__a") == [] and db.get_dependencies("q__b") == ["q__a"]
+
+
+def test_a_split_task_joins_its_parts_and_answers_for_all_their_work(team, monkeypatch):
+    team.db.create_task("job", "all of it")
+    _split(team.db, "job", [SubTaskSpec(sub_id=i, description=i) for i in ("a", "b")])
+    team("job__a", {"a.py": "a\n"})
+    team("job__b", {"b.py": "b\n"})
+    assert team("job", {}).success                              # nothing left to change
+    assert "already built" in team.seen[-1]["handoff_note"]
+    start = team.db.get_task("job")["original_commit"]
+    assert _git(team.root / "job", "diff", "--name-only", start).split() == ["a.py", "b.py"]
+
+
+def test_a_retry_in_the_project_keeps_what_the_parts_built(team, tmp_path):
+    repo = tmp_path / "project"
+    repo.mkdir()
+    gm.ensure_workspace_repo(str(repo))
+    first = _git(repo, "rev-parse", "HEAD")
+    team.db.create_task("job", "all of it", workspace_path=str(repo))
+    _split(team.db, "job", [SubTaskSpec(sub_id=i, description=i) for i in ("a", "b")])
+    team("job__a", {"a.py": "a\n"})
+    team("job__b", {"b.py": "b\n"})
+    assert team("job", {"join.py": "broken\n"}).success
+    assert team.db.get_task("job")["original_commit"] == first
+    Orchestrator._wipe_workspace(SimpleNamespace(db=team.db), "job")
+    assert (repo / "a.py").exists() and (repo / "b.py").exists()
+    assert not (repo / "join.py").exists()

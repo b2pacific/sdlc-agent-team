@@ -929,7 +929,8 @@ class Orchestrator:
             unstash_preexisting_changes(workspace, task_id)
             stash_and_reset(
                 workspace,
-                task.get("original_commit"),
+                self.db.get_task_metadata(task_id).get("start_commit")
+                or task.get("original_commit"),
                 task.get("retry_count", 0),
             )
             logger.debug(f"Reset external workspace for {task_id} ({workspace})")

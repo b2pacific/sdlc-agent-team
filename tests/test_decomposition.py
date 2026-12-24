@@ -65,14 +65,14 @@ class TestMaterialize:
         result = dc.DecomposerAgent(db).run({"task_id": "proj", "description": "build a thing with a CLI"})
 
         assert result.should_decompose is True
-        assert set(result.spawned_task_ids) == {"proj__core", "proj__cli", "proj__aggregate"}
+        assert result.spawned_task_ids == ["proj__core", "proj__cli"] and result.needs_build
         for cid in result.spawned_task_ids:
             assert db.task_exists(cid)
 
-        # depends_on edges: cli waits on core; aggregate waits on everything.
+        # depends_on edges: cli waits on core; the split task waits on everything.
         assert db.deps_satisfied("proj__core") is True      # no deps
         assert db.deps_satisfied("proj__cli") is False       # waits on core
-        assert db.deps_satisfied("proj__aggregate") is False
+        assert db.get_dependencies("proj") == ["proj__core", "proj__cli"]
         db.update_task_status("proj__core", "completed")
         assert db.deps_satisfied("proj__cli") is True
 
@@ -80,8 +80,8 @@ class TestMaterialize:
         meta = db.get_task_metadata("proj__core")
         assert meta["parent_task_id"] == "proj" and meta["depth"] == 1
 
-        # pipeline hint carried into child description
-        assert "Pipeline type: full_sdlc" in db.get_task("proj__core")["description"]
+        # code parts only code; checking happens once, on the joined result
+        assert "Pipeline type: plan_and_build" in db.get_task("proj__core")["description"]
 
     def test_single_task_passthrough(self, db, monkeypatch):
         import agents.decomposer.agent as dc
@@ -92,8 +92,7 @@ class TestMaterialize:
         db.create_task("solo", "do one thing")
 
         result = dc.DecomposerAgent(db).run({"task_id": "solo", "description": "do one thing"})
-        assert result.spawned_task_ids == ["solo__1"]
-        assert not any(cid.endswith("__aggregate") for cid in result.spawned_task_ids)
+        assert result.spawned_task_ids == [] and result.needs_build     # it builds it itself
 
     def test_idempotent_on_rerun(self, db, monkeypatch):
         import agents.decomposer.agent as dc
@@ -133,7 +132,7 @@ class TestGuards:
         result = dc.DecomposerAgent(db).run(
             {"task_id": "proj__core", "description": "build core"})
         assert result.should_decompose is False
-        assert len([t for t in result.spawned_task_ids if not t.endswith("__aggregate")]) == 1
+        assert len(result.subtasks) == 1 and result.spawned_task_ids == []
         assert any("max decomposition depth" in w for w in result.warnings)
 
     def test_sanitize_dedupes_and_prunes(self):
@@ -161,7 +160,7 @@ class TestGuards:
         monkeypatch.setattr(dc, "call_llm", _boom)
         db.create_task("t", "do the thing")
         result = dc.DecomposerAgent(db).run({"task_id": "t", "description": "do the thing"})
-        assert result.spawned_task_ids == ["t__1"]
+        assert result.spawned_task_ids == [] and result.needs_build
         assert any("planning failed" in w for w in result.warnings)
 
 

@@ -22,6 +22,12 @@ from agents.coding.git_manager import (
 logger = logging.getLogger(__name__)
 
 
+_JOIN_NOTE = (
+    "\nThis task was split and its parts are already built in this workspace. Connect them, "
+    "fix what doesn't fit together and run the tests. Don't rewrite parts that work; if "
+    "nothing is missing, change nothing and report success.")
+
+
 class CodingAgent:
     def __init__(self, db=None):
         self._db = db
@@ -53,12 +59,16 @@ class CodingAgent:
             # Unknown commit: a new workspace, or one wiped after a failed attempt.
             start = task.get("original_commit")
             if baseline and not (start and has_commit(workspace, start)):
+                parts = self._db.get_parts(task_id) if self._db else []
                 try:
                     self._merge_dependencies(task, workspace, warnings)
                 except (RuntimeError, OSError) as e:
                     logger.error(f"{task_id}: {e}")
                     return CodingResult(success=False, error=str(e), warnings=warnings)
-                task["original_commit"] = capture_repo_state(workspace)[1]
+                # A task that was split answers for its parts too, so all of their
+                # work counts as its change and gets checked here.
+                task["original_commit"] = (
+                    baseline if parts else capture_repo_state(workspace)[1])
                 if self._db:
                     self._db.update_task_fields(task_id, original_commit=task["original_commit"])
         else:
@@ -153,6 +163,15 @@ class CodingAgent:
             logger.error(f"{task['task_id']}: failed to create agent branch: {e}")
             return
 
+        parts = self._db.get_parts(task["task_id"]) if self._db else []
+        if parts:
+            # The parts were built in this checkout before us: check from before the first
+            # one, but a retry must only undo our own work (see _wipe_workspace).
+            meta = self._db.get_task_metadata(task["task_id"])
+            self._db.set_task_metadata(task["task_id"], {**meta, "start_commit": original_commit})
+            original_commit = self._db.get_task(parts[0]).get("original_commit") or original_commit
+            task["handoff_note"] = _JOIN_NOTE
+
         if self._db:
             self._db.update_task_fields(
                 task["task_id"],
@@ -183,6 +202,8 @@ class CodingAgent:
             task["handoff_note"] = (
                 "\nFINISHED WORK ALREADY IN THIS WORKSPACE (build on it, don't redo it):\n"
                 + "\n".join(lines))
+            if self._db.get_parts(task["task_id"]):
+                task["handoff_note"] += _JOIN_NOTE
         if clashes:
             task["handoff_note"] += (
                 "\nThese files were changed differently by more than one of them. Resolve them "

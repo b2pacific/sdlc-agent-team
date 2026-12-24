@@ -339,6 +339,46 @@ class DatabaseManager:
         ).fetchall()
         return [r["depends_on"] for r in rows]
 
+    def add_dependencies(self, task_id: str, depends_on: list[str]) -> None:
+        for dep in depends_on:
+            self._execute("INSERT OR IGNORE INTO task_deps (task_id, depends_on) VALUES (?, ?)",
+                          (task_id, dep))
+        self._commit()
+
+    def get_parts(self, task_id: str) -> list[str]:
+        """Ids of the sub-tasks *task_id* was split into, in the order they were created."""
+        rows = self._execute(
+            "SELECT task_id FROM tasks WHERE json_extract(metadata_json, '$.parent_task_id') = ? "
+            "ORDER BY id", (task_id,)
+        ).fetchall()
+        return [r["task_id"] for r in rows]
+
+    def job_cost(self, task_id: str) -> dict:
+        """Saved spend of the whole job *task_id* belongs to: the task that was split and
+        all its parts. A task that was never split is a job of its own.
+
+        ``others_usd`` leaves out *task_id* itself; ``baseline_usd`` is the spend a human
+        already approved; ``runnable`` counts the job's tasks that may run right now."""
+        root = self.get_task_metadata(task_id).get("root_task_id") or task_id
+        rows = self._execute(
+            "SELECT task_id, status, metadata_json FROM tasks WHERE task_id = ? "
+            "OR json_extract(metadata_json, '$.root_task_id') = ?", (root, root)
+        ).fetchall()
+        others = baseline = 0.0
+        runnable = 0
+        from utils.task_status import FAILURE_TERMINAL_STATUSES
+        idle = {*_runtime_success_statuses(), *FAILURE_TERMINAL_STATUSES, "needs_input"}
+        for r in rows:
+            meta = json.loads(r["metadata_json"] or "{}")
+            if r["task_id"] != task_id:
+                others += float(meta.get("cost_usd_total") or 0.0)
+            if r["task_id"] == root:
+                baseline = float(meta.get("cost_baseline_usd") or 0.0)
+            if r["status"] not in idle and self.deps_satisfied(r["task_id"]):
+                runnable += 1
+        return {"root": root, "others_usd": others, "baseline_usd": baseline,
+                "runnable": max(runnable, 1)}
+
     def get_failed_dependencies(self, task_id: str) -> list[dict]:
         """Dependencies of *task_id* that ended in a failure status."""
         from utils.task_status import FAILURE_TERMINAL_STATUSES

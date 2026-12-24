@@ -289,9 +289,11 @@ PIPELINE_TEMPLATES: dict[str, PipelineDefinition] = {
 if DECOMPOSITION_ENABLED:
     PIPELINE_TEMPLATES["decompose"] = PipelineDefinition(
         pipeline_type="decompose",
-        stages=[PipelineStage(agent="decomposer")],
+        # The task waits for its parts after the first stage, then joins them and
+        # checks the combined result once (see PipelineExecutor._wait_for_parts).
+        stages=[PipelineStage(agent="decomposer"), *PIPELINE_TEMPLATES["build_and_test"].stages],
         terminal_status="completed",
-        requires=["external_read"],
+        requires=PIPELINE_TEMPLATES["build_and_test"].requires,
     )
 
 _CONTEXT_SCOUT_PIPELINES = ("full_sdlc", "build_and_test", "plan_and_build", "review_deep")
@@ -504,7 +506,8 @@ if DECOMPOSITION_ENABLED:
         "\n- decompose: Split a large, multi-part task into a dependency graph of "
         "sub-tasks that each fit a single pipeline. Use ONLY when the task clearly "
         "contains multiple separable pieces of work (e.g. changes across several "
-        "services that then need integrating). Requires: external_read."
+        "services that then need integrating). Requires: external_read, workspace_read, "
+        "workspace_write, shell_exec."
     )
 
 

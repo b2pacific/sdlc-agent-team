@@ -29,7 +29,7 @@ When a task is picked up, the router LLM classifies it and selects a pipeline te
 | `knowledge_ingest` | Knowledge | Ingest a document/URL into the second brain |
 | `knowledge_query` | Knowledge | Query the second brain with semantic search |
 | `monitor` | Monitor | Register a monitor from a plain request ("Monitor acme/api for new issues") |
-| `decompose` | Decomposer | Split one large, multi-part task into a dependency DAG of sub-tasks (opt-in; `DECOMPOSITION_ENABLED`) |
+| `decompose` | Decomposer → (parts run as their own tasks) → Coding → QA → Verifier → (Deliver, opt-in) | Split one large, multi-part task into a dependency DAG of sub-tasks (opt-in; `DECOMPOSITION_ENABLED`) |
 
 Falls back to `full_sdlc` if the router LLM call fails.
 
@@ -433,7 +433,7 @@ Five capabilities let the team run a single task end-to-end — gathering its ow
 - **Tool-loop cap**: the raw OpenAI `run_with_tools` loop is bounded by a per-tier `MAX_TOOL_TURNS_*`; on cap-hit it drops tools and forces a final answer (the SDK path already enforces its own `max_turns`).
 - **Usage by stage**: routing and memory calls are included (`Orchestrator._charged_to`); tokens (cache reads and writes included) and cost per agent are saved as `usage_by_stage` in the task metadata and `outputs/<task>.json`. A call killed before it reports its cost is estimated from the messages that arrived (`utils/llm_pricing.py`), a lower bound.
 - **Per-call cap**: a call may spend at most what the task has left under its ceiling (minimum $0.25), so one long loop can't overshoot it by much. `llm_client` enforces it from the token counts instead of passing it to the CLI, which would show the model its remaining money; models without a known price still use the CLI's own limit.
-- **Cost ceiling**: `pipeline_executor` checks `get_task_cost()` before each stage against `TASK_COST_CEILING_USD` and escalates (parks in `needs_input`) rather than overspending. Enforced on the SDK backend (which reports cost); the OpenAI path relies on the turn cap.
+- **Cost ceiling**: `pipeline_executor` checks `get_task_cost()` before each stage against `TASK_COST_CEILING_USD` and escalates (parks in `needs_input`) rather than overspending. Enforced on the SDK backend (which reports cost); the OpenAI path relies on the turn cap. A split task and its parts share **one** ceiling (`db.job_cost`); parts that can run at the same time each get an equal share of what is left, and a human's answer to any of them resets the window for the whole job.
 - **Gather-before-you-ask**: the `ask_user` tool description, the escalation prompt, and the coding/evidence prompts require agents to exhaust local → GitHub → web discovery first, and to escalate only human-owned decisions (scope, credentials, irreversible actions) — never factual gaps.
 
 ### 2. Public web search (`web_search`, `utils/tool_runner.py`)
@@ -444,7 +444,7 @@ Keyless DuckDuckGo backend (pluggable via `WEB_SEARCH_PROVIDER`) so agents can D
 
 ### 4. Context scout (opt-in — `CONTEXT_SCOUT_ENABLED`) & auto-decomposition (opt-in — `DECOMPOSITION_ENABLED`)
 - **Context scout** (`agents/context_scout/agent.py`): a pre-flight stage prepended to the code/investigation pipelines that composes the governor + web search + repo discovery into "gather everything before starting". Emits a `ContextBundle` (injected into pm/coding prompts via `utils/context_recall.py`) and sets `workspace_path` on a confident single-repo locate. Never blocks the pipeline.
-- **Decomposition** (`agents/decomposer/agent.py`): the `decompose` pipeline splits one big task into a dependency DAG of sub-tasks (each carrying a `Pipeline type:` hint) plus an optional aggregation task, materialised via `db.create_task` with `depends_on` edges and `parent_task_id`/`depth` metadata (mirrors `_spawn_comparison_tasks`). A depth backstop in `route_task` plus a fan-out cap prevent runaway recursion/fan-out.
+- **Decomposition** (`agents/decomposer/agent.py`): the `decompose` pipeline splits one big task into a dependency DAG of sub-tasks, created via `db.create_task` with `depends_on` edges and `parent_task_id`/`root_task_id`/`depth` metadata. Parts that write code run `plan_and_build` (coding and their own tests only). The split task itself then waits: `PipelineExecutor._wait_for_parts` parks it as `pending`, depending on all its parts, and it resumes at `coding` to join their work and run QA and the verifier **once**, against the original request, with all the parts' files counted as changed. A failed part fails it; cancelling it stops its parts. A plan with a single code part isn't split off. Work without code (research, specs) skips the join and may get an aggregation task. A depth backstop in `route_task` plus a fan-out cap prevent runaway recursion/fan-out.
 
 
 ### Usage-limit pause (`utils/usage_pause.py`)
