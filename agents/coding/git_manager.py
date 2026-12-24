@@ -261,24 +261,36 @@ def merge_workspace(source, workspace, index: int, label: str) -> list[str]:
         git(workspace, "fetch", "-q", received, f"+HEAD:{ref}")
     finally:
         os.remove(received)
-    message = f"merge the work of {label}"
     # Sibling tasks start in separate repos, so they may share no history.
-    merge = git(workspace, "merge", "-q", "--no-edit", "--allow-unrelated-histories",
-                "-m", message, ref, ok=(0, 1))
+    return merge_ref(workspace, ref, f"merge the work of {label}", "--allow-unrelated-histories")
+
+
+def merge_ref(workspace, ref: str, message: str, *options: str) -> list[str]:
+    """Merge *ref* (under ``refs/handoff/``, see ``unresolved_clashes``). Returns the
+    files both sides changed differently, committed with their conflict markers."""
+    env = _local_git_env()
+
+    def git(*args, ok=(0,)):
+        r = _run(["git", *args], cwd=workspace, env=env)
+        if r.returncode not in ok:
+            raise RuntimeError(f"could not {message}: git {args[0]} failed: "
+                               f"{(r.stderr or r.stdout).strip()[:500]}")
+        return r
+
+    merge = git("merge", "-q", "--no-edit", *options, "-m", message, ref, ok=(0, 1))
     if merge.returncode == 0:
         return []
-    clashes = git(workspace, "diff", "--name-only", "--diff-filter=U", "-z").stdout.split("\0")
+    clashes = git("diff", "--name-only", "--diff-filter=U", "-z").stdout.split("\0")
     clashes = [c for c in clashes if c]
     if not clashes:
-        raise RuntimeError(f"could not merge the work of {label}: "
-                           f"{(merge.stderr or merge.stdout).strip()[:500]}")
-    git(workspace, "add", "-A")
-    git(workspace, "commit", "-q", "-m", message)
+        raise RuntimeError(f"could not {message}: {(merge.stderr or merge.stdout).strip()[:500]}")
+    git("add", "-A")
+    git("commit", "-q", "-m", message)
     return clashes
 
 
 def unresolved_clashes(workspace) -> list[str]:
-    """Files that still hold a conflict marker left by ``merge_workspace``."""
+    """Files that still hold a conflict marker left by ``merge_ref``."""
     r = _run(["git", "grep", "-l", "-z", "-I", "-e", f"^>>>>>>> {_HANDOFF_REF}"], cwd=workspace)
     return [f for f in r.stdout.split("\0") if f] if r.returncode == 0 else []
 

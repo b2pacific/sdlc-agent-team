@@ -13,6 +13,7 @@ from config import (
     OUTPUTS_DIR, WORKSPACE_DIR, RETRY_ALERT_THRESHOLD, TASK_COST_CEILING_USD,
     STAGE_WALLCLOCK_BUDGET_SEC, STAGE_WALLCLOCK_BUDGET_OVERRIDES, WORKER_THREADS,
 )
+from agents.delivery import followup
 from utils import checkout, task_inbox, usage_pause
 from utils.llm_client import reset_task_cost, get_task_cost, get_stage_usage
 from utils.result_types import (
@@ -226,6 +227,10 @@ class PipelineExecutor:
                         "agent": agent_name,
                         "messages": notes,
                     })
+
+            # A follow-up round on the task's pull request: what was asked for there.
+            if asked := followup.notes_for(task):
+                task = {**task, "steering_notes": list(task.get("steering_notes") or []) + asked}
 
             if stage.skip_if and stage_idx not in ctx.jumped_to:
                 predicate = SKIP_PREDICATES.get(stage.skip_if)

@@ -150,6 +150,8 @@ class Orchestrator:
         self._monitor_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="monitor")
         self._monitor_future = None
         self._last_self_monitor_check: float = 0.0
+        self._last_pr_check: float = 0.0
+        self._pr_future = None
 
     def start(self):
         stale = self.db.reset_stale_tasks(wipe_workspace_fn=self._wipe_workspace)
@@ -167,6 +169,7 @@ class Orchestrator:
             while True:
                 steps = [self._ingest_task_files, self._check_schedules,
                          self._check_monitors, self._check_self_health,
+                         self._check_pull_requests,
                          self._dispatch_ready_tasks]
                 _sweep_counter += 1
                 if _sweep_counter % 12 == 0:   # every ~60s at 5s interval
@@ -608,6 +611,29 @@ class Orchestrator:
             return
         self._last_monitor_check = time.time()
         self._monitor_future = self._monitor_pool.submit(self._run_monitor_sweep)
+
+    def _check_pull_requests(self):
+        """Look for comments and conflicts on the PRs the team opened, in the background."""
+        import config
+        from utils import usage_pause
+        if (not config.PR_FOLLOWUP_ENABLED or usage_pause.is_paused()
+                or time.time() - self._last_pr_check < config.PR_FOLLOWUP_INTERVAL
+                or (self._pr_future is not None and not self._pr_future.done())):
+            return
+        self._last_pr_check = time.time()
+        self._pr_future = self._monitor_pool.submit(self._run_pr_sweep)
+
+    def _run_pr_sweep(self):
+        from agents.delivery.followup import PRFollowup
+
+        def busy(task_id):
+            with self._active_lock:
+                return task_id in self._active
+        try:
+            return PRFollowup(self.db, charge=self._charged_to).sweep(busy)
+        except Exception as e:
+            logger.warning(f"Pull request check failed: {e}", exc_info=True)
+            return []
 
     def _run_monitor_sweep(self):
         try:
