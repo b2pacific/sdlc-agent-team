@@ -152,6 +152,7 @@ def state_dir(workspace: str) -> str:
     """Per-workspace dir for redirected installs (outside the repo tree)."""
     path = _state_path(workspace)
     os.makedirs(path, exist_ok=True)
+    os.utime(path)      # utils/cleanup.py deletes the ones nothing uses any more
     return path
 
 
@@ -166,11 +167,20 @@ def stop_processes(workspace: str) -> None:
 
 def remove_state(workspace: str) -> None:
     """Delete a workspace's install state (called when the workspace is wiped)."""
+    remove_state_path(_state_path(workspace))
+
+
+def remove_state_path(path: str) -> None:
     import shutil
     if os.name == "nt":
         from utils import win_sandbox
-        win_sandbox.forget(_state_path(workspace))
-    shutil.rmtree(_state_path(workspace), ignore_errors=True)
+        win_sandbox.forget(path)
+    for folder, _, _ in os.walk(path):      # Go makes its module folders read-only
+        try:
+            os.chmod(folder, 0o700)
+        except OSError:
+            pass
+    shutil.rmtree(path, ignore_errors=True)
 
 
 _HOME_SECRETS = [

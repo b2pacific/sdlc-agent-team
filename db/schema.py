@@ -386,6 +386,9 @@ MIGRATIONS = [
     # Crash recovery: the stage a pipeline was in when it last made progress,
     # so a restart resumes there instead of re-running the whole pipeline.
     "ALTER TABLE tasks ADD COLUMN checkpoint_stage TEXT",
+    # The project a memory is about: a repository, "" for tasks without one, NULL when
+    # it applies everywhere (utils/memory_recall.py:project_of).
+    "ALTER TABLE memories ADD COLUMN repo TEXT",
 ]
 
 

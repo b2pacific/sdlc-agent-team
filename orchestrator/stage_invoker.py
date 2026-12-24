@@ -124,6 +124,7 @@ class StageInvoker:
             extra_context = {}
             if agent_name == "coding" and self._memory_agent:
                 try:
+                    from utils.memory_recall import project_of
                     enforce_capability(agent_name, "read", "memories")
                     task = inputs.get("task", {})
                     desc_words = task.get("description", "").split()[:5]
@@ -140,7 +141,7 @@ class StageInvoker:
                         keywords = desc_words
                     mem_result = self._memory_agent.run(
                         action="query", keywords=keywords, limit=5,
-                        min_score=MEMORY_MIN_RELEVANCE,
+                        min_score=MEMORY_MIN_RELEVANCE, repo=project_of(task),
                     )
                     if mem_result.memories:
                         extra_context["memory"] = [m.content for m in mem_result.memories]

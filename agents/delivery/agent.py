@@ -156,6 +156,14 @@ class DeliveryAgent:
                            task_description=task.get("description", ""))
             warnings.append("Committed uncommitted workspace changes before pushing.")
 
+        blocked = self._secrets_in(workspace)
+        if blocked:
+            logger.error(f"[{task_id}] {blocked}")
+            from utils import notify
+            notify.human_needed(task_id, blocked, "was not pushed")
+            return DeliveryResult(status="error", remote_repo=full, branch=branch,
+                                  error=blocked, warnings=warnings)
+
         head_owner, push_error = self._push(full, owner, repo, branch, workspace,
                                             remote_url.stdout.strip())
         if push_error:
@@ -192,6 +200,24 @@ class DeliveryAgent:
                       "--jq", ".defaultBranchRef.name"])
         return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else None
 
+    @staticmethod
+    def _secrets_in(workspace: str) -> str:
+        """Why this branch must not be pushed, or "" when no secret was found in it."""
+        from utils import secret_scan
+        try:
+            # The last two are what a follow-up round fetched from GitHub.
+            found = secret_scan.scan_unpublished(
+                workspace, ("refs/remotes/origin", followup._PR_REF, followup._BASE_REF))
+        except secret_scan.ScanError as e:
+            return f"Not pushed: could not check the commits for secrets ({e})."
+        if not found:
+            return ""
+        more = f" and {len(found) - 10} more" if len(found) > 10 else ""
+        return ("Not pushed, because the commits seem to contain secrets: "
+                + "; ".join(map(str, found[:10])) + more
+                + ". Removing them in a new commit isn't enough: they would stay in the history. "
+                  "If a finding is harmless, add its id to SECRET_SCAN_ALLOW.")
+
     def _push(self, full, owner, repo, branch, workspace, origin_url):
         """Push to origin; fall back to the user's fork when origin rejects us."""
         r = self._git_push("origin", branch, workspace)
@@ -223,14 +249,15 @@ class DeliveryAgent:
                 prs = []
             if prs:
                 return prs[0]["url"], int(prs[0]["number"]), None
-        body = self._pr_body(task, workspace, qa, ver, base_branch=base)
+        from utils.secret_scan import redact
+        body = redact(self._pr_body(task, workspace, qa, ver, base_branch=base))
         with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False,
                                          encoding="utf-8") as f:
             f.write(body)
             body_file = f.name
         try:
             r = self._gh(["pr", "create", "--repo", full, "--draft", "--base", base,
-                          "--head", head, "--title", _pr_title(task),
+                          "--head", head, "--title", redact(_pr_title(task)),
                           "--body-file", body_file])
         finally:
             os.unlink(body_file)

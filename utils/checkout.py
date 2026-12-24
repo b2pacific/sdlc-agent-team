@@ -79,6 +79,16 @@ def _save(db, task_id: str, checkout: dict) -> None:
     db.set_task_metadata(task_id, meta)
 
 
+def mark_removed(task_id: str, db) -> None:
+    """The clone is being deleted. Keep what other tasks need (repository and branch); if
+    this task ever runs again, it starts in a new clone."""
+    c = info(db.get_task(task_id))
+    if not c.get("removed"):
+        meta = db.get_task_metadata(task_id) or {}
+        meta.pop("start_commit", None)
+        db.forget_checkout(task_id, c["source"], {**meta, META_KEY: {**c, "removed": True}})
+
+
 def follow(task: dict, stage_agents, db) -> dict:
     """A task that names no repository continues in the one its dependencies used.
 
@@ -115,7 +125,7 @@ def needed(task: dict, stage_agents, db) -> bool:
         return False
     path = task.get("workspace_path")
     # agent_branch without a checkout: started in place by an older version.
-    return bool(path and os.path.isdir(path) and not info(task)
+    return bool(path and os.path.isdir(path) and (not info(task) or info(task).get("removed"))
                 and not task.get("agent_branch"))
 
 
@@ -206,6 +216,13 @@ def _merge_dependencies(deps: list[str], source: str, dest: str, db) -> None:
         if dep.get("source") != source:
             continue
         origin = source if _commit_of(source, dep["branch"]) else dep["path"]
+        if dep.get("removed") and origin != source:
+            done = dep.get("published")
+            if done and _git(["merge-base", "--is-ancestor", done, "HEAD"], dest).returncode == 0:
+                continue        # merged, and the branch deleted afterwards
+            raise CheckoutError(f"the branch {dep['branch']} with the work of {dep_id} is no "
+                                f"longer in {source}. If that work is already in the current "
+                                f"branch, remove the dependency on {dep_id}.")
         _must(["fetch", "--quiet", origin, f"refs/heads/{dep['branch']}"], dest,
               f"reading the work of {dep_id} failed")
         r = _git(["merge", "--quiet", "--no-edit", "-m", f"Merge {dep['branch']} ({dep_id})",
@@ -236,7 +253,7 @@ def publish(task_id: str, db) -> dict:
     the last call is never overwritten. Returns {} for a task without a checkout.
     """
     c = dict(info(db.get_task(task_id)))
-    if not c:
+    if not c or c.get("removed"):
         return {}
     source, path, branch = c["source"], c["path"], c["branch"]
     report = {"repo": source, "branch": branch, "path": path, "notes": list(c.get("notes") or [])}
@@ -274,7 +291,7 @@ def localise(task: dict) -> dict:
     followed it would read the user's files instead of the ones they are changing.
     """
     c = info(task)
-    if not c or not task.get("description"):
+    if not c or c.get("removed") or not task.get("description"):
         return task
     home = os.path.expanduser("~")
     names = {c["source"]}
