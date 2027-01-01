@@ -11,7 +11,7 @@ import re
 
 from hub import transcripts
 
-# On this repo's planted bugs Sonnet caught as much as Opus for half the cost (docs/BENCHMARK_FINDINGS.md).
+# Finds the planted bugs of eval/bug_catch; see eval/RESULTS.md before changing it.
 MODEL = os.environ.get("HUB_CHECKER_MODEL", "sonnet")
 MAX_REQUEST_CHARS = 12_000
 WHOLE_FILE = 1 << 40     # the first message matters most, so read all of it

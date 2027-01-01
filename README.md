@@ -1,103 +1,68 @@
-# AI Agents
+# Session hub
 
-A self-hosted, multi-agent system that automates the software development lifecycle with LLM-powered agents coordinated by a central
-orchestrator.
+One page that shows every Claude Code session on your computer, with one central Claude you talk to.
+It tells you what each session is doing, asks what to do next, and passes on your decisions.
 
-You drop a task in (chat UI or JSON file). An LLM router classifies it and picks a
-pipeline, for example `PM → Coding → Reviewer → QA → Verifier` to build
-something, or `Research` to answer a question. Each stage is a specialised agent with its own permissions, retry budget and
-failure path.
+## Start
 
-## Highlights
-
-- **Dynamic pipeline routing**: about a dozen pipeline templates (full SDLC, review-only, QA-only,
-  research, and more), chosen per task by a router model.
-  Pin one with a `Pipeline type: <name>` line in the task.
-- **Specialised agents**: PM, Coding, Reviewer, TestDesigner, QA, Verifier, Research,
-  Memory, Reflection, ContextScout, Decomposer and others, each under `agents/<name>/`.
-- **Self-reliability**: per-stage retries and jump-back targets, failure classification,
-  circuit breakers, a self-monitor that watches the system's own success rate, and a
-  `needs_input` pause that escalates only decisions a human must make.
-- **Safety rails**: a capability matrix per agent (only agents that run builds and tests get a
-  shell), risk rules checked on every agent shell command with a human approval gate for
-  destructive ones (`rm` outside agent-created files, `git push`, `DROP TABLE`, and so on), agent
-  commands run without your GitHub token, path allowlists for local writes, and a chat server
-  that refuses other websites and always needs its login link or secret.
-  Only you can approve, with the buttons in the chat page. See "Safety" in `CLAUDE.md`.
-- **Independent verification**: the Verifier maps each acceptance criterion to evidence and
-  runs its own property and golden tests, so the model isn't the only one checking its work.
-- **Eval harness**: `eval/` runs realistic tasks end to end and emits grading packets.
-
-## Quick start
+You need [Claude Code](https://claude.com/claude-code), signed in, and Python 3.12. The pull request
+features also need the [GitHub CLI](https://cli.github.com), signed in.
 
 ```bash
 python3.12 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env        # then fill in your keys
-python main.py              # starts the orchestrator plus the chat UI on http://localhost:8000
-```
-
-On Windows, activate the venv with `.venv\Scripts\Activate.ps1` and copy with
-`Copy-Item .env.example .env`.
-
-The chat UI always requires a secret. Set `CHAT_SECRET`, or leave it empty and a
-secret is generated into `.chat_secret`; `main.py` prints a one-click login link.
-The server listens on `127.0.0.1` by default. To reach it from another machine, set
-`CHAT_HOST=0.0.0.0` and list its address in `CHAT_ALLOWED_ORIGINS`.
-
-Agent shell commands run in an OS sandbox on macOS (Seatbelt) and Windows (AppContainer,
-no admin rights needed). The first start on Windows takes a minute or two while your
-Python, Node and Go installs are made readable inside the sandbox; list other toolchains in
-`SANDBOX_TOOL_DIRS`. Linux has no sandbox yet, so there commands are refused until you set
-`SANDBOX_REQUIRED=false` in `.env`, which runs them directly on your machine (approvals and
-credential stripping still apply).
-
-LLM calls go through the OpenAI API, or through the Claude Agent SDK when
-`USE_CLAUDE_CODE=true`. See `.env.example` for every setting.
-
-## Session hub
-
-One page that shows every Claude Code session on your computer and controls the ones it starts.
-
-```bash
 python -m hub               # prints a login link for http://localhost:8100
 ```
 
-- **Central Claude:** one chat that reports on every session, suggests what to do next, and starts
-  or messages sessions when you ask. It also tells you when a session finishes, fails or needs
-  you; those automatic updates use your Claude quota and can be turned off in the chat. It can't
-  approve anything, and it can't start or message sessions while reacting to an update.
-- **See everything:** each session's project, branch, status and latest reply, grouped by what
-  needs you first. Sessions in your terminals appear too.
-- **Control hub sessions:** start, message, interrupt, stop and resume them, answer their
-  questions, and approve or decline what they ask to do.
-- **You decide:** Claude Code applies your usual permission settings, and anything it would ask
-  about waits for your click. "Allow for this session" is never saved to your settings.
+## What it does
 
-Terminal sessions are read-only here, though the central Claude can message them. To control one
-from the page, use **Move to hub** when it is idle: it closes in its terminal and continues here with
-the same conversation.
-Hub sessions stop when the hub stops and resume on your next message. The hub only listens on
-this computer. Settings: `HUB_PORT` (default 8100) and `HUB_STORE` (default `hub_data/sessions.json`).
+- **Central Claude:** reports on every session, suggests what to do next, and starts, messages or checks
+  sessions when you ask. It tells you when a session finishes, fails or needs you. Those automatic updates
+  use your Claude quota and can be turned off in the chat.
+- **Every session on one board:** project, branch, status and latest reply, with what needs you first.
+  Sessions in your terminals appear too.
+- **Control:** start, message, interrupt, stop and resume hub sessions, answer their questions, and approve
+  or decline what they ask to do.
+- **Move to hub:** terminal sessions are read-only here, though the central Claude can message them. Moving an
+  idle one closes it in its terminal and continues the same conversation on the page.
+- **Check work:** a separate Claude that didn't write the code tests it against what you asked. You decide
+  whether its findings go back to the session. It never runs by itself.
+- **Open draft PR:** the session commits, pushes and opens a draft. It is told never to merge.
+- **Pull requests:** failing checks, conflicts and unanswered comments on your open pull requests show on the
+  session that opened them. **Fix PR issues** asks that session to deal with them.
 
-## Layout
+## What stays with you
 
-| Path | What it is |
-|------|------------|
-| `main.py`, `config.py` | Entrypoint and all tunables (env-driven) |
-| `orchestrator/` | Router, pipeline executor and validator, failure classifier, stage invoker |
-| `agents/` | One package per agent |
-| `utils/` | LLM client, tool runner, workspace, approval and risk gates, GitHub client |
-| `db/` | SQLite schema and data access |
-| `hub/` | Session hub: board, session manager, transcript reader and page |
-| `chat/` | FastAPI and WebSocket chat UI |
-| `eval/` | End-to-end quality eval harness, rubric and findings |
-| `docs/` | Benchmark reports |
-| `tests/` | Unit and integration tests (`pytest`) |
-| `CLAUDE.md` | Detailed architecture reference (also used as AI-assistant context) |
+- Claude Code applies your usual permission settings. Anything it would ask about waits for your click.
+  "Allow for this session" is never saved to your settings.
+- The central Claude can't approve anything, and can't start or message sessions while reacting to an update.
+- Before a hub session pushes, its unpublished commits are scanned for passwords and keys. Force pushes, deleting
+  a remote branch, pushes to the main branch and merges always ask you. This catches mistakes; it can't see
+  what a script does.
+- The hub only listens on this computer and always needs its login link.
+
+Hub sessions stop when the hub stops and resume on your next message. Claude Code skips its "do you trust this
+folder" question for them, so only start sessions in folders you trust.
+
+## Settings
+
+Environment variables, all optional:
+
+| Name | Default | Meaning |
+|---|---|---|
+| `HUB_PORT` | `8100` | Port of the page |
+| `HUB_DATA` | `hub_data/` | Where the session list and login secret are kept |
+| `HUB_SECRET` | random, saved in `HUB_DATA` | Login secret |
+| `HUB_CHECKER_MODEL` | `sonnet` | Model for **Check work** |
+| `SECRET_SCAN_ALLOW` | | Ids of secret findings you have checked and accept |
 
 ## Tests
 
 ```bash
-pytest tests/
+python -m pytest tests                    # no model calls
+python eval/bug_catch/run.py              # does the checker still catch bugs? costs about $3
 ```
+
+Results so far are in [eval/RESULTS.md](eval/RESULTS.md).
+
+This project used to be a team of SDLC agents. That version is at the git tag `pre-session-hub`.

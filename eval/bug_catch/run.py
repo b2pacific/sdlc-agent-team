@@ -10,7 +10,7 @@ mistake would have left: real code and tests, minus the tests that would have ex
     python eval/bug_catch/run.py --model opus --model sonnet     # compare models
     python eval/bug_catch/run.py --build-only         # prepare the cases, no model calls
 
-Costs real model usage. Prints a table and writes eval/bench/runs/bugs-<time>.json.
+Costs real model usage. Prints a table and writes eval/bug_catch/runs/bugs-<time>.json.
 """
 from __future__ import annotations
 
@@ -30,8 +30,8 @@ import xml.etree.ElementTree as ET
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
-TASKS = os.path.join(ROOT, "eval", "bench", "tasks")
-RUNS = os.path.join(ROOT, "eval", "bench", "runs")
+TASKS = os.path.join(HERE, "tasks")
+RUNS = os.path.join(HERE, "runs")
 
 
 def _git(ws: str, *args: str) -> str:
@@ -40,12 +40,12 @@ def _git(ws: str, *args: str) -> str:
         cwd=ws, check=True, capture_output=True, text=True).stdout.strip()
 
 
-def _failing_tests(ws: str) -> set[str]:
+def _failing_tests(ws: str, *args: str) -> set[str]:
     """Names of the test functions that fail in *ws*."""
     with tempfile.TemporaryDirectory() as tmp:
         xml = os.path.join(tmp, "r.xml")
         r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
-                            f"--junitxml={xml}"], cwd=ws, capture_output=True, text=True,
+                            f"--junitxml={xml}", *args], cwd=ws, capture_output=True, text=True,
                            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}, timeout=120)
         if r.returncode not in (0, 1):
             raise RuntimeError(f"tests did not run: {r.stdout[-800:]}{r.stderr[-400:]}")
@@ -65,6 +65,16 @@ def _drop_tests(path: str, names: set[str]) -> None:
     ast.parse(text)
     with open(path, "w", encoding="utf-8") as f:
         f.write(text)
+
+
+def hidden_failures(ws: str, task: str) -> set[str]:
+    """Which of the task's hidden tests fail in *ws*."""
+    dest = os.path.join(ws, "hidden_tests")
+    shutil.copytree(os.path.join(TASKS, task, "hidden"), dest)
+    try:
+        return _failing_tests(ws, "-o", "python_files=bench_hidden_*.py", "hidden_tests")
+    finally:
+        shutil.rmtree(dest)
 
 
 def build(case: tuple, ws: str) -> tuple[str, int]:
@@ -115,14 +125,11 @@ def prepare(case: tuple, scratch: str, model: str = "") -> dict:
 @contextlib.contextmanager
 def answers_locked():
     """The agents can read files outside their workspace; keep the answers out of reach."""
-    folders = [d for d in (TASKS, RUNS, HERE) if os.path.isdir(d)]
-    for d in folders:
-        os.chmod(d, 0o000)
+    os.chmod(HERE, 0o000)
     try:
         yield
     finally:
-        for d in folders:
-            os.chmod(d, 0o755)
+        os.chmod(HERE, 0o755)
 
 
 async def _ask(case: dict):
@@ -202,7 +209,7 @@ def main() -> int:
                 print(f"{case['name']}: ready, {case['removed']} coder test(s) removed")
             if args.build_only:
                 return 0
-            import claude_agent_sdk, hub.checker, hub.terminals  # noqa: E401,F401 (before the lock)
+            import hub.checker, hub.terminals  # noqa: E401,F401 (before the lock)
             with answers_locked():
                 rows = list(pool.map(check, ready))
     finally:

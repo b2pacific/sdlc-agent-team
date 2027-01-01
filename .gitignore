@@ -27,6 +27,7 @@ workspace/
 outputs/
 eval/runs/
 eval/bench/runs/
+eval/bug_catch/runs/
 plans/
 code_reviews/
 qa_reports/

@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -202,7 +201,7 @@ class Board:
 
 
 def create_app(store: Path | None = None, **board_options) -> FastAPI:
-    store = store or Path(os.getenv("HUB_STORE", DATA_DIR / "sessions.json"))
+    store = store or DATA_DIR / "sessions.json"
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
