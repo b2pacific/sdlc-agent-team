@@ -186,6 +186,9 @@ def test_pull_requests_of_a_session(tmp_path, monkeypatch):
         with open(path, "a") as f:
             f.write("\n")                                                      # the last line is complete now
         asked.clear()
+        assert await p.refresh(["s"], only_new=True) and [u[-2:] for u in asked] == ["/4"]
+        assert not await p.refresh(["s"], only_new=True)
+        asked.clear()
         await p.refresh(["s"])
         assert [(x["number"], x["state"]) for x in p.of("s")] == [(3, "OPEN"), (4, "DRAFT")]
         assert not any(u.endswith("/1") for u in asked), "a merged one is not asked about again"

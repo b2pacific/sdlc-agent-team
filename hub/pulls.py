@@ -75,6 +75,7 @@ class PullRequests:
         self._run = run or self._gh
         self._me = ""
         self._known: dict[str, dict] = {}   # url -> what the board shows
+        self._asked: set[str] = set()
         self._limit = asyncio.Semaphore(4)
 
     async def _gh(self, *args: str) -> str:
@@ -108,16 +109,20 @@ class PullRequests:
             "attention": attention(pr, self._me) if mine and pr["state"] == "OPEN" else [],
         }
 
-    async def refresh(self, session_ids: list[str]) -> None:
+    async def refresh(self, session_ids: list[str], only_new: bool = False) -> bool:
+        """Ask GitHub about the sessions' PRs. Returns whether there was anything to ask."""
         urls = {u for ids in await asyncio.to_thread(lambda: [links(i) for i in session_ids]) for u in ids}
-        todo = [u for u in urls if self._known.get(u, {}).get("state") not in ("MERGED", "CLOSED")]
+        todo = [u for u in urls if self._known.get(u, {}).get("state") not in ("MERGED", "CLOSED")
+                and not (only_new and u in self._asked)]
+        self._asked.update(todo)
         if todo and not self._me:
             try:
                 self._me = (await self._run("api", "user", "--jq", ".login")).strip()
             except RuntimeError as e:
                 logger.warning("Pull requests are not shown: %s", e)
-                return
+                return False
         await asyncio.gather(*(self._update(u) for u in todo))
+        return bool(todo)
 
     def of(self, session_id: str) -> list[dict]:
         """The user's own open PRs from one session."""

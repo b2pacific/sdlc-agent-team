@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -147,17 +148,20 @@ class Board:
             await asyncio.sleep(POLL_SEC)
 
     async def poll_pulls(self) -> None:
+        """New pull requests show within seconds; known ones are asked about every few minutes."""
+        next_full = 0.0
         while True:
             if self._clients:
+                full = time.monotonic() >= next_full
+                if full:
+                    next_full = time.monotonic() + PULLS_SEC
                 try:
                     ids = [*self.manager.sessions, *(t["id"] for t in self._terminals)]
-                    await self.pulls.refresh(ids)
-                    self._changed.set()
+                    if await self.pulls.refresh(ids, only_new=not full):
+                        self._changed.set()
                 except Exception:
                     logger.exception("Could not check the pull requests")
-                await asyncio.sleep(PULLS_SEC)
-            else:
-                await asyncio.sleep(1)
+            await asyncio.sleep(POLL_SEC)
 
     async def fix_pull_requests(self, session_id: str) -> None:
         """Ask a session to deal with what its pull requests are waiting for."""
