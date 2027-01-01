@@ -1,0 +1,225 @@
+"""Session hub: permissions, lifecycle, transcripts and access control.
+
+Claude Code itself is replaced by a fake client here.
+"""
+import asyncio
+import json
+import uuid
+
+import pytest
+from claude_agent_sdk import PermissionResultAllow, PermissionResultDeny, ResultMessage, ToolPermissionContext
+from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
+
+from chat.auth import chat_secret
+from hub import transcripts
+from hub.manager import HubError, SessionManager
+from hub.server import create_app
+
+SUGGESTION = {"type": "addRules", "behavior": "allow", "destination": "localSettings",
+              "rules": [{"toolName": "Bash", "ruleContent": "ls:*"}]}
+
+
+class FakeClient:
+    """Asks for permission when told ``ask <tool>``; otherwise just finishes."""
+    made = []
+    fail = False
+
+    def __init__(self, options):
+        self.options, self.inbox, self.results = options, asyncio.Queue(), []
+        FakeClient.made.append(self)
+
+    async def __aenter__(self):
+        if FakeClient.fail:
+            raise RuntimeError("no login")
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def query(self, text):
+        await self.inbox.put(text)
+
+    async def receive_messages(self):
+        while True:
+            text = await self.inbox.get()
+            if text.startswith("ask "):
+                tool = text[4:]
+                tool_input = {"questions": [{"question": "Tea?", "options": []}]} if tool == "AskUserQuestion" else {"command": "ls"}
+                self.results.append(await self.options.can_use_tool(
+                    tool, tool_input, ToolPermissionContext(suggestions=[SUGGESTION, {"type": "setMode", "mode": "acceptEdits"}])))
+            yield ResultMessage(subtype="success", duration_ms=1, duration_api_ms=1, is_error=False, num_turns=1, session_id="s")
+
+
+@pytest.fixture(autouse=True)
+def _fresh_fake():
+    FakeClient.made, FakeClient.fail = [], False
+
+
+def run(tmp_path, scenario, open_elsewhere=False):
+    async def main():
+        async def elsewhere(_id):
+            return open_elsewhere
+        manager = SessionManager(tmp_path / "s.json", lambda: None, elsewhere, client_factory=FakeClient)
+        try:
+            await scenario(manager)
+        finally:
+            await manager.shutdown()
+    asyncio.run(main())
+
+
+async def until(check):
+    async with asyncio.timeout(3):
+        while not check():
+            await asyncio.sleep(0.005)
+
+
+@pytest.mark.parametrize("decision, allowed", [("allow", True), ("deny", False)])
+def test_permission_waits_for_the_user(tmp_path, decision, allowed):
+    async def scenario(m):
+        s = await m.create(str(tmp_path), "ask Bash")
+        await until(lambda: s.pending)
+        await asyncio.sleep(0.05)
+        assert s.public()["status"] == "needs_you" and not FakeClient.made[0].results
+        request = s.public()["pending"][0]
+        json.dumps(request)  # goes to the page as is
+        m.answer(s.id, request["id"], decision)
+        await until(lambda: s.status == "idle")
+        assert isinstance(FakeClient.made[0].results[0], PermissionResultAllow if allowed else PermissionResultDeny)
+        assert not s.pending
+        with pytest.raises(HubError):
+            m.answer(s.id, request["id"], "allow")
+    run(tmp_path, scenario)
+
+
+def test_allow_for_session_never_touches_saved_settings(tmp_path):
+    async def scenario(m):
+        s = await m.create(str(tmp_path), "ask Bash")
+        await until(lambda: s.pending)
+        request = s.public()["pending"][0]
+        assert request["session_rules"] == ["Bash(ls:*)"]
+        m.answer(s.id, request["id"], "allow_session")
+        await until(lambda: FakeClient.made[0].results)
+        updates = FakeClient.made[0].results[0].updated_permissions
+        assert [(u.type, u.destination) for u in updates] == [("addRules", "session")]
+    run(tmp_path, scenario)
+
+
+def test_question_needs_an_answer(tmp_path):
+    async def scenario(m):
+        s = await m.create(str(tmp_path), "ask AskUserQuestion")
+        await until(lambda: s.pending)
+        rid = next(iter(s.pending))
+        for bad in (None, {}, {"Tea?": ""}):
+            with pytest.raises(HubError):
+                m.answer(s.id, rid, "allow", bad)
+        m.answer(s.id, rid, "allow", {"Tea?": "Yes"})
+        await until(lambda: FakeClient.made[0].results)
+        assert FakeClient.made[0].results[0].updated_input["answers"] == {"Tea?": "Yes"}
+    run(tmp_path, scenario)
+
+
+def test_stop_withdraws_requests_and_next_message_resumes(tmp_path):
+    async def scenario(m):
+        s = await m.create(str(tmp_path), "ask Bash")
+        await until(lambda: s.pending)
+        await m.stop(s.id)
+        assert s.status == "stopped" and not s.pending
+        await asyncio.gather(m.send(s.id, "one"), m.send(s.id, "two"))
+        assert len(FakeClient.made) == 2, "two quick messages must share one process"
+        assert FakeClient.made[0].options.session_id == s.id and FakeClient.made[1].options.resume == s.id
+    run(tmp_path, scenario)
+
+
+def test_sessions_survive_a_hub_restart(tmp_path):
+    async def first(m):
+        await m.create(str(tmp_path), "hello", "My task")
+
+    async def second(m):
+        (s,) = m.sessions.values()
+        assert (s.name, s.status, s.started) == ("My task", "stopped", True)
+    run(tmp_path, first)
+    run(tmp_path, second)
+
+
+def test_does_not_resume_a_session_open_in_a_terminal(tmp_path):
+    async def scenario(m):
+        s = await m.create(str(tmp_path), "hello")
+        await m.stop(s.id)
+        with pytest.raises(HubError, match="terminal"):
+            await m.send(s.id, "again")
+        assert len(FakeClient.made) == 1
+    run(tmp_path, scenario, open_elsewhere=True)
+
+
+def test_start_failure_is_reported(tmp_path):
+    async def scenario(m):
+        FakeClient.fail = True
+        with pytest.raises(HubError, match="no login"):
+            await m.create(str(tmp_path), "hello")
+        assert [s.status for s in m.sessions.values()] == ["error"]
+        with pytest.raises(HubError, match="Folder not found"):
+            await m.create(str(tmp_path / "missing"), "hello")
+    run(tmp_path, scenario)
+
+
+def test_transcript_reading(tmp_path, monkeypatch):
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    sid = str(uuid.uuid4())
+    folder = tmp_path / "projects" / "p"
+    folder.mkdir(parents=True)
+
+    def row(kind, content, **extra):
+        return json.dumps({"type": kind, "message": {"content": content}, "timestamp": "2027-01-01T00:00:00Z", **extra})
+    (folder / f"{sid}.jsonl").write_text("\n".join([
+        row("user", "x" * transcripts.VIEW_BYTES),   # pushed out of the window
+        row("user", "Fix it", gitBranch="feat/a"),
+        row("assistant", [{"type": "text", "text": "subagent"}], isSidechain=True),
+        row("assistant", [{"type": "tool_use", "name": "Bash", "input": {"command": "ls"}}]),
+        row("user", [{"type": "tool_result", "content": "secret output"}]),
+        row("assistant", [{"type": "text", "text": "Done"}], gitBranch="feat/a"),
+        '{"type": "assistant", "mess',               # still being written
+    ]))
+    assert [(e["role"], e["text"]) for e in transcripts.conversation(sid)] == [
+        ("user", "Fix it"), ("tool", "ls"), ("assistant", "Done")]
+    assert transcripts.summary(sid)["last_text"] == "Done" and transcripts.summary(sid)["branch"] == "feat/a"
+    assert transcripts.conversation("../../etc/passwd") == []
+
+
+@pytest.fixture
+def app_client(tmp_path):
+    state = {"fail": False}
+
+    async def terminals():
+        if state["fail"]:
+            raise RuntimeError("claude is missing")
+        return [{"id": "t1", "name": "Term", "cwd": "/x", "status": "working", "kind": "interactive", "started_at": 1}]
+    app = create_app(tmp_path / "s.json", list_terminals=terminals, client_factory=FakeClient)
+    with TestClient(app, base_url="http://localhost") as client:
+        client.state = state
+        yield client
+
+
+def test_access_control(app_client):
+    auth = {"Authorization": f"Bearer {chat_secret()}"}
+    body = {"cwd": "/", "prompt": "x"}
+    assert app_client.post("/api/sessions", json=body).status_code == 401
+    assert app_client.post("/api/sessions", json=body, headers={**auth, "Origin": "https://evil.example"}).status_code == 403
+    assert app_client.get("/", headers={"Host": "evil.example"}).status_code == 403
+    assert not FakeClient.made
+    for url, headers in (("/ws?token=wrong", {}), (f"/ws?token={chat_secret()}", {"Origin": "https://evil.example"})):
+        with pytest.raises(WebSocketDisconnect):
+            with app_client.websocket_connect(url, headers={"Host": "localhost", **headers}) as ws:
+                ws.receive_json()
+
+
+def test_board_lists_terminals_and_reports_failures(app_client):
+    url = f"/ws?token={chat_secret()}"
+    with app_client.websocket_connect(url, headers={"Host": "localhost"}) as ws:
+        assert [s["id"] for s in ws.receive_json()["sessions"]] == ["t1"]
+    app_client.state["fail"] = True
+    with app_client.websocket_connect(url, headers={"Host": "localhost"}) as ws:
+        board = ws.receive_json()
+        assert board["error"] == "claude is missing" and [s["id"] for s in board["sessions"]] == ["t1"]
+    answer = app_client.post("/api/sessions/t1/messages", json={"text": "hi"}, headers={"Authorization": f"Bearer {chat_secret()}"})
+    assert answer.status_code == 409

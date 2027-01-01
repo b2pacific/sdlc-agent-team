@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Session hub</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: light-dark(#f4f5f3, #151816); --panel: light-dark(#ffffff, #1d211e);
+    --line: light-dark(#dcdfd9, #323832); --text: light-dark(#1c211d, #e7ebe6);
+    --soft: light-dark(#5d665e, #9ca69d); --accent: light-dark(#1f6b4a, #6fc79b);
+    --on-accent: light-dark(#ffffff, #10201a);
+    --warn: light-dark(#9a5200, #f0ae5c); --warn-bg: light-dark(#fff4e2, #33291a);
+    --bad: light-dark(#a92b2b, #f08a8a); --mine: light-dark(#e6efe9, #26332b);
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; height: 100dvh; background: var(--bg); color: var(--text);
+         font: 15px/1.5 system-ui, sans-serif; display: grid; grid-template-rows: auto 1fr; }
+  button, input, textarea { font: inherit; color: inherit; }
+  button { border: 1px solid var(--line); background: var(--panel); border-radius: 6px; padding: 6px 12px; cursor: pointer; }
+  button:hover { border-color: var(--soft); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+  button:disabled { opacity: .5; cursor: default; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  input, textarea { width: 100%; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; }
+  textarea { resize: vertical; }
+  header { display: flex; gap: 16px; align-items: center; padding: 10px 16px; border-bottom: 1px solid var(--line); background: var(--panel); }
+  header h1 { font-size: 16px; margin: 0; }
+  #counts { color: var(--soft); flex: 1; }
+  #notice { color: var(--bad); }
+  main { display: grid; grid-template-columns: minmax(280px, 380px) 1fr; min-height: 0; }
+  #board { overflow-y: auto; border-right: 1px solid var(--line); padding: 8px 12px 24px; }
+  #board h2 { font-size: 13px; margin: 16px 4px 6px; color: var(--soft); font-weight: 600; }
+  .card { display: block; width: 100%; text-align: left; margin-bottom: 6px; padding: 10px 12px; }
+  .card[aria-current=true] { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+  .card.needs_you { background: var(--warn-bg); border-color: var(--warn); }
+  .card strong { display: block; overflow-wrap: anywhere; }
+  .meta { color: var(--soft); font-size: 13px; overflow-wrap: anywhere; }
+  .last { font-size: 13px; margin-top: 4px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  #detail { display: grid; grid-template-rows: auto 1fr auto auto; min-height: 0; min-width: 0; }
+  #top { padding: 12px 20px; border-bottom: 1px solid var(--line); display: flex; gap: 12px; align-items: start; }
+  #top > div { flex: 1; min-width: 0; } #top h2 { margin: 0; font-size: 17px; overflow-wrap: anywhere; }
+  #log { overflow-y: auto; padding: 16px 20px; }
+  .entry { max-width: 78ch; margin: 0 0 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .entry.user { background: var(--mine); border-radius: 8px; padding: 8px 12px; }
+  .entry.tool { color: var(--soft); font: 12.5px/1.4 ui-monospace, monospace; margin-bottom: 6px; }
+  #requests { max-height: 50vh; overflow-y: auto; }
+  .request { border-top: 2px solid var(--warn); background: var(--warn-bg); padding: 12px 20px; }
+  .request pre { max-height: 220px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--panel);
+                 border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; font-size: 13px; margin: 8px 0; }
+  .request fieldset { border: 0; padding: 0; margin: 8px 0; } .request legend { font-weight: 600; padding: 0; }
+  .request label { display: block; margin: 4px 0; } .request input[type=radio], .request input[type=checkbox] { width: auto; margin-right: 8px; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  #compose { padding: 12px 20px; border-top: 1px solid var(--line); background: var(--panel); }
+  #compose form { display: flex; gap: 8px; align-items: end; }
+  .empty { color: var(--soft); padding: 32px 20px; max-width: 60ch; }
+  dialog { border: 1px solid var(--line); border-radius: 10px; background: var(--panel); color: var(--text); width: min(560px, 92vw); padding: 20px; }
+  dialog::backdrop { background: rgb(0 0 0 / .45); }
+  dialog h2 { margin: 0 0 12px; font-size: 17px; } dialog label { display: block; margin-bottom: 12px; }
+  .bad { color: var(--bad); }
+  [hidden] { display: none !important; }
+  @media (max-width: 760px) { main { grid-template-columns: 1fr; grid-template-rows: 40% 60%; } #board { border-right: 0; border-bottom: 1px solid var(--line); } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Session hub</h1>
+  <span id="counts" aria-live="polite">Connecting…</span>
+  <span id="notice" role="alert"></span>
+  <button class="primary" id="new">New session</button>
+</header>
+<main>
+  <nav id="board" aria-label="Sessions"></nav>
+  <section id="detail">
+    <div id="top" hidden>
+      <div><h2 id="title"></h2><div class="meta" id="about"></div><div class="bad" id="failure"></div></div>
+      <button id="interrupt">Interrupt</button>
+      <button id="stop">Stop session</button>
+    </div>
+    <div id="log"><p class="empty">Choose a session to read its conversation, or start a new one.</p></div>
+    <div id="requests"></div>
+    <div id="compose" hidden>
+      <form id="send"><textarea id="text" rows="2" aria-label="Message" placeholder="Message this session. Enter sends, Shift+Enter adds a line."></textarea><button class="primary">Send</button></form>
+      <div class="meta" id="readonly">This session runs in its own terminal. You can read it here, but reply and approve there.</div>
+    </div>
+  </section>
+</main>
+<dialog id="create">
+  <form>
+    <h2>New session</h2>
+    <label>Project folder<input id="cwd" list="folders" required autocomplete="off"><datalist id="folders"></datalist></label>
+    <label>What should it do?<textarea id="prompt" rows="5" required></textarea></label>
+    <label>Name (optional)<input id="name" autocomplete="off"></label>
+    <p class="bad" id="createError" role="alert"></p>
+    <div class="row"><button class="primary" id="start">Start session</button><button type="button" id="cancel">Cancel</button></div>
+  </form>
+</dialog>
+<dialog id="login">
+  <form>
+    <h2>Log in to the hub</h2>
+    <label>Login token<input id="token" type="password" required></label>
+    <p class="meta">Open the link printed by <code>python -m hub</code>, or paste its token here.</p>
+    <button class="primary">Log in</button>
+  </form>
+</dialog>
+<script>
+const $ = id => document.getElementById(id);
+const el = (tag, props = {}, ...kids) => { const n = Object.assign(document.createElement(tag), props); n.append(...kids); return n; };
+const GROUPS = [["needs_you", "Needs you"], ["error", "Failed"], ["working", "Working"], ["starting", "Starting"], ["idle", "Idle"], ["stopped", "Stopped"]];
+let sessions = [], selected = null, logKey = "", boardKey = "", socket;
+
+const fromLink = new URLSearchParams(location.hash.slice(1)).get("token");
+if (fromLink) { localStorage.setItem("hubToken", fromLink); history.replaceState(null, "", location.pathname); }
+const token = () => localStorage.getItem("hubToken") || "";
+
+async function api(path, body) {
+  const res = await fetch("/api/sessions" + path, {
+    method: body === undefined ? "GET" : "POST",
+    headers: { Authorization: "Bearer " + token(), "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(typeof data.detail === "string" ? data.detail : "The hub refused the request");
+  return data;
+}
+const notice = text => { $("notice").textContent = text || ""; };
+const attempt = async work => { try { notice(""); await work(); return true; } catch (e) { notice(e.message); return false; } };
+
+function connect() {
+  if (!token()) { $("login").showModal(); return; }
+  socket = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws?token=${encodeURIComponent(token())}`);
+  socket.onmessage = e => { const d = JSON.parse(e.data); sessions = d.sessions; notice(d.error && "Terminal list is out of date: " + d.error); render(); };
+  socket.onclose = e => {
+    if (e.code === 4401) { localStorage.removeItem("hubToken"); $("login").showModal(); return; }
+    $("counts").textContent = "Disconnected. Reconnecting…";
+    setTimeout(connect, 2000);
+  };
+}
+
+const folder = path => path.split("/").filter(Boolean).pop() || path;
+function ago(when) {
+  const s = (Date.now() - new Date(when)) / 1000;
+  if (!when || isNaN(s)) return "";
+  return s < 60 ? "just now" : s < 3600 ? `${Math.floor(s / 60)}m ago` : s < 86400 ? `${Math.floor(s / 3600)}h ago` : `${Math.floor(s / 86400)}d ago`;
+}
+
+function render() {
+  const need = sessions.filter(s => s.status === "needs_you").length;
+  const working = sessions.filter(s => s.status === "working").length;
+  $("counts").textContent = `${need} need you, ${working} working, ${sessions.length} in total`;
+  document.title = need ? `(${need}) Session hub` : "Session hub";
+  renderBoard();
+  renderDetail();
+}
+
+function renderBoard() {
+  const key = JSON.stringify([selected, sessions.map(s => [s.id, s.status, s.name, s.branch, s.last_text, ago(s.last_activity)])]);
+  if (key === boardKey) return;
+  boardKey = key;
+  const focused = document.activeElement?.dataset?.session;
+  $("board").replaceChildren(...GROUPS.flatMap(([status, label]) => {
+    const group = sessions.filter(s => s.status === status)
+      .sort((a, b) => new Date(b.last_activity || 0) - new Date(a.last_activity || 0));
+    if (!group.length) return [];
+    return [el("h2", { textContent: `${label} (${group.length})` }), ...group.map(s => {
+      const card = el("button", { className: "card " + s.status, onclick: () => select(s.id) },
+        el("strong", { textContent: s.name }),
+        el("div", { className: "meta", textContent: [folder(s.cwd), s.branch, s.kind === "hub" ? "hub" : "terminal", ago(s.last_activity)].filter(Boolean).join(" · ") }),
+        el("div", { className: "last", textContent: s.pending.length ? ask(s.pending[0]) : s.last_text || "" }));
+      card.dataset.session = s.id;
+      card.setAttribute("aria-current", s.id === selected);
+      return card;
+    })];
+  }));
+  if (!sessions.length) $("board").append(el("p", { className: "empty", textContent: "No sessions are running. Start one with New session." }));
+  if (focused) $("board").querySelector(`[data-session="${CSS.escape(focused)}"]`)?.focus();
+}
+const ask = r => r.type === "question" ? r.questions[0]?.question || "Has a question" : `Wants to use ${r.tool}`;
+
+function select(id) { selected = id; logKey = ""; $("requests").replaceChildren(); $("text").value = ""; render(); }
+
+function renderDetail() {
+  const s = sessions.find(x => x.id === selected);
+  $("top").hidden = $("compose").hidden = !s;
+  if (!s) {
+    $("requests").replaceChildren();
+    if (selected) $("log").replaceChildren(el("p", { className: "empty", textContent: "That session has ended." }));
+    return;
+  }
+  const mine = s.kind === "hub";
+  $("title").textContent = s.name;
+  $("about").textContent = [s.cwd, s.branch].filter(Boolean).join(" · ");
+  $("failure").textContent = s.error || "";
+  $("interrupt").hidden = !mine || s.status !== "working";
+  $("stop").hidden = !mine || ["stopped", "error"].includes(s.status);
+  $("send").hidden = !mine; $("readonly").hidden = mine;
+  renderRequests(s);
+  const key = [s.id, s.status, s.last_activity, s.last_text].join("|");
+  if (key !== logKey) { logKey = key; loadLog(s.id); }
+}
+
+async function loadLog(id) {
+  let entries;
+  try { ({ entries } = await api(`/${id}/conversation`)); } catch (e) { notice(e.message); return; }
+  if (id !== selected) return;
+  const log = $("log"), first = log.dataset.session !== id;
+  const atEnd = first || log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+  log.dataset.session = id;
+  log.replaceChildren(...entries.map(e => el("div", { className: "entry " + e.role, textContent: e.role === "tool" ? `${e.tool}  ${e.text}` : e.text })));
+  if (!entries.length) log.append(el("p", { className: "empty", textContent: "Nothing to show yet." }));
+  if (atEnd) log.scrollTop = log.scrollHeight;
+}
+
+// Existing forms are kept, so an update never wipes an answer being typed.
+function renderRequests(s) {
+  const box = $("requests"), ids = new Set(s.pending.map(r => r.id));
+  for (const n of [...box.children]) if (!ids.has(n.dataset.id)) n.remove();
+  const shown = new Set([...box.children].map(n => n.dataset.id));
+  for (const r of s.pending) if (!shown.has(r.id)) box.append(requestForm(s.id, r));
+}
+
+function requestForm(sid, r) {
+  const form = el("form", { className: "request" });
+  form.dataset.id = r.id;
+  const reply = body => attempt(() => api(`/${sid}/requests/${r.id}`, body));
+  const reason = el("input", { placeholder: "Optional: say why, or what to do instead" });
+  reason.setAttribute("aria-label", "Reason for declining");
+  reason.style.flex = "1 1 220px"; reason.style.width = "auto";
+  const deny = el("button", { type: "button", textContent: "Decline", onclick: () => reply({ decision: "deny", message: reason.value }) });
+  if (r.type === "question") {
+    const reads = r.questions.map((q, i) => {
+      const name = `${r.id}-${i}`, other = el("input", { placeholder: "Or type your own answer" });
+      other.setAttribute("aria-label", "Your own answer");
+      const options = (q.options || []).map(o => ({ o, input: el("input", { type: q.multiSelect ? "checkbox" : "radio", name }) }));
+      form.append(el("fieldset", {}, el("legend", { textContent: q.question }),
+        ...options.map(({ o, input }) => el("label", {}, input, el("span", { textContent: o.label }), el("span", { className: "meta", textContent: o.description ? "  " + o.description : "" }))), other));
+      return () => {
+        const picked = options.filter(x => x.input.checked).map(x => x.o.label), own = other.value.trim();
+        return [q.question, (q.multiSelect ? [...picked, own].filter(Boolean) : [own || picked[0] || ""]).join(", ")];
+      };
+    });
+    form.onsubmit = e => { e.preventDefault(); reply({ decision: "allow", answers: Object.fromEntries(reads.map(f => f())) }); };
+    form.append(el("div", { className: "row" }, el("button", { className: "primary", textContent: "Send answer" }), deny, reason));
+  } else {
+    const command = r.tool === "Bash" && r.input.command;
+    form.append(el("strong", { textContent: `Claude wants to use ${r.tool}` }));
+    if (command && r.input.description) form.append(el("div", { className: "meta", textContent: r.input.description }));
+    const extra = { ...r.input }; if (command) { delete extra.command; delete extra.description; }
+    form.append(el("pre", { textContent: [command, Object.keys(extra).length && Object.entries(extra).map(([k, v]) => `${k}: ${typeof v === "string" ? v : JSON.stringify(v, null, 2)}`).join("\n")].filter(Boolean).join("\n\n") }));
+    form.onsubmit = e => { e.preventDefault(); reply({ decision: "allow" }); };
+    const row = el("div", { className: "row" }, el("button", { className: "primary", textContent: "Allow once" }));
+    if (r.session_rules.length) row.append(el("button", { type: "button", textContent: `Allow for this session: ${r.session_rules.join(", ")}`, onclick: () => reply({ decision: "allow_session" }) }));
+    row.append(deny, reason); form.append(row);
+  }
+  return form;
+}
+
+$("send").onsubmit = async e => {
+  e.preventDefault();
+  const text = $("text").value, id = selected, button = e.submitter || $("send").querySelector("button");
+  if (!text.trim() || button.disabled) return;
+  button.disabled = true;
+  if (await attempt(() => api(`/${id}/messages`, { text })) && id === selected) $("text").value = "";
+  button.disabled = false;
+};
+$("text").onkeydown = e => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("send").requestSubmit(); } };
+$("interrupt").onclick = () => attempt(() => api(`/${selected}/interrupt`, {}));
+$("stop").onclick = () => attempt(() => api(`/${selected}/stop`, {}));
+$("new").onclick = () => {
+  const s = sessions.find(x => x.id === selected);
+  $("folders").replaceChildren(...[...new Set(sessions.map(x => x.cwd))].map(value => el("option", { value })));
+  if (s && !$("cwd").value) $("cwd").value = s.cwd;
+  $("createError").textContent = ""; $("create").showModal();
+};
+$("cancel").onclick = () => $("create").close();
+$("create").querySelector("form").onsubmit = async e => {
+  e.preventDefault(); $("start").disabled = true; $("createError").textContent = "";
+  try {
+    const { id } = await api("", { cwd: $("cwd").value, prompt: $("prompt").value, name: $("name").value });
+    $("create").close(); $("prompt").value = $("name").value = ""; select(id);
+  } catch (err) { $("createError").textContent = err.message; }
+  $("start").disabled = false;
+};
+$("login").oncancel = e => e.preventDefault();
+$("login").querySelector("form").onsubmit = e => { e.preventDefault(); localStorage.setItem("hubToken", $("token").value.trim()); $("login").close(); connect(); };
+setInterval(renderBoard, 30000);
+connect();
+</script>
+</body>
+</html>

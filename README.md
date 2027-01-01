@@ -59,6 +59,25 @@ LLM calls go through the OpenAI API, or through the Claude Agent SDK when
 `USE_CLAUDE_CODE=true`. See `.env.example` for every setting. Gmail and Calendar access is
 optional: run `scripts/setup_google_auth.py` once.
 
+## Session hub
+
+One page that shows every Claude Code session on your computer and controls the ones it starts.
+
+```bash
+python -m hub               # prints a login link for http://localhost:8100
+```
+
+- **See everything:** each session's project, branch, status and latest reply, grouped by what
+  needs you first. Sessions in your terminals appear too.
+- **Control hub sessions:** start, message, interrupt, stop and resume them, answer their
+  questions, and approve or decline what they ask to do.
+- **You decide:** Claude Code applies your usual permission settings, and anything it would ask
+  about waits for your click. "Allow for this session" is never saved to your settings.
+
+Terminal sessions are read-only here: reply to them and approve their requests in their terminal.
+Hub sessions stop when the hub stops and resume on your next message. The hub only listens on
+this computer. Settings: `HUB_PORT` (default 8100) and `HUB_STORE` (default `hub_data/sessions.json`).
+
 ## Layout
 
 | Path | What it is |
@@ -68,6 +87,7 @@ optional: run `scripts/setup_google_auth.py` once.
 | `agents/` | One package per agent |
 | `utils/` | LLM client, tool runner, workspace, approval and risk gates, Google and GitHub clients |
 | `db/` | SQLite schema and data access |
+| `hub/` | Session hub: board, session manager, transcript reader and page |
 | `chat/` | FastAPI and WebSocket chat UI |
 | `eval/` | End-to-end quality eval harness, rubric and findings |
 | `docs/` | Benchmark reports |

@@ -36,3 +36,6 @@ locks/
 # Local tool state (editor/assistant settings, code graph cache)
 .claude/
 .code-review-graph/
+
+# Session hub: names and folders of the sessions it runs
+/hub_data/
