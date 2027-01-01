@@ -4,6 +4,9 @@ Claude Code itself is replaced by a fake client here.
 """
 import asyncio
 import json
+import os
+import subprocess
+import sys
 import uuid
 
 import pytest
@@ -15,7 +18,8 @@ from chat.auth import chat_secret
 from hub import transcripts
 from hub.central import Central
 from hub.manager import HubError, SessionManager
-from hub.server import create_app
+from hub.server import Board, create_app
+from hub.terminals import CloseError, close_terminal_session
 
 SUGGESTION = {"type": "addRules", "behavior": "allow", "destination": "localSettings",
               "rules": [{"toolName": "Bash", "ruleContent": "ls:*"}]}
@@ -194,7 +198,7 @@ def app_client(tmp_path):
     async def terminals():
         if state["fail"]:
             raise RuntimeError("claude is missing")
-        return [{"id": "t1", "name": "Term", "cwd": "/x", "status": "working", "kind": "interactive", "started_at": 1}]
+        return [{"id": "t1", "name": "Term", "cwd": "/x", "status": "working", "kind": "terminal", "started_at": 1}]
     app = create_app(tmp_path / "s.json", list_terminals=terminals, client_factory=FakeClient)
     with TestClient(app, base_url="http://localhost") as client:
         client.state = state
@@ -313,3 +317,86 @@ def test_central_survives_a_restart(tmp_path, monkeypatch):
         assert [s.role for s in m.sessions.values()] == ["central"]
     run_central(tmp_path, scenario, monkeypatch)
     run_central(tmp_path, again, monkeypatch)
+
+
+# -- moving a terminal session ------------------------------------------------
+
+def terminal_row(sid, **extra):
+    return {"id": sid, "name": "Term", "cwd": "/elsewhere", "status": "idle", "kind": "terminal",
+            "background": False, "pid": None, "started_at": 1, **extra}
+
+
+def saved_session(tmp_path, monkeypatch, folder):
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    sid = str(uuid.uuid4())
+    project = tmp_path / "projects" / transcripts.project_key_for_directory(str(folder))
+    project.mkdir(parents=True)
+    rows = [{"type": "user", "cwd": "/elsewhere"}, {"type": "user", "cwd": str(folder)}]
+    (project / f"{sid}.jsonl").write_text("\n".join(map(json.dumps, rows)))
+    return sid
+
+
+def test_move_resumes_from_the_original_folder(tmp_path, monkeypatch):
+    sid = saved_session(tmp_path, monkeypatch, tmp_path)
+    open_rows = [terminal_row(sid)]
+
+    async def main():
+        async def rows():
+            return list(open_rows)
+
+        async def close(_sid):
+            open_rows.clear()
+        board = Board(tmp_path / "hub" / "s.json", list_terminals=rows, client_factory=FakeClient, close_terminal=close)
+        await board.move_to_hub(sid)
+        await board.manager.send(sid, "go on")
+        options = FakeClient.made[0].options
+        assert (options.resume, options.cwd) == (sid, str(tmp_path))
+        await board.manager.shutdown()
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize("has_transcript", [True, False])
+def test_failed_move_leaves_the_session_alone(tmp_path, monkeypatch, has_transcript):
+    sid = saved_session(tmp_path, monkeypatch, tmp_path) if has_transcript else str(uuid.uuid4())
+    closed = []
+
+    async def main():
+        async def rows():
+            return [terminal_row(sid)]
+
+        async def close(_sid):
+            closed.append(_sid)
+            raise CloseError("busy")
+        board = Board(tmp_path / "hub" / "s.json", list_terminals=rows, client_factory=FakeClient, close_terminal=close)
+        with pytest.raises(HubError):
+            await board.move_to_hub(sid)
+        assert sid not in board.manager.sessions
+    asyncio.run(main())
+    assert bool(closed) == has_transcript, "never close a session that can't be resumed"
+
+
+def test_close_only_ends_an_idle_claude_process():
+    def start(*args):
+        return subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", *args])
+    claude, other = start("claude"), start()
+
+    async def main():
+        async def close(**extra):
+            async def rows():
+                return [terminal_row("t", **extra)]
+            await close_terminal_session("t", rows)
+        for bad in ({"pid": claude.pid, "status": "working"}, {"pid": claude.pid, "status": "needs_you"},
+                    {"pid": claude.pid, "background": True}, {"pid": other.pid}, {"pid": None}, {"pid": os.getppid()}):
+            with pytest.raises(CloseError):
+                await close(**bad)
+        assert claude.poll() is None and other.poll() is None
+        reaper = asyncio.create_task(asyncio.to_thread(claude.wait))
+        await close(pid=claude.pid)
+        await reaper
+        assert other.poll() is None
+    try:
+        asyncio.run(main())
+    finally:
+        for p in (claude, other):
+            p.kill()
+            p.wait()

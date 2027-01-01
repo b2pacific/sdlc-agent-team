@@ -85,7 +85,7 @@
     <div id="requests"></div>
     <div id="compose" hidden>
       <form id="send"><textarea id="text" rows="2" aria-label="Message" placeholder="Message this session. Enter sends, Shift+Enter adds a line."></textarea><button class="primary">Send</button></form>
-      <div class="meta" id="readonly">This session runs in its own terminal. You can read it here, but reply and approve there.</div>
+      <div class="row" id="readonly"><span class="meta" id="moveNote"></span><button id="move">Move to hub</button></div>
     </div>
   </section>
 </main>
@@ -93,10 +93,20 @@
   <form>
     <h2>New session</h2>
     <label>Project folder<input id="cwd" list="folders" required autocomplete="off"><datalist id="folders"></datalist></label>
+    <p class="meta">Choose only folders you trust: their Claude settings can run code without asking.</p>
     <label>What should it do?<textarea id="prompt" rows="5" required></textarea></label>
     <label>Name (optional)<input id="name" autocomplete="off"></label>
     <p class="bad" id="createError" role="alert"></p>
     <div class="row"><button class="primary" id="start">Start session</button><button type="button" id="cancel">Cancel</button></div>
+  </form>
+</dialog>
+<dialog id="moveDialog">
+  <form>
+    <h2>Move this session to the hub?</h2>
+    <p>It closes in its terminal and continues here with the same conversation, so you can reply and approve on this page.</p>
+    <p class="meta">Anything typed there but not sent is lost, and commands it left running may stop. It will use your default permission mode.</p>
+    <p class="bad" id="moveError" role="alert"></p>
+    <div class="row"><button class="primary" id="moveGo">Close terminal session and move</button><button type="button" id="moveCancel">Cancel</button></div>
   </form>
 </dialog>
 <dialog id="login">
@@ -203,6 +213,8 @@ function renderDetail() {
   $("interrupt").hidden = !mine || s.status !== "working";
   $("stop").hidden = !mine || main || ["stopped", "error"].includes(s.status);
   $("send").hidden = !mine; $("readonly").hidden = mine;
+  $("move").disabled = s.status !== "idle";
+  $("moveNote").textContent = s.status === "idle" ? "This session runs in its own terminal. Move it here to reply and approve on this page." : "This session runs in its own terminal. Reply and approve there, or move it here once it is idle.";
   // The central chat collects what every hub session is waiting for.
   renderRequests((main ? sessions : [s]).flatMap(x => x.pending.map(r => ({ ...r, sid: x.id, from: main ? x.name : "" }))));
   const key = [s.id, s.status, s.last_activity, s.last_text, ...(s.queued || [])].join("|");
@@ -281,6 +293,14 @@ $("send").onsubmit = async e => {
   button.disabled = false;
 };
 $("text").onkeydown = e => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("send").requestSubmit(); } };
+let moving = null;
+$("move").onclick = () => { moving = selected; $("moveError").textContent = ""; $("moveDialog").showModal(); };
+$("moveCancel").onclick = () => $("moveDialog").close();
+$("moveDialog").querySelector("form").onsubmit = async e => {
+  e.preventDefault(); $("moveGo").disabled = true; $("moveError").textContent = "";
+  try { await api(`/${moving}/move`, {}); $("moveDialog").close(); } catch (err) { $("moveError").textContent = err.message; }
+  $("moveGo").disabled = false;
+};
 $("autoBox").onchange = e => attempt(() => api("/auto-updates", { on: e.target.checked }, "/api"));
 $("interrupt").onclick = () => attempt(() => api(`/${selected}/interrupt`, {}));
 $("stop").onclick = () => attempt(() => api(`/${selected}/stop`, {}));

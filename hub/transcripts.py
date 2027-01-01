@@ -10,6 +10,8 @@ import os
 import re
 from pathlib import Path
 
+from claude_agent_sdk import project_key_for_directory
+
 _SESSION_ID = re.compile(r"[0-9a-fA-F-]{36}")
 _TOOL_DETAIL_KEYS = ("description", "command", "file_path", "pattern", "query", "url", "prompt", "skill")
 SUMMARY_BYTES = 512 * 1024
@@ -76,6 +78,28 @@ def _entries(row: dict):
         elif kind == "tool_use":
             yield {"role": "tool", "tool": block.get("name", ""),
                    "text": tool_detail(block.get("input") or {}), "at": when}
+
+
+def resume_folder(session_id: str) -> str | None:
+    """The folder to resume a session from. Claude Code looks a session up by its
+    original folder, which may not be the one it works in now."""
+    path = find(session_id)
+    if not path:
+        return None
+    seen = set()
+    with open(path, "rb") as f:
+        for line in f:
+            if b'"cwd"' not in line:
+                continue
+            try:
+                folder = json.loads(line).get("cwd")
+            except (ValueError, AttributeError):
+                continue
+            if folder and folder not in seen:
+                seen.add(folder)
+                if project_key_for_directory(folder) == path.parent.name and os.path.isdir(folder):
+                    return folder
+    return None
 
 
 def conversation(session_id: str, limit: int = 200) -> list[dict]:

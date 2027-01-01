@@ -15,7 +15,7 @@ from chat.auth import check_secret, host_allowed, origin_allowed
 from hub import transcripts
 from hub.central import Central
 from hub.manager import HubError, SessionManager
-from hub.terminals import list_terminal_sessions
+from hub.terminals import CloseError, close_terminal_session, list_terminal_sessions
 
 logger = logging.getLogger(__name__)
 _ROOT = Path(__file__).resolve().parent
@@ -51,7 +51,10 @@ def _require_auth(authorization: str = Header(default="")) -> None:
 class Board:
     """Combines hub and terminal sessions and pushes changes to open pages."""
 
-    def __init__(self, store: Path, list_terminals=list_terminal_sessions, client_factory=None):
+    def __init__(self, store: Path, list_terminals=list_terminal_sessions, client_factory=None,
+                 close_terminal=close_terminal_session):
+        self._close_terminal = close_terminal
+        self._moving: set[str] = set()
         self._list_terminals = list_terminals
         self._terminals: list[dict] = []
         self._error = ""
@@ -73,6 +76,30 @@ class Board:
         except Exception as e:
             # Keep the last known list, and say it is out of date.
             self._error = str(e) or type(e).__name__
+
+    async def move_to_hub(self, session_id: str) -> None:
+        """Close a session in its terminal and continue it here. Only the page calls this."""
+        await self.refresh_terminals()
+        row = next((t for t in self._terminals if t["id"] == session_id), None)
+        if self._error or not row:
+            raise HubError(self._error or "That session is no longer open in a terminal")
+        if session_id in self._moving:
+            raise HubError("That session is already being moved")
+        self._moving.add(session_id)
+        try:
+            # Checked first, so nothing is closed that could not be resumed.
+            folder = await asyncio.to_thread(transcripts.resume_folder, session_id)
+            if not folder:
+                raise HubError("Its saved conversation was not found, so it can't be resumed here")
+            await self._close_terminal(session_id)
+            self.manager.adopt(session_id, row["name"], folder)
+            await self.refresh_terminals()
+        except CloseError as e:
+            raise HubError(str(e)) from e
+        except RuntimeError as e:
+            raise HubError(f"Could not check the session: {e}") from e
+        finally:
+            self._moving.discard(session_id)
 
     async def _current_rows(self) -> list[dict]:
         await self.refresh_terminals()
@@ -207,6 +234,11 @@ def create_app(store: Path | None = None, **board_options) -> FastAPI:
     @app.post("/api/sessions/{session_id}/stop", dependencies=auth)
     async def stop(session_id: str):
         await manager().stop(session_id)
+        return {"ok": True}
+
+    @app.post("/api/sessions/{session_id}/move", dependencies=auth)
+    async def move(session_id: str):
+        await app.state.board.move_to_hub(session_id)
         return {"ok": True}
 
     @app.post("/api/auto-updates", dependencies=auth)

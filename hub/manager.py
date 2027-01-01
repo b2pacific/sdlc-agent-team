@@ -122,6 +122,17 @@ class SessionManager:
         await self.send(session.id, prompt)
         return session
 
+    def adopt(self, session_id: str, name: str, cwd: str) -> None:
+        """Take over a session that was closed in its terminal. It resumes on the next message."""
+        session = self.sessions.get(session_id)
+        if session:
+            session.name, session.cwd, session.status, session.error = name, cwd, "stopped", ""
+        else:
+            self.sessions[session_id] = Session(
+                id=session_id, name=name, cwd=cwd, created_at=time.time(), started=True)
+        self.save()
+        self.on_change()
+
     async def send(self, session_id: str, text: str) -> None:
         session = self.get(session_id)
         if not text.strip():

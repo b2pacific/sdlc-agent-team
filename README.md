@@ -78,8 +78,9 @@ python -m hub               # prints a login link for http://localhost:8100
 - **You decide:** Claude Code applies your usual permission settings, and anything it would ask
   about waits for your click. "Allow for this session" is never saved to your settings.
 
-Terminal sessions are read-only here, though the central Claude can message them. Approve their
-requests in their own terminal.
+Terminal sessions are read-only here, though the central Claude can message them. To control one
+from the page, use **Move to hub** when it is idle: it closes in its terminal and continues here with
+the same conversation.
 Hub sessions stop when the hub stops and resume on your next message. The hub only listens on
 this computer. Settings: `HUB_PORT` (default 8100) and `HUB_STORE` (default `hub_data/sessions.json`).
 
