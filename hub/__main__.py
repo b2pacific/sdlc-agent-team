@@ -16,17 +16,9 @@ _PARENT_SESSION_VARS = (
 
 
 def clean_environment() -> None:
-    """Give sessions the same environment a terminal would.
-
-    Importing ``config`` loads this project's ``.env`` into ``os.environ``, and
-    sessions inherit that. Its API keys and GitHub token are not meant for them.
-    """
+    """Give sessions the same environment a terminal would."""
     for name in _PARENT_SESSION_VARS:
         os.environ.pop(name, None)
-    before = set(os.environ)
-    import config  # noqa: F401
-    for name in set(os.environ) - before:
-        del os.environ[name]
 
 
 def main() -> None:
@@ -35,11 +27,11 @@ def main() -> None:
     clean_environment()
 
     import uvicorn
-    from chat.auth import chat_secret
+    from hub.auth import hub_secret
     from hub.server import create_app
 
     # Printed to the local console only.
-    print(f"\n  Session hub: http://localhost:{port}/#token={chat_secret()}\n", flush=True)
+    print(f"\n  Session hub: http://localhost:{port}/#token={hub_secret()}\n", flush=True)
     # Always loopback: this page can start sessions that run commands.
     # No access log: the WebSocket URL carries the login token.
     uvicorn.run(create_app(), host="127.0.0.1", port=port, log_level="warning", access_log=False)

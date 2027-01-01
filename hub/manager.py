@@ -18,10 +18,13 @@ from typing import Awaitable, Callable
 
 from claude_agent_sdk import (
     AssistantMessage, ClaudeAgentOptions, ClaudeSDKClient,
-    PermissionResultAllow, PermissionResultDeny, ResultMessage,
+    HookMatcher, PermissionResultAllow, PermissionResultDeny, ResultMessage,
 )
 from claude_agent_sdk.types import PermissionRuleValue, PermissionUpdate
 
+from hub import checker
+from hub.gitrepo import fingerprint, head
+from hub.guard import before_bash
 from hub.terminals import claude_path
 
 logger = logging.getLogger(__name__)
@@ -38,7 +41,11 @@ class Session:
     name: str
     cwd: str
     created_at: float
-    role: str = "worker"             # worker | central
+    role: str = "worker"             # worker | central | checker
+    base: str = ""                   # the commit its work started from
+    parent: str = ""                 # checker only: the session it checks
+    before: str = ""                 # checker only: the project's state when it began
+    check: dict | None = None        # the latest check: {status, session, state}
     auto_updates: bool = True        # central only
     started: bool = False            # has a transcript, so it can be resumed
     status: str = "stopped"          # starting | working | idle | error | stopped
@@ -53,6 +60,7 @@ class Session:
     def public(self) -> dict:
         return {
             "id": self.id, "name": self.name, "cwd": self.cwd, "kind": "hub", "role": self.role,
+            "check": self.check and {k: self.check[k] for k in ("status", "session")},
             "queued": self.queued, "auto_updates": self.auto_updates,
             "status": "needs_you" if self.pending else self.status,
             "error": self.error, "started_at": int(self.created_at * 1000),
@@ -93,11 +101,14 @@ class SessionManager:
         if not self._store.exists():
             return
         for row in json.loads(self._store.read_text()):
-            self.sessions[row["id"]] = Session(**row)
+            session = self.sessions[row["id"]] = Session(**row)
+            if session.check and session.check["status"] == "running":
+                session.check["status"] = "failed"      # the hub stopped during it
 
     def save(self) -> None:
         self._store.parent.mkdir(parents=True, exist_ok=True)
-        keys = ("id", "name", "cwd", "created_at", "started", "role", "auto_updates")
+        keys = ("id", "name", "cwd", "created_at", "started", "role", "auto_updates",
+                "base", "parent", "before", "check")
         tmp = self._store.with_suffix(".tmp")
         tmp.write_text(json.dumps([{k: getattr(s, k) for k in keys} for s in self.sessions.values()], indent=1))
         tmp.replace(self._store)
@@ -116,11 +127,66 @@ class SessionManager:
         if not prompt.strip():
             raise HubError("Write what the session should do")
         title = name.strip() or prompt.strip().splitlines()[0][:60]
-        session = Session(id=str(uuid.uuid4()), name=title, cwd=path, created_at=time.time())
+        session = Session(id=str(uuid.uuid4()), name=title, cwd=path, created_at=time.time(),
+                          base=await asyncio.to_thread(head, path))
         self.sessions[session.id] = session
         self.save()
         await self.send(session.id, prompt)
         return session
+
+    async def start_check(self, session_id: str) -> Session:
+        """Have a separate session check this one's work."""
+        target = self.get(session_id)
+        if target.role != "worker":
+            raise HubError("Only a working session can be checked")
+        if target.status not in ("idle", "stopped") or target.pending:
+            raise HubError("Wait until the session is idle")
+        if target.check and target.check["status"] == "running":
+            raise HubError("A check is already running")
+        request = await asyncio.to_thread(checker.request_of, target.id)
+        state = await asyncio.to_thread(fingerprint, target.cwd)
+        if not request or not state:
+            raise HubError("There is nothing to check: it needs a request and a git repository with a commit")
+        check = Session(id=str(uuid.uuid4()), name=f"Check: {target.name}", cwd=target.cwd,
+                        created_at=time.time(), role="checker", parent=target.id, before=state)
+        self.sessions[check.id] = check
+        target.check = {"status": "running", "session": check.id, "state": state}
+        self.save()
+        try:
+            await self.send(check.id, checker.prompt(request, target.base))
+        except HubError:
+            target.check = {**target.check, "status": "failed"}
+            raise
+        finally:
+            self.save()
+            self.on_change()
+        return check
+
+    async def _finish_check(self, check: Session, report: str, failed: bool) -> None:
+        target = self.sessions.get(check.parent)
+        if not target or not target.check or target.check["session"] != check.id \
+                or target.check["status"] != "running":
+            return
+        if failed:
+            status = "failed"
+        elif await asyncio.to_thread(fingerprint, check.cwd) != check.before:
+            status = "void"     # the project changed during the check, by whoever
+        else:
+            status = checker.verdict(report)
+        target.check = {**target.check, "status": status, "report": report[:20_000]}
+        self.save()
+
+    async def send_findings(self, session_id: str) -> None:
+        """Give the check's report to the session that did the work."""
+        target = self.get(session_id)
+        if not target.check or target.check["status"] != "problems":
+            raise HubError("There are no findings to send")
+        await self.send(session_id, "[Hub check] An independent check of your work reported the problems below. "
+                        "Reproduce each one first. Fix the real ones and add a test for each; if one is wrong, say why "
+                        "instead of changing the code.\n\n" + target.check["report"])
+        target.check = {**target.check, "status": "sent"}
+        self.save()
+        self.on_change()
 
     def adopt(self, session_id: str, name: str, cwd: str) -> None:
         """Take over a session that was closed in its terminal. It resumes on the next message."""
@@ -217,10 +283,13 @@ class SessionManager:
         identity = {"resume": session.id} if session.started else {"session_id": session.id}
         if session.role == "central":
             specific = self.central_options()
+        elif session.role == "checker":
+            specific = checker.options()
         else:
             specific = {
                 "system_prompt": {"type": "preset", "preset": "claude_code"},
                 "setting_sources": ["user", "project", "local"],
+                "hooks": {"PreToolUse": [HookMatcher(matcher="Bash", hooks=[before_bash], timeout=120)]},
             }
         options = ClaudeAgentOptions(
             cwd=session.cwd,
@@ -240,6 +309,9 @@ class SessionManager:
                     elif isinstance(message, ResultMessage):
                         status = "idle"
                         session.error = (message.result or message.subtype or "") if message.is_error else ""
+                        if session.role == "checker":
+                            await self._finish_check(session, message.result or "", message.is_error)
+                            break       # one report, then its process can go
                     else:
                         continue
                     session.status = status
@@ -254,6 +326,8 @@ class SessionManager:
             logger.exception("Session %s ended with an error", session.id)
             session.status, session.error = "error", str(e)
         finally:
+            if session.role == "checker":
+                await self._finish_check(session, "", failed=True)     # only if it has no result yet
             session.client = None
             session.pending.clear()
             self.on_turn_end(session)

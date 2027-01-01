@@ -54,6 +54,8 @@
   .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
   #compose { padding: 12px 20px; border-top: 1px solid var(--line); background: var(--panel); }
   #compose form { display: flex; gap: 8px; align-items: end; }
+  #top { flex-wrap: wrap; } #top > div:first-child { min-width: 260px; } #top > #actions { flex: 0 1 auto; }
+  .pr { font-size: 13px; } .pr a { color: var(--accent); } .attention { color: var(--warn); font-weight: 600; }
   #auto { white-space: nowrap; padding: 6px 0; } #auto input { width: auto; }
   .entry.queued { opacity: .6; }
   .empty { color: var(--soft); padding: 32px 20px; max-width: 60ch; }
@@ -76,8 +78,12 @@
   <nav id="board" aria-label="Sessions"></nav>
   <section id="detail">
     <div id="top" hidden>
-      <div><h2 id="title"></h2><div class="meta" id="about"></div><div class="bad" id="failure"></div></div>
+      <div><h2 id="title"></h2><div class="meta" id="about"></div><div class="meta" id="checked"></div><div id="prs"></div><div class="bad" id="failure"></div></div>
       <label id="auto"><input type="checkbox" id="autoBox"> Automatic updates</label>
+      <div class="row" id="actions">
+        <button id="check">Check work</button><button id="findings" class="primary">Send findings to session</button>
+        <button id="draft">Open draft PR</button><button id="fix" class="primary">Fix PR issues</button>
+      </div>
       <button id="interrupt">Interrupt</button>
       <button id="stop">Stop session</button>
     </div>
@@ -169,8 +175,12 @@ function render() {
   renderDetail();
 }
 
+const prNotes = s => (s.prs || []).filter(p => p.attention.length).map(p => `PR #${p.number}: ${p.attention.join(", ")}`).join("; ");
+const CHECKS = { running: "Check is running…", pass: "Check passed", problems: "Check found problems", sent: "Findings were sent to the session",
+  unclear: "Check ended without a clear result", failed: "Check didn't finish", void: "Check doesn't count: the project changed while it ran" };
+
 function renderBoard() {
-  const key = JSON.stringify([selected, sessions.map(s => [s.id, s.status, s.name, s.branch, s.last_text, ago(s.last_activity)])]);
+  const key = JSON.stringify([selected, sessions.map(s => [s.id, s.status, s.name, s.branch, s.last_text, prNotes(s), ago(s.last_activity)])]);
   if (key === boardKey) return;
   boardKey = key;
   const focused = document.activeElement?.dataset?.session;
@@ -180,6 +190,7 @@ function renderBoard() {
       el("strong", { textContent: s.name }),
       el("div", { className: "meta", textContent: main ? (s.status === "working" ? "Working…" : "Ask about or direct every session")
         : [folder(s.cwd), s.branch, s.kind === "hub" ? "hub" : "terminal", ago(s.last_activity)].filter(Boolean).join(" · ") }),
+      ...(prNotes(s) ? [el("div", { className: "meta attention", textContent: prNotes(s) })] : []),
       el("div", { className: "last", textContent: s.pending.length ? ask(s.pending[0]) : s.last_text || "" }));
     node.dataset.session = s.id;
     node.setAttribute("aria-current", s.id === selected);
@@ -216,6 +227,14 @@ function renderDetail() {
   $("move").disabled = s.status !== "idle";
   $("moveNote").textContent = s.status === "idle" ? "This session runs in its own terminal. Move it here to reply and approve on this page." : "This session runs in its own terminal. Reply and approve there, or move it here once it is idle.";
   // The central chat collects what every hub session is waiting for.
+  const worker = mine && s.role === "worker", ready = worker && ["idle", "stopped"].includes(s.status), check = s.check?.status;
+  $("actions").hidden = !ready;
+  $("check").disabled = check === "running"; $("findings").hidden = check !== "problems";
+  $("fix").hidden = !prNotes(s);
+  $("checked").replaceChildren(...(check ? [CHECKS[check] + ". ", el("button", { textContent: "Open check", onclick: () => select(s.check.session) })] : []));
+  $("prs").replaceChildren(...(s.prs || []).map(p => el("div", { className: "pr" },
+    el("a", { href: p.url, target: "_blank", rel: "noopener noreferrer", textContent: `#${p.number} ${p.title}` }), p.state === "DRAFT" ? " (draft) " : " ",
+    el("span", { className: "attention", textContent: p.attention.join(", ") }))));
   renderRequests((main ? sessions : [s]).flatMap(x => x.pending.map(r => ({ ...r, sid: x.id, from: main ? x.name : "" }))));
   const key = [s.id, s.status, s.last_activity, s.last_text, ...(s.queued || [])].join("|");
   if (key !== logKey) { logKey = key; loadLog(s.id); }
@@ -302,6 +321,9 @@ $("moveDialog").querySelector("form").onsubmit = async e => {
   $("moveGo").disabled = false;
 };
 $("autoBox").onchange = e => attempt(() => api("/auto-updates", { on: e.target.checked }, "/api"));
+for (const [button, path] of [["findings", "findings"], ["draft", "draft-pr"], ["fix", "fix-prs"]])
+  $(button).onclick = async e => { e.target.disabled = true; await attempt(() => api(`/${selected}/${path}`, {})); e.target.disabled = false; };
+$("check").onclick = () => attempt(() => api(`/${selected}/check`, {}));
 $("interrupt").onclick = () => attempt(() => api(`/${selected}/interrupt`, {}));
 $("stop").onclick = () => attempt(() => api(`/${selected}/stop`, {}));
 $("new").onclick = () => {

@@ -14,7 +14,7 @@ from claude_agent_sdk import PermissionResultAllow, PermissionResultDeny, Result
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
-from chat.auth import chat_secret
+from hub.auth import hub_secret
 from hub import transcripts
 from hub.central import Central
 from hub.manager import HubError, SessionManager
@@ -206,27 +206,27 @@ def app_client(tmp_path):
 
 
 def test_access_control(app_client):
-    auth = {"Authorization": f"Bearer {chat_secret()}"}
+    auth = {"Authorization": f"Bearer {hub_secret()}"}
     body = {"cwd": "/", "prompt": "x"}
     assert app_client.post("/api/sessions", json=body).status_code == 401
     assert app_client.post("/api/sessions", json=body, headers={**auth, "Origin": "https://evil.example"}).status_code == 403
     assert app_client.get("/", headers={"Host": "evil.example"}).status_code == 403
     assert not FakeClient.made
-    for url, headers in (("/ws?token=wrong", {}), (f"/ws?token={chat_secret()}", {"Origin": "https://evil.example"})):
+    for url, headers in (("/ws?token=wrong", {}), (f"/ws?token={hub_secret()}", {"Origin": "https://evil.example"})):
         with pytest.raises(WebSocketDisconnect):
             with app_client.websocket_connect(url, headers={"Host": "localhost", **headers}) as ws:
                 ws.receive_json()
 
 
 def test_board_lists_terminals_and_reports_failures(app_client):
-    url = f"/ws?token={chat_secret()}"
+    url = f"/ws?token={hub_secret()}"
     with app_client.websocket_connect(url, headers={"Host": "localhost"}) as ws:
         assert [s["id"] for s in ws.receive_json()["sessions"] if s.get("role") != "central"] == ["t1"]
     app_client.state["fail"] = True
     with app_client.websocket_connect(url, headers={"Host": "localhost"}) as ws:
         board = ws.receive_json()
         assert board["error"] == "claude is missing" and "t1" in [s["id"] for s in board["sessions"]]
-    answer = app_client.post("/api/sessions/t1/messages", json={"text": "hi"}, headers={"Authorization": f"Bearer {chat_secret()}"})
+    answer = app_client.post("/api/sessions/t1/messages", json={"text": "hi"}, headers={"Authorization": f"Bearer {hub_secret()}"})
     assert answer.status_code == 409
 
 

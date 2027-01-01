@@ -102,11 +102,11 @@ def resume_folder(session_id: str) -> str | None:
     return None
 
 
-def conversation(session_id: str, limit: int = 200) -> list[dict]:
+def conversation(session_id: str, limit: int = 200, max_bytes: int = VIEW_BYTES) -> list[dict]:
     path = find(session_id)
     if not path:
         return []
-    return [e for row in _tail_rows(path, VIEW_BYTES) for e in _entries(row)][-limit:]
+    return [e for row in _tail_rows(path, max_bytes) for e in _entries(row)][-limit:]
 
 
 def summary(session_id: str) -> dict:
