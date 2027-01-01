@@ -22,7 +22,7 @@ class CloseError(Exception):
 
 async def _ps(pid: int, column: str) -> str:
     proc = await asyncio.create_subprocess_exec(
-        "ps", "-o", f"{column}=", "-p", str(pid),
+        "ps", "-ww", "-o", f"{column}=", "-p", str(pid),
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
     return (await proc.communicate())[0].decode(errors="replace").strip()
 
