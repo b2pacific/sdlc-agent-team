@@ -37,6 +37,11 @@ class NewSession(BaseModel):
     cwd: str
     prompt: str
     name: str = ""
+    mode: str = "default"
+
+
+class Mode(BaseModel):
+    mode: str
 
 
 class Message(BaseModel):
@@ -75,6 +80,12 @@ class Board:
         extra = {"client_factory": client_factory} if client_factory else {}
         self.manager = SessionManager(store, self._changed.set, self._open_elsewhere, **extra)
         self.central = Central(self.manager, store.parent, self._current_rows)
+        central_turn_ended = self.manager.on_turn_end
+
+        def turn_ended(session):
+            central_turn_ended(session)
+            self.pulls.recheck(session.id)
+        self.manager.on_turn_end = turn_ended
 
     async def _open_elsewhere(self, session_id: str) -> bool:
         try:
@@ -251,7 +262,7 @@ def create_app(store: Path | None = None, **board_options) -> FastAPI:
 
     @app.post("/api/sessions", dependencies=auth)
     async def create(req: NewSession):
-        return {"id": (await manager().create(req.cwd, req.prompt, req.name)).id}
+        return {"id": (await manager().create(req.cwd, req.prompt, req.name, req.mode)).id}
 
     @app.post("/api/sessions/{session_id}/messages", dependencies=auth)
     async def send(session_id: str, req: Message):
@@ -275,6 +286,16 @@ def create_app(store: Path | None = None, **board_options) -> FastAPI:
     @app.post("/api/sessions/{session_id}/stop", dependencies=auth)
     async def stop(session_id: str):
         await manager().stop(session_id)
+        return {"ok": True}
+
+    @app.post("/api/sessions/{session_id}/mode", dependencies=auth)
+    async def mode(session_id: str, req: Mode):
+        await manager().set_mode(session_id, req.mode)
+        return {"ok": True}
+
+    @app.post("/api/sessions/{session_id}/remove", dependencies=auth)
+    async def remove(session_id: str):
+        manager().remove(session_id)
         return {"ok": True}
 
     @app.post("/api/sessions/{session_id}/check", dependencies=auth)

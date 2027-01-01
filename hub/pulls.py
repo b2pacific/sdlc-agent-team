@@ -124,6 +124,10 @@ class PullRequests:
         await asyncio.gather(*(self._update(u) for u in todo))
         return bool(todo)
 
+    def recheck(self, session_id: str) -> None:
+        """Ask about a session's PRs again at the next refresh: it may just have changed them."""
+        self._asked.difference_update(_links.get(session_id, (0, []))[1])
+
     def of(self, session_id: str) -> list[dict]:
         """The user's own open PRs from one session."""
         known = [self._known[u] for u in _links.get(session_id, (0, []))[1][-PER_SESSION:] if u in self._known]

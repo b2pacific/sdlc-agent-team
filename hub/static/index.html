@@ -17,17 +17,21 @@
   * { box-sizing: border-box; }
   body { margin: 0; height: 100dvh; background: var(--bg); color: var(--text);
          font: 15px/1.5 system-ui, sans-serif; display: grid; grid-template-rows: auto 1fr; }
-  button, input, textarea { font: inherit; color: inherit; }
+  button, input, textarea, select { font: inherit; color: inherit; }
   button { border: 1px solid var(--line); background: var(--panel); border-radius: 6px; padding: 6px 12px; cursor: pointer; }
   button:hover { border-color: var(--soft); }
   button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
   button:disabled { opacity: .5; cursor: default; }
   :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  select { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; max-width: 100%; }
+  #create select { display: block; width: 100%; }
   input, textarea { width: 100%; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; }
   textarea { resize: vertical; }
-  header { display: flex; gap: 16px; align-items: center; padding: 10px 16px; border-bottom: 1px solid var(--line); background: var(--panel); }
+  header { display: flex; flex-wrap: wrap; gap: 16px; align-items: center; padding: 10px 16px; border-bottom: 1px solid var(--line); background: var(--panel); }
   header h1 { font-size: 16px; margin: 0; }
-  #counts { color: var(--soft); flex: 1; }
+  #counts { color: var(--soft); flex: 1 1 200px; }
+  .entry code { background: var(--bg); border-radius: 4px; padding: 1px 4px; font-size: 13px; }
+  .entry pre { overflow-x: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; margin: 4px 0; }
   #notice { color: var(--bad); }
   main { display: grid; grid-template-columns: minmax(280px, 380px) 1fr; min-height: 0; }
   #board { overflow-y: auto; border-right: 1px solid var(--line); padding: 8px 12px 24px; }
@@ -72,6 +76,7 @@
   <h1>Session hub</h1>
   <span id="counts" aria-live="polite">Connecting…</span>
   <span id="notice" role="alert"></span>
+  <button id="notify" hidden>Turn on notifications</button>
   <button class="primary" id="new">New session</button>
 </header>
 <main>
@@ -85,7 +90,9 @@
         <button id="draft">Open draft PR</button><button id="fix" class="primary">Fix PR issues</button>
       </div>
       <button id="interrupt">Interrupt</button>
+      <label id="modeBox" class="meta">Permissions <select id="mode"><option value="default">Ask before edits and commands</option><option value="acceptEdits">Edit files without asking</option><option value="auto">Auto: Claude decides what is safe</option></select></label>
       <button id="stop">Stop session</button>
+      <button id="remove">Remove from board</button>
     </div>
     <div id="log"><p class="empty">Choose a session to read its conversation, or start a new one.</p></div>
     <div id="requests"></div>
@@ -101,6 +108,7 @@
     <label>Project folder<input id="cwd" list="folders" required autocomplete="off"><datalist id="folders"></datalist></label>
     <p class="meta">Choose only folders you trust: their Claude settings can run code without asking.</p>
     <label>What should it do?<textarea id="prompt" rows="5" required></textarea></label>
+    <label>Permissions<select id="newMode"><option value="default">Ask before edits and commands</option><option value="acceptEdits">Edit files without asking</option><option value="auto">Auto: Claude decides what is safe</option></select></label>
     <label>Name (optional)<input id="name" autocomplete="off"></label>
     <p class="bad" id="createError" role="alert"></p>
     <div class="row"><button class="primary" id="start">Start session</button><button type="button" id="cancel">Cancel</button></div>
@@ -157,6 +165,18 @@ function connect() {
   };
 }
 
+// Only what makes replies hard to read as plain text: code and bold. Builds nodes, never HTML.
+const MARKS = /```[^\n]*\n([\s\S]*?)```|`([^`\n]+)`|\*\*([^*\n]+)\*\*/g;
+function formatted(text) {
+  const out = []; let at = 0;
+  for (const m of text.matchAll(MARKS)) {
+    out.push(text.slice(at, m.index), m[1] !== undefined ? el("pre", { textContent: m[1] }) : m[2] !== undefined ? el("code", { textContent: m[2] }) : el("strong", { textContent: m[3] }));
+    at = m.index + m[0].length;
+  }
+  return [...out, text.slice(at)];
+}
+const plain = text => text.replace(/```[^\n]*\n?|\*\*|`/g, "");
+
 const central = () => sessions.find(s => s.role === "central");
 const folder = path => path.split("/").filter(Boolean).pop() || path;
 function ago(when) {
@@ -165,8 +185,12 @@ function ago(when) {
   return s < 60 ? "just now" : s < 3600 ? `${Math.floor(s / 60)}m ago` : s < 86400 ? `${Math.floor(s / 3600)}h ago` : `${Math.floor(s / 86400)}d ago`;
 }
 
+// A finished check is opened from the session it checked.
+const onBoard = s => s.role !== "central" && !(s.role === "checker" && ["stopped", "error"].includes(s.status));
+
 function render() {
-  const all = sessions.filter(s => s.role !== "central");
+  announce();
+  const all = sessions.filter(onBoard);
   const need = all.filter(s => s.status === "needs_you").length;
   const working = all.filter(s => s.status === "working").length;
   $("counts").textContent = `${need} need you, ${working} working, ${all.length} in total`;
@@ -191,17 +215,19 @@ function renderBoard() {
       el("div", { className: "meta", textContent: main ? (s.status === "working" ? "Working…" : "Ask about or direct every session")
         : [folder(s.cwd), s.branch, s.kind === "hub" ? "hub" : "terminal", ago(s.last_activity)].filter(Boolean).join(" · ") }),
       ...(prNotes(s) ? [el("div", { className: "meta attention", textContent: prNotes(s) })] : []),
-      el("div", { className: "last", textContent: s.pending.length ? ask(s.pending[0]) : s.last_text || "" }));
+      el("div", { className: "last", textContent: s.pending.length ? ask(s.pending[0]) : plain(s.last_text || "") }));
     node.dataset.session = s.id;
     node.setAttribute("aria-current", s.id === selected);
     return node;
   };
   $("board").replaceChildren(...sessions.filter(s => s.role === "central").map(card), ...GROUPS.flatMap(([status, label]) => {
-    const group = sessions.filter(s => s.status === status && s.role !== "central")
+    const group = sessions.filter(s => s.status === status && onBoard(s))
       .sort((a, b) => new Date(b.last_activity || 0) - new Date(a.last_activity || 0));
-    return group.length ? [el("h2", { textContent: `${label} (${group.length})` }), ...group.map(card)] : [];
+    const title = el("h2", { textContent: `${label} (${group.length})` });
+    if (status === "stopped" && group.length > 1) title.append(" ", el("button", { textContent: "Remove all", onclick: () => attempt(() => Promise.all(group.map(s => api(`/${s.id}/remove`, {})))) }));
+    return group.length ? [title, ...group.map(card)] : [];
   }));
-  if (!sessions.some(s => s.role !== "central")) $("board").append(el("p", { className: "empty", textContent: "No sessions are running. Start one with New session." }));
+  if (!sessions.some(onBoard)) $("board").append(el("p", { className: "empty", textContent: "No sessions are running. Start one with New session." }));
   if (focused) $("board").querySelector(`[data-session="${CSS.escape(focused)}"]`)?.focus();
 }
 const ask = r => r.type === "question" ? r.questions[0]?.question || "Has a question" : `Wants to use ${r.tool}`;
@@ -223,6 +249,9 @@ function renderDetail() {
   $("failure").textContent = s.error || "";
   $("interrupt").hidden = !mine || s.status !== "working";
   $("stop").hidden = !mine || main || ["stopped", "error"].includes(s.status);
+  $("remove").hidden = !mine || main || !["stopped", "error"].includes(s.status);
+  $("modeBox").hidden = !mine || s.role !== "worker";
+  if (document.activeElement !== $("mode")) $("mode").value = s.mode || "default";
   $("send").hidden = !mine; $("readonly").hidden = mine;
   $("move").disabled = s.status !== "idle";
   $("moveNote").textContent = s.status === "idle" ? "This session runs in its own terminal. Move it here to reply and approve on this page." : "This session runs in its own terminal. Reply and approve there, or move it here once it is idle.";
@@ -231,7 +260,7 @@ function renderDetail() {
   $("actions").hidden = !ready;
   $("check").disabled = check === "running"; $("findings").hidden = check !== "problems";
   $("fix").hidden = !prNotes(s);
-  $("checked").replaceChildren(...(check ? [CHECKS[check] + ". ", el("button", { textContent: "Open check", onclick: () => select(s.check.session) })] : []));
+  $("checked").replaceChildren(...(check ? [CHECKS[check] + ". ", sessions.some(x => x.id === s.check.session) && el("button", { textContent: "Open check", onclick: () => select(s.check.session) }) || ""] : []));
   $("prs").replaceChildren(...(s.prs || []).map(p => el("div", { className: "pr" },
     el("a", { href: p.url, target: "_blank", rel: "noopener noreferrer", textContent: `#${p.number} ${p.title}` }), p.state === "DRAFT" ? " (draft) " : " ",
     el("span", { className: "attention", textContent: p.attention.join(", ") }))));
@@ -250,6 +279,7 @@ async function loadLog(id) {
   const s = sessions.find(x => x.id === id), queued = s?.queued || [];
   log.replaceChildren(...entries.map(e => {
     const auto = e.role === "user" && e.text.startsWith("[Hub update]");
+    if (e.role === "assistant") return el("div", { className: "entry assistant" }, ...formatted(e.text));
     return el("div", { className: "entry " + (auto ? "tool" : e.role), textContent: e.role === "tool" ? `${e.tool.replace("mcp__hub__", "").replaceAll("_", " ")}  ${e.text}` : auto ? e.text.split("\n")[0] : e.text });
   }), ...queued.map(text => el("div", { className: "entry user queued", textContent: text + "\n(waiting to be sent)" })));
   if (!entries.length && !queued.length && s?.role === "central")
@@ -326,17 +356,42 @@ for (const [button, path] of [["findings", "findings"], ["draft", "draft-pr"], [
 $("check").onclick = () => attempt(() => api(`/${selected}/check`, {}));
 $("interrupt").onclick = () => attempt(() => api(`/${selected}/interrupt`, {}));
 $("stop").onclick = () => attempt(() => api(`/${selected}/stop`, {}));
+$("mode").onchange = async e => { if (!await attempt(() => api(`/${selected}/mode`, { mode: e.target.value }))) e.target.blur(); render(); };
+$("remove").onclick = () => attempt(async () => { await api(`/${selected}/remove`, {}); select(central()?.id); });
+
+// Notifications, only while this page is out of sight.
+const seen = new Map();
+function news(s, before) {
+  if (s.status === "needs_you" && before.status !== "needs_you") return s.pending[0] ? ask(s.pending[0]) : "Needs you";
+  if (s.status === "error" && before.status !== "error" && s.role !== "checker") return "Failed: " + s.error;
+  if (s.check && s.check.status !== before.check && !["running", "sent"].includes(s.check.status)) return CHECKS[s.check.status];
+  if (prNotes(s) && prNotes(s) !== before.prs) return prNotes(s);
+  if (s.status === "idle" && before.status === "working" && s.kind === "hub" && s.role === "worker") return "Finished its turn";
+}
+function announce() {
+  const first = !seen.size;
+  for (const s of sessions) {
+    const before = seen.get(s.id), text = before ? news(s, before) : !first && s.status === "needs_you" && "Needs you";
+    seen.set(s.id, { status: s.status, check: s.check?.status, prs: prNotes(s) });
+    if (!text || document.hasFocus() || !("Notification" in window) || Notification.permission !== "granted") continue;
+    const n = new Notification(s.name, { body: text.slice(0, 200), tag: s.id });
+    n.onclick = () => { window.focus(); select(s.id); n.close(); };
+  }
+}
+const offerNotifications = () => { $("notify").hidden = !("Notification" in window) || Notification.permission !== "default"; };
+$("notify").onclick = async () => { await Notification.requestPermission(); offerNotifications(); };
+offerNotifications();
 $("new").onclick = () => {
   const s = sessions.find(x => x.id === selected);
-  $("folders").replaceChildren(...[...new Set(sessions.map(x => x.cwd))].map(value => el("option", { value })));
-  if (s && !$("cwd").value) $("cwd").value = s.cwd;
+  $("folders").replaceChildren(...[...new Set(sessions.filter(onBoard).map(x => x.cwd))].map(value => el("option", { value })));
+  if (s && s.role !== "central" && !$("cwd").value) $("cwd").value = s.cwd;
   $("createError").textContent = ""; $("create").showModal();
 };
 $("cancel").onclick = () => $("create").close();
 $("create").querySelector("form").onsubmit = async e => {
   e.preventDefault(); $("start").disabled = true; $("createError").textContent = "";
   try {
-    const { id } = await api("", { cwd: $("cwd").value, prompt: $("prompt").value, name: $("name").value });
+    const { id } = await api("", { cwd: $("cwd").value, prompt: $("prompt").value, name: $("name").value, mode: $("newMode").value });
     $("create").close(); $("prompt").value = $("name").value = ""; select(id);
   } catch (err) { $("createError").textContent = err.message; }
   $("start").disabled = false;

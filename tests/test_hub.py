@@ -45,6 +45,9 @@ class FakeClient:
     async def query(self, text):
         await self.inbox.put(text)
 
+    async def set_permission_mode(self, mode):
+        self.mode = mode
+
     async def receive_messages(self):
         while True:
             text = await self.inbox.get()
@@ -400,3 +403,39 @@ def test_close_only_ends_an_idle_claude_process():
         for p in (claude, other):
             p.kill()
             p.wait()
+
+
+def test_permission_mode_is_chosen_by_the_user_and_kept(tmp_path):
+    async def scenario(m):
+        s = await m.create(str(tmp_path), "hi", mode="acceptEdits")
+        assert FakeClient.made[0].options.permission_mode == "acceptEdits"
+        await m.set_mode(s.id, "auto")
+        assert FakeClient.made[0].mode == "auto"
+        await m.stop(s.id)
+        await m.set_mode(s.id, "default")
+        await m.send(s.id, "again")
+        assert FakeClient.made[1].options.permission_mode == "default"
+        for bad in ("bypassPermissions", "dontAsk", ""):
+            with pytest.raises(HubError):
+                await m.set_mode(s.id, bad)
+            with pytest.raises(HubError):
+                await m.create(str(tmp_path), "hi", mode=bad)
+        await m.set_mode(s.id, "auto")
+        assert json.loads((tmp_path / "s.json").read_text())[0]["mode"] == "auto"
+    run(tmp_path, scenario)
+
+
+def test_only_a_stopped_session_can_be_removed_with_its_checks(tmp_path):
+    async def scenario(m):
+        s = await m.create(str(tmp_path), "hi")
+        with pytest.raises(HubError, match="Stop"):
+            m.remove(s.id)
+        check = await m.create(str(tmp_path), "check")
+        check.parent = s.id
+        await m.stop(s.id)
+        with pytest.raises(HubError, match="Stop"):
+            m.remove(s.id)
+        await m.stop(check.id)
+        m.remove(s.id)
+        assert m.sessions == {} and json.loads((tmp_path / "s.json").read_text()) == []
+    run(tmp_path, scenario)

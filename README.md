@@ -23,6 +23,10 @@ python -m hub               # prints a login link for http://localhost:8100
   Sessions in your terminals appear too.
 - **Control:** start, message, interrupt, stop and resume hub sessions, answer their questions, and approve
   or decline what they ask to do.
+- **Permissions per session:** ask before edits and commands (the default), edit files without asking, or Claude
+  Code's auto mode. Only you can change this, on the page.
+- **Notifications:** with the page in the background, your browser tells you when a session needs you, fails or
+  finishes, a check ends, or a pull request needs attention. Turn them on with the button at the top.
 - **Move to hub:** terminal sessions are read-only here, though the central Claude can message them. Moving an
   idle one closes it in its terminal and continues the same conversation on the page.
 - **Check work:** a separate Claude that didn't write the code tests it against what you asked. You decide
@@ -40,6 +44,9 @@ python -m hub               # prints a login link for http://localhost:8100
   a remote branch, pushes to the main branch and merges always ask you. This catches mistakes; it can't see
   what a script does.
 - The hub only listens on this computer and always needs its login link.
+
+**Remove from board** takes a stopped session off the page. Claude Code keeps the conversation, so you can still
+resume it in a terminal with `claude --resume`.
 
 Hub sessions stop when the hub stops and resume on your next message. Claude Code skips its "do you trust this
 folder" question for them, so only start sessions in folders you trust.

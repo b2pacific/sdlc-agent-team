@@ -24,8 +24,8 @@ the code's own tests miss, and 5 correct ones.
 | Old tester and verifier agents | 10/10 | 1/5 | not compared |
 | `hub/checker.py`, Sonnet 5.6, 2 January 2027 | 10/10 | 0/5 | $2.93 |
 
-After that run the prompt was made stricter (a reproduced problem is never a pass). The correct versions were run
-again with it: 0/5 rejected, $1.00. The buggy ones were not.
+After that run the prompt was made stricter (a reproduced problem is never a pass) and all 15 cases were run
+again: 10/10 caught, 0/5 rejected, $2.73.
 
-Fifteen small cases, run once: enough to see that it works, not to compare models closely. Run it again
+Fifteen small cases, run twice: enough to see that it works, not to compare models closely. Run it again
 when the model or the prompt changes. If sessions stop leaving such bugs, remove the checker too.

@@ -25,6 +25,7 @@ model can't: seeing all sessions, the user's approval, and an independent look a
 ## Must stay true
 
 - Only the user approves. The central Claude has no approval tool and is told to say so.
+- Permission modes are chosen only on the page, and `bypassPermissions` is never offered.
 - The central Claude acts (`ACT_TOOLS`) only in a turn the user started, because session output can contain
   someone else's instructions. Comments on pull requests are never passed to it, only counts.
 - The server listens on loopback only, and every route except the page itself needs the secret.
@@ -35,7 +36,7 @@ model can't: seeing all sessions, the user's approval, and an independent look a
 
 ## Working on it
 
-- `python -m pytest tests` makes no model calls; sessions are faked (`FakeClient`, `Reporter`).
+- `python -m pytest tests` makes no model calls and runs on every pull request (Linux and macOS); sessions are faked (`FakeClient`, `Reporter`).
 - The fakes don't prove the SDK behaves. After changing `manager.py`, `central.py`, `checker.py` or `guard.py`, also
   try it with a real session, with `HUB_DATA` and `HUB_PORT` set so that it doesn't touch the user's own hub.
 - After changing the checker's prompt or model, run `eval/bug_catch/run.py` and update `eval/RESULTS.md`.
