@@ -38,6 +38,8 @@ class Session:
     name: str
     cwd: str
     created_at: float
+    role: str = "worker"             # worker | central
+    auto_updates: bool = True        # central only
     started: bool = False            # has a transcript, so it can be resumed
     status: str = "stopped"          # starting | working | idle | error | stopped
     error: str = ""
@@ -46,10 +48,12 @@ class Session:
     ready: asyncio.Event = field(default_factory=asyncio.Event)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     pending: dict[str, dict] = field(default_factory=dict)
+    queued: list[str] = field(default_factory=list)
 
     def public(self) -> dict:
         return {
-            "id": self.id, "name": self.name, "cwd": self.cwd, "kind": "hub",
+            "id": self.id, "name": self.name, "cwd": self.cwd, "kind": "hub", "role": self.role,
+            "queued": self.queued, "auto_updates": self.auto_updates,
             "status": "needs_you" if self.pending else self.status,
             "error": self.error, "started_at": int(self.created_at * 1000),
             "pending": [{k: v for k, v in p.items() if not k.startswith("_")}
@@ -75,7 +79,9 @@ class SessionManager:
                  is_open_elsewhere: Callable[[str], Awaitable[bool]],
                  client_factory=ClaudeSDKClient):
         self._store = store
-        self._on_change = on_change
+        self.on_change = on_change
+        self.central_options: Callable[[], dict] | None = None
+        self.on_turn_end: Callable[[Session], None] = lambda session: None
         self._is_open_elsewhere = is_open_elsewhere
         self._client_factory = client_factory
         self.sessions: dict[str, Session] = {}
@@ -89,9 +95,9 @@ class SessionManager:
         for row in json.loads(self._store.read_text()):
             self.sessions[row["id"]] = Session(**row)
 
-    def _save(self) -> None:
+    def save(self) -> None:
         self._store.parent.mkdir(parents=True, exist_ok=True)
-        keys = ("id", "name", "cwd", "created_at", "started")
+        keys = ("id", "name", "cwd", "created_at", "started", "role", "auto_updates")
         tmp = self._store.with_suffix(".tmp")
         tmp.write_text(json.dumps([{k: getattr(s, k) for k in keys} for s in self.sessions.values()], indent=1))
         tmp.replace(self._store)
@@ -112,7 +118,7 @@ class SessionManager:
         title = name.strip() or prompt.strip().splitlines()[0][:60]
         session = Session(id=str(uuid.uuid4()), name=title, cwd=path, created_at=time.time())
         self.sessions[session.id] = session
-        self._save()
+        self.save()
         await self.send(session.id, prompt)
         return session
 
@@ -130,10 +136,10 @@ class SessionManager:
                 session.status, session.error = "error", str(e)
                 raise HubError(f"Could not send the message: {e}") from e
             finally:
-                self._on_change()
+                self.on_change()
             if not session.started:
                 session.started = True
-                self._save()
+                self.save()
 
     async def interrupt(self, session_id: str) -> None:
         session = self.get(session_id)
@@ -147,7 +153,7 @@ class SessionManager:
             session.task.cancel()
             await asyncio.gather(session.task, return_exceptions=True)
         session.status = "stopped"
-        self._on_change()
+        self.on_change()
 
     async def shutdown(self) -> None:
         await asyncio.gather(*(self.stop(i) for i in list(self.sessions)), return_exceptions=True)
@@ -181,7 +187,7 @@ class SessionManager:
         session.ready = asyncio.Event()
         session.status, session.error = "starting", ""
         session.task = asyncio.create_task(self._run(session), name=f"hub-{session.id}")
-        self._on_change()
+        self.on_change()
         waiter = asyncio.create_task(session.ready.wait())
         try:
             await asyncio.wait({waiter, session.task}, timeout=START_TIMEOUT_SEC,
@@ -193,20 +199,25 @@ class SessionManager:
             await asyncio.gather(session.task, return_exceptions=True)
             session.status = "error"
             session.error = session.error or "Claude Code did not start in time"
-            self._on_change()
+            self.on_change()
             raise HubError(f"Could not start the session: {session.error}")
 
     async def _run(self, session: Session) -> None:
         identity = {"resume": session.id} if session.started else {"session_id": session.id}
+        if session.role == "central":
+            specific = self.central_options()
+        else:
+            specific = {
+                "system_prompt": {"type": "preset", "preset": "claude_code"},
+                "setting_sources": ["user", "project", "local"],
+            }
         options = ClaudeAgentOptions(
             cwd=session.cwd,
             cli_path=claude_path(),   # the user's version, not the one bundled with the SDK
-            system_prompt={"type": "preset", "preset": "claude_code"},
-            setting_sources=["user", "project", "local"],
             permission_mode="default",
             can_use_tool=self._permission_callback(session),
             stderr=lambda line: logger.debug("%s: %s", session.id, line),
-            **identity,
+            **identity, **specific,
         )
         try:
             async with self._client_factory(options) as client:
@@ -221,7 +232,9 @@ class SessionManager:
                     else:
                         continue
                     session.status = status
-                    self._on_change()
+                    if status == "idle":
+                        self.on_turn_end(session)
+                    self.on_change()
             session.status = "stopped"
         except asyncio.CancelledError:
             session.status = "stopped"
@@ -232,7 +245,8 @@ class SessionManager:
         finally:
             session.client = None
             session.pending.clear()
-            self._on_change()
+            self.on_turn_end(session)
+            self.on_change()
 
     def _permission_callback(self, session: Session):
         async def can_use_tool(tool: str, tool_input: dict, context):
@@ -252,11 +266,11 @@ class SessionManager:
                                    for u in rules for r in u.rules],
                 )
             session.pending[request_id] = request
-            self._on_change()
+            self.on_change()
             try:
                 return await request["_future"]
             finally:  # also when Claude Code withdraws the request
                 session.pending.pop(request_id, None)
-                self._on_change()
+                self.on_change()
 
         return can_use_tool

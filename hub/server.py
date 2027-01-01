@@ -13,6 +13,7 @@ from pydantic import BaseModel
 
 from chat.auth import check_secret, host_allowed, origin_allowed
 from hub import transcripts
+from hub.central import Central
 from hub.manager import HubError, SessionManager
 from hub.terminals import list_terminal_sessions
 
@@ -29,6 +30,10 @@ class NewSession(BaseModel):
 
 class Message(BaseModel):
     text: str
+
+
+class AutoUpdates(BaseModel):
+    on: bool
 
 
 class Answer(BaseModel):
@@ -54,6 +59,7 @@ class Board:
         self._clients: set[WebSocket] = set()
         extra = {"client_factory": client_factory} if client_factory else {}
         self.manager = SessionManager(store, self._changed.set, self._open_elsewhere, **extra)
+        self.central = Central(self.manager, store.parent, self._current_rows)
 
     async def _open_elsewhere(self, session_id: str) -> bool:
         try:
@@ -67,6 +73,12 @@ class Board:
         except Exception as e:
             # Keep the last known list, and say it is out of date.
             self._error = str(e) or type(e).__name__
+
+    async def _current_rows(self) -> list[dict]:
+        await self.refresh_terminals()
+        if self._error:
+            raise RuntimeError(f"The terminal session list is unavailable: {self._error}")
+        return (await self.snapshot())["sessions"]
 
     def _snapshot(self) -> dict:
         hub = {s.id: s.public() for s in self.manager.sessions.values()}
@@ -86,8 +98,12 @@ class Board:
     async def poll(self) -> None:
         while True:
             if self._clients:
-                await self.refresh_terminals()
-                self._changed.set()
+                try:
+                    await self.refresh_terminals()
+                    self.central.observe((await self.snapshot())["sessions"])
+                    self._changed.set()
+                except Exception:
+                    logger.exception("Could not check the sessions")
             await asyncio.sleep(POLL_SEC)
 
     async def publish(self) -> None:
@@ -127,7 +143,8 @@ def create_app(store: Path | None = None, **board_options) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         board = app.state.board = Board(store, **board_options)
-        loops = [asyncio.create_task(board.poll()), asyncio.create_task(board.publish())]
+        loops = [asyncio.create_task(board.poll()), asyncio.create_task(board.publish()),
+                 asyncio.create_task(board.central.run())]
         yield
         for task in loops:
             task.cancel()
@@ -170,7 +187,11 @@ def create_app(store: Path | None = None, **board_options) -> FastAPI:
 
     @app.post("/api/sessions/{session_id}/messages", dependencies=auth)
     async def send(session_id: str, req: Message):
-        await manager().send(session_id, req.text)
+        central = app.state.board.central
+        if session_id == central.session.id:
+            central.ask(req.text)
+        else:
+            await manager().send(session_id, req.text)
         return {"ok": True}
 
     @app.post("/api/sessions/{session_id}/requests/{request_id}", dependencies=auth)
@@ -186,6 +207,11 @@ def create_app(store: Path | None = None, **board_options) -> FastAPI:
     @app.post("/api/sessions/{session_id}/stop", dependencies=auth)
     async def stop(session_id: str):
         await manager().stop(session_id)
+        return {"ok": True}
+
+    @app.post("/api/auto-updates", dependencies=auth)
+    async def auto_updates(req: AutoUpdates):
+        app.state.board.central.set_auto_updates(req.on)
         return {"ok": True}
 
     @app.websocket("/ws")

@@ -44,7 +44,7 @@ async def list_terminal_sessions() -> list[dict]:
             "cwd": r.get("cwd") or "",
             # Any state we don't know is one where the session is not simply running.
             "status": _STATUS.get(r.get("status"), "needs_you" if r.get("status") else "idle"),
-            "kind": r.get("kind") or "interactive",
+            "kind": "terminal",
             "started_at": r.get("startedAt"),
         }
         for r in rows if r.get("sessionId")

@@ -13,6 +13,7 @@ from starlette.websockets import WebSocketDisconnect
 
 from chat.auth import chat_secret
 from hub import transcripts
+from hub.central import Central
 from hub.manager import HubError, SessionManager
 from hub.server import create_app
 
@@ -216,10 +217,99 @@ def test_access_control(app_client):
 def test_board_lists_terminals_and_reports_failures(app_client):
     url = f"/ws?token={chat_secret()}"
     with app_client.websocket_connect(url, headers={"Host": "localhost"}) as ws:
-        assert [s["id"] for s in ws.receive_json()["sessions"]] == ["t1"]
+        assert [s["id"] for s in ws.receive_json()["sessions"] if s.get("role") != "central"] == ["t1"]
     app_client.state["fail"] = True
     with app_client.websocket_connect(url, headers={"Host": "localhost"}) as ws:
         board = ws.receive_json()
-        assert board["error"] == "claude is missing" and [s["id"] for s in board["sessions"]] == ["t1"]
+        assert board["error"] == "claude is missing" and "t1" in [s["id"] for s in board["sessions"]]
     answer = app_client.post("/api/sessions/t1/messages", json={"text": "hi"}, headers={"Authorization": f"Bearer {chat_secret()}"})
     assert answer.status_code == 409
+
+
+# -- central Claude ---------------------------------------------------------
+
+def run_central(tmp_path, scenario, monkeypatch, rows=()):
+    monkeypatch.setattr("hub.central.UPDATE_DELAY_SEC", 0)
+
+    async def wrapped(manager):
+        async def current_rows():
+            return list(rows)
+        central = Central(manager, tmp_path / "home", current_rows)
+        pump = asyncio.create_task(central.run())
+        try:
+            await scenario(manager, central)
+        finally:
+            pump.cancel()
+    run(tmp_path, wrapped)
+
+
+def row(status, **extra):
+    return {"id": "t1", "name": "Term", "kind": "interactive", "cwd": "/x", "status": status, "last_text": "All done", **extra}
+
+
+async def decision(central, tool):
+    return (await central._gate({"tool_name": tool}, None, None))["hookSpecificOutput"]["permissionDecision"]
+
+
+def test_central_acts_only_in_the_users_turn(tmp_path, monkeypatch):
+    async def scenario(m, c):
+        seen = []
+
+        async def slow_send(sid, text):
+            c.session.status = "working"
+            seen.append((text.split("\n")[0], await decision(c, "mcp__hub__start_session"), await decision(c, "SendMessage"),
+                         await decision(c, "mcp__hub__list_sessions"), await decision(c, "Bash")))
+            c.session.started, c.session.status = True, "idle"
+            m.on_turn_end(c.session)
+        monkeypatch.setattr(m, "send", slow_send)
+        c.observe([row("working")])
+        c.observe([row("idle")])
+        await asyncio.sleep(0.05)
+        assert not seen, "no model turn before the user has used the chat"
+        c.ask("Start something")
+        await until(lambda: len(seen) == 2)
+        assert seen == [("Start something", "allow", "allow", "allow", "deny"),
+                        ("[Hub update] 1 session(s) changed", "deny", "deny", "allow", "deny")]
+        assert await decision(c, "SendMessage") == "deny", "a message from another session is not the user"
+    run_central(tmp_path, scenario, monkeypatch)
+
+
+def test_central_sends_one_message_at_a_time(tmp_path, monkeypatch):
+    async def scenario(m, c):
+        c.ask("ask Bash")
+        await until(lambda: c.session.pending)
+        c.ask("second")
+        await asyncio.sleep(0.05)
+        assert c.session.queued == ["second"] and FakeClient.made[0].inbox.empty()
+        m.answer(c.session.id, next(iter(c.session.pending)), "deny")
+        await until(lambda: not c.session.queued and c.session.status == "idle")
+    run_central(tmp_path, scenario, monkeypatch)
+
+
+def test_updates_are_dropped_when_stale_or_turned_off(tmp_path, monkeypatch):
+    async def scenario(m, c):
+        for status in ("working", "idle", "working"):
+            c.observe([row(status)])
+        assert not c._events
+        c.set_auto_updates(False)
+        c.observe([row("idle")])
+        assert not c._events
+        c.set_auto_updates(True)
+        c.observe([row("working")])
+        c.observe([row("needs_you", pending=[{"type": "permission", "tool": "Bash", "input": {"command": "git push"}}])])
+        assert "git push" in c._events["t1"][1]
+    run_central(tmp_path, scenario, monkeypatch)
+
+
+def test_central_survives_a_restart(tmp_path, monkeypatch):
+    ids = []
+
+    async def scenario(m, c):
+        ids.append(c.session.id)
+        c.set_auto_updates(False)
+
+    async def again(m, c):
+        assert c.session.id == ids[0] and not c.session.auto_updates
+        assert [s.role for s in m.sessions.values()] == ["central"]
+    run_central(tmp_path, scenario, monkeypatch)
+    run_central(tmp_path, again, monkeypatch)

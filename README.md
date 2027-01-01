@@ -67,6 +67,10 @@ One page that shows every Claude Code session on your computer and controls the 
 python -m hub               # prints a login link for http://localhost:8100
 ```
 
+- **Central Claude:** one chat that reports on every session, suggests what to do next, and starts
+  or messages sessions when you ask. It also tells you when a session finishes, fails or needs
+  you; those automatic updates use your Claude quota and can be turned off in the chat. It can't
+  approve anything, and it can't start or message sessions while reacting to an update.
 - **See everything:** each session's project, branch, status and latest reply, grouped by what
   needs you first. Sessions in your terminals appear too.
 - **Control hub sessions:** start, message, interrupt, stop and resume them, answer their
@@ -74,7 +78,8 @@ python -m hub               # prints a login link for http://localhost:8100
 - **You decide:** Claude Code applies your usual permission settings, and anything it would ask
   about waits for your click. "Allow for this session" is never saved to your settings.
 
-Terminal sessions are read-only here: reply to them and approve their requests in their terminal.
+Terminal sessions are read-only here, though the central Claude can message them. Approve their
+requests in their own terminal.
 Hub sessions stop when the hub stops and resume on your next message. The hub only listens on
 this computer. Settings: `HUB_PORT` (default 8100) and `HUB_STORE` (default `hub_data/sessions.json`).
 
