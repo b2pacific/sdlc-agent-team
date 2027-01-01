@@ -1,23 +1,7 @@
-"""Task examples from CLAUDE.md must get past the router's own requirements check.
-The model's answers are the real ones that used to be rejected."""
-import json
-
+"""Which names in a task count as code files."""
 import pytest
 
 import orchestrator.router as router
-
-
-@pytest.mark.parametrize("description,pipeline,requires", [
-    ("Give me my morning briefing", "briefing", ["gmail", "calendar", "internal_state_read"]),
-    ("Add this to my knowledge base: https://docs.python.org/3/", "knowledge_ingest",
-     ["external_read", "knowledge_rw"]),
-    ("Ingest file:/Users/me/notes/project-ideas.md", "knowledge_ingest",
-     ["workspace_read", "knowledge_rw"]),
-])
-def test_documented_tasks_route(monkeypatch, description, pipeline, requires):
-    monkeypatch.setattr(router, "call_llm", lambda *a, **k: json.dumps(
-        {"pipeline_type": pipeline, "requires": requires, "reasoning": ""}))
-    assert router.route_task({"task_id": "t", "description": description}).pipeline_type == pipeline
 
 
 @pytest.mark.parametrize("text,code", [

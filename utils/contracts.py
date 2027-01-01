@@ -19,7 +19,6 @@ AGENT_ALLOWED_CONTEXT: dict[str, set[str]] = {
     "research":   set(),
     "memory":     set(),
     "reflection": set(),
-    "scheduler":  set(),
     # Review-deep pipeline: evidence_collector receives prior review + evidence
     # on re-runs (chat.escalate_review) — injected by _evidence_collector_inputs.
     "evidence_collector":  {"prior_review", "prior_evidence"},
@@ -31,7 +30,7 @@ def _build_expected_output_map():
     # Imported here to avoid circular imports at module load time.
     from utils.result_types import (
         SpecResult, ReviewResult, QAResult, ResearchResult,
-        MemoryStoreResult, ReflectionResult, ScheduleResult, CodingResult,
+        MemoryStoreResult, ReflectionResult, CodingResult,
     )
     return {
         "pm":         SpecResult,
@@ -41,7 +40,6 @@ def _build_expected_output_map():
         "research":   ResearchResult,
         "memory":     MemoryStoreResult,
         "reflection": ReflectionResult,
-        "scheduler":  ScheduleResult,
     }
 
 

@@ -11,7 +11,6 @@ Each agent registers itself with an AgentRegistration that contains:
 - format_for_chat  : (result) -> human-readable string (optional)
 
 All existing SDLC agents are registered at module import time.
-New agents (productivity, content, etc.) call registry.register() in their own modules.
 """
 import json
 from dataclasses import dataclass, field
@@ -21,10 +20,9 @@ from config import MAX_REPLAN_ATTEMPTS
 from utils.result_types import (
     SpecResult, ReviewResult,
     QAResult, ResearchResult, ResearchEvidenceBundle, TestDesignResult,
-    BriefingResult, KnowledgeIngestResult, KnowledgeQueryResult,
     ReviewPlan, ReviewPlanStep, EvidenceBundle, CodingResult,
     VerificationResult,
-    DeliveryResult, ContextBundle, DecompositionResult, MonitorCheckResult,
+    DeliveryResult, ContextBundle, DecompositionResult,
 )
 
 
@@ -552,169 +550,6 @@ registry.register(AgentRegistration(
     is_failure=lambda result: not isinstance(result, ReviewResult),
     research_eligible=False,
 ))
-
-
-# ---------------------------------------------------------------------------
-# Phase 3 — Productivity
-# ---------------------------------------------------------------------------
-
-def _register_productivity():
-    from utils.result_types import ProductivityResult
-
-    registry.register(AgentRegistration(
-        name="productivity",
-        output_type=ProductivityResult,
-        status_label="managing_productivity",
-        resolve_inputs=lambda task, outputs, db=None: {"task": task},
-        is_failure=lambda result: False,
-        research_eligible=False,
-    ))
-
-
-_register_productivity()
-
-
-# ---------------------------------------------------------------------------
-# Phase 4 — Content Creator
-# ---------------------------------------------------------------------------
-
-def _register_content():
-    from utils.result_types import ContentResult
-
-    registry.register(AgentRegistration(
-        name="content",
-        output_type=ContentResult,
-        status_label="creating_content",
-        resolve_inputs=lambda task, outputs, db=None: {"task": task},
-        is_failure=lambda result: False,
-        research_eligible=False,
-    ))
-
-
-_register_content()
-
-
-# ---------------------------------------------------------------------------
-# Phase 6 — Synthesis, Knowledge, Monitor
-# ---------------------------------------------------------------------------
-
-def _register_phase6():
-    registry.register(AgentRegistration(
-        name="synthesis",
-        output_type=BriefingResult,
-        status_label="briefing",
-        resolve_inputs=lambda task, outputs, db=None: {"task": task},
-        is_failure=lambda result: False,
-        research_eligible=False,
-    ))
-
-    registry.register(AgentRegistration(
-        name="monitor",
-        output_type=MonitorCheckResult,
-        status_label="registering_monitor",
-        resolve_inputs=lambda task, outputs, db=None: {
-            "action": "register_from_text",
-            "text": task.get("description", ""),
-            "monitor_id": f"mon-{task['task_id']}",
-        },
-        is_failure=lambda result: not isinstance(result, MonitorCheckResult),
-        research_eligible=False,
-    ))
-
-    registry.register(AgentRegistration(
-        name="knowledge_ingest",
-        output_type=KnowledgeIngestResult,
-        status_label="knowledge_ingesting",
-        resolve_inputs=lambda task, outputs, db=None: {
-            "action": "ingest",
-            # Parse source info from description: "ingest file:/path/to/doc" or "ingest url:https://..."
-            **_parse_knowledge_task(task, "ingest"),
-        },
-        is_failure=lambda result: isinstance(result, KnowledgeIngestResult) and not result.success,
-        research_eligible=False,
-    ))
-
-    registry.register(AgentRegistration(
-        name="knowledge_query",
-        output_type=KnowledgeQueryResult,
-        status_label="knowledge_querying",
-        resolve_inputs=lambda task, outputs, db=None: {
-            "action": "query",
-            "query_text": task.get("description", ""),
-        },
-        is_failure=lambda result: False,
-        research_eligible=False,
-    ))
-
-
-def _clean_url(url: str) -> str:
-    """Drop the punctuation of the sentence around a URL."""
-    url = url.rstrip(".,;:!?\"'>")
-    return url[:-1] if url.endswith(")") and "(" not in url else url
-
-
-def _file_path(text: str) -> str:
-    """The path at the start of *text*, which may contain spaces.
-
-    Takes the longest start that is an existing file, so words after the path are
-    ignored. Without one, it is the first word, for the "not found" message."""
-    import os
-    import re
-    if text.startswith("//"):       # file:///home/me/a.md
-        text = text[2:]
-    text = re.sub(r"^/(?=[A-Za-z]:[\\/])", "", text)    # file:///C:/me/a.md
-    ends = [len(text)] + [m.start() for m in re.finditer(r"\s", text)][::-1]
-    for end in ends:
-        path = os.path.expanduser(text[:end].strip().strip("'\"").rstrip(",;"))
-        for candidate in (path, path.rstrip(".!?'\"")):
-            if os.path.isfile(candidate):
-                return os.path.normpath(candidate)
-    return os.path.expanduser(text.split()[0].strip("'\"").rstrip(",;"))
-
-
-def _parse_knowledge_task(task: dict, action: str) -> dict:
-    """
-    Extract source_type and source_path from the task description.
-
-    Supports:
-      - "ingest url:https://..."
-      - "ingest file:/absolute/path/to/doc.pdf"
-      - "Add this to my knowledge base: https://..."  (URL auto-detected)
-      - "Remember this: /path/to/file.txt"
-    """
-    import re
-    description = task.get("description", "")
-
-    # Explicit url: prefix
-    m = re.search(r"\burl:\s*(https?://\S+)", description, re.IGNORECASE)
-    if m:
-        return {"source_type": "url", "source_path": _clean_url(m.group(1))}
-
-    # Explicit file: prefix
-    m = re.search(r"\bfile:\s*(\S.*)", description, re.IGNORECASE)
-    if m:
-        return {"source_type": "file", "source_path": _file_path(m.group(1))}
-
-    # Auto-detect bare URL
-    m = re.search(r"(https?://\S+)", description)
-    if m:
-        return {"source_type": "url", "source_path": _clean_url(m.group(1))}
-
-    # Auto-detect file path (absolute, ~ or Windows drive)
-    m = re.search(r"(?:^|(?<=[\s'\"]))((?:[~/]|[A-Za-z]:[\\/])[^\s,;]*.*\.\w+.*)", description)
-    if m:
-        return {"source_type": "file", "source_path": _file_path(m.group(1))}
-
-    # Fallback: treat entire description as a text note to be stored as a temp file
-    import os, tempfile, uuid
-    from config import KNOWLEDGE_DIR
-    note_path = os.path.join(KNOWLEDGE_DIR, f"note-{uuid.uuid4().hex[:8]}.txt")
-    with open(note_path, "w", encoding="utf-8") as f:
-        f.write(description)
-    return {"source_type": "file", "source_path": note_path}
-
-
-_register_phase6()
 
 
 # ---------------------------------------------------------------------------

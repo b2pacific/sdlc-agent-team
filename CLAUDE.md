@@ -22,13 +22,7 @@ When a task is picked up, the router LLM classifies it and selects a pipeline te
 | `test_design` | TestDesigner | List test cases for existing code without executing them |
 | `plan_and_build` | Coding | Quick prototypes, no review/test |
 | `build_and_test` | Coding → QA → Verifier → (Deliver, opt-in) | Code + tests + acceptance verification, no formal review |
-| `productivity` | Productivity | Email and calendar management |
-| `content_create` | Content | Draft or publish social content |
 | `curate` | Research | Fetch and summarise RSS feeds / URLs |
-| `briefing` | Synthesis | Personal daily briefing across all sources |
-| `knowledge_ingest` | Knowledge | Ingest a document/URL into the second brain |
-| `knowledge_query` | Knowledge | Query the second brain with semantic search |
-| `monitor` | Monitor | Register a monitor from a plain request ("Monitor acme/api for new issues") |
 | `decompose` | Decomposer → (parts run as their own tasks) → Coding → QA → Verifier → (Deliver, opt-in) | Split one large, multi-part task into a dependency DAG of sub-tasks (opt-in; `DECOMPOSITION_ENABLED`) |
 
 Falls back to `full_sdlc` if the router LLM call fails.
@@ -47,7 +41,7 @@ Dependencies are satisfied only by a **successful** terminal status (`qa_passed`
 
 Crash recovery resumes, not restarts: the executor records `checkpoint_stage` at every stage start, and `db.reset_stale_tasks` turns it into `resume_from` for resumable stages (`coding`, `reviewer`, `test_designer`, `verifier`; `qa` steps back to `test_designer` in pipelines that have one). The orphan sweep only resets tasks that are **not** owned by a live worker thread; slow-but-alive tasks are left alone (wedged stages are bounded by `STAGE_WALLCLOCK_BUDGET_SEC`).
 
-Per-stage statuses: `decomposing`, `scouting_context`, `spec_generation`, `coding`, `reviewing`, `designing_tests`, `qa_running`, `verifying`, `debugging`, `researching`, `briefing`, `knowledge_ingesting`, `knowledge_querying`, `registering_monitor`.
+Per-stage statuses: `decomposing`, `scouting_context`, `spec_generation`, `coding`, `reviewing`, `designing_tests`, `qa_running`, `verifying`, `debugging`, `researching`.
 
 `needs_input` is a **paused** status (not terminal, not in-progress): crash recovery (`reset_stale_tasks`) leaves it alone and dependents keep waiting until it resumes. It is set when a stage exhausts its retry budget and the team escalates for human input (see **Self-Reliability**). Answering re-queues the task (`resume_from` set) and it resumes from the stuck stage rather than re-running from scratch.
 
@@ -66,16 +60,10 @@ A task can pin its routing by including a `Pipeline type: <name>` line anywhere 
 | QA/SDET | `agents/qa/agent.py` | LLM-powered: writes and runs tests. In the build pipelines it designs them itself: it checks the coding agent's tests against the task and adds only what they leave unproven (`QA_GAPS_PROMPT`). In `qa_only` it implements TestDesigner's cases (`QA_SYSTEM_PROMPT`). Reports passed cases as a list of ids and details only for the rest; `full_results` fills in one record per case, and a case QA doesn't mention counts as skipped, never passed. Gets the spec (acceptance criteria + edge cases): a test whose expectation contradicts the spec is fixed, not reported as a code bug; failures QA marks as wrong tests (with a spec quote) don't send the code back |
 | Verifier | `agents/verifier/agent.py` | LLM-powered (gap 5): when the pipeline has no PM spec (`build_and_test`, `plan_and_build`) it derives acceptance criteria from the task description in the same call, so it never silently passes through; maps each acceptance criterion — and each spec edge case, checked as an `Edge case: …` criterion — → satisfying test/code (traceability), and generates + runs **independent** oracle tests against the real implementation, only where no existing test proves the requirement. `unmet` verdict loops back to `coding` (`VERIFIER_MAX_RETRIES`), then escalates. Runs after QA in `full_sdlc`/`build_and_test` |
 | Delivery | `agents/delivery/agent.py` | Phase 3, opt-in per task: pushes the agent branch, opens a **draft** PR (task, commits, QA/verifier results, autonomous decisions), waits for CI; a CI failure loops back to coding with the failing logs (no workspace wipe), bounded by `DELIVERY_MAX_CI_FIXES`. Never merges, never force-pushes, never pushes the default branch. The only stage that uses credentials, via fixed trusted commands |
-| SelfMonitor | `agents/self_monitor/agent.py` | Watches the team's own vital signs (gap 2): rolling success rate, stuck-task count, escalation backlog. Fires `monitor_alerts` (reusing the external monitor's alert table + WebSocket push) on threshold trips, deduped by `[kind]` prefix. Runs on a periodic orchestrator sweep (`SELF_MONITOR_INTERVAL`) |
+| SelfMonitor | `agents/self_monitor/agent.py` | Watches the team's own vital signs (gap 2): rolling success rate, stuck-task count, escalation backlog. Fires `monitor_alerts` (pushed to open chat pages) on threshold trips, deduped by `[kind]` prefix. Runs on a periodic orchestrator sweep (`SELF_MONITOR_INTERVAL`) |
 | Research | `agents/research/agent.py` | LLM-powered: answers queries with insights, sources, and summaries; cached in DB |
-| Productivity | `agents/productivity/agent.py` | Tool-calling agent: reads/sends Gmail, manages Google Calendar; write actions require approval |
-| Content | `agents/content/agent.py` | Drafts and publishes social content (Twitter, LinkedIn, Medium); reads style guide + memories |
-| Scheduler | `agents/scheduler/agent.py` | Creates and triggers time-based or recurring tasks (cron, interval, once) |
 | Memory | `agents/memory/agent.py` | Stores and queries semantic/episodic learnings extracted from completed task pipelines |
 | Reflection | `agents/reflection/agent.py` | Periodically analyses task outcomes for patterns, failures, and improvement suggestions |
-| Synthesis | `agents/synthesis/agent.py` | Aggregates tasks, memory, calendar, email, and monitor alerts into a structured daily briefing |
-| Knowledge | `agents/knowledge/agent.py` | Second brain: ingests text/PDF/URL documents, chunks and embeds them, answers queries via cosine similarity RAG |
-| Monitor | `agents/monitor/agent.py` | Watches external sources (GitHub repos, RSS feeds, URLs, issues) and fires alerts only when state changes |
 | EvidenceCollector | `agents/evidence_collector/agent.py` | Stage 1 of `review_deep`: reactive `run_with_tools` loop — reasons and collects evidence in one pass, adapts when tool calls fail (old version not in cache → falls back to git clone or fetches release notes). Captures every tool call as an Evidence record; outputs a compact JSON summary (review_type, scope, questions_to_answer). |
 | ReviewSynthesizer | `agents/review_synthesizer/agent.py` | Stage 2 of `review_deep`: synthesizes a ReviewResult from the EvidenceBundle. Uses `run_with_tools` so it can read workspace files, run grep/go list, and call dependency resolver tools during reasoning to ground every critical/major finding in inspected evidence. |
 | ContextScout | `agents/context_scout/agent.py` | Opt-in pre-flight (WS-D): a bounded reactive `run_with_tools` loop that gathers the repos/files/docs a task needs (`web_search` → `locate_repo`/`clone_if_missing` → `read_local_file`/GitHub) before the pipeline commits. Emits a `ContextBundle` (injected into pm/coding prompts via `utils/context_recall.py`) and sets `workspace_path` when it confidently locates one target repo. Never blocks — degrades to an empty bundle on failure. |
@@ -100,14 +88,8 @@ Agents have restricted read/write/trigger permissions (`utils/capabilities.py`).
 | QA | workspace, plans, test_designs, local files | workspace (test files), qa_reports | yes |
 | Verifier | tasks, workspace, plans, qa_reports, memories | workspace | yes |
 | Research | external, local files | artifacts, local_files_write | no |
-| Productivity | tasks, external | productivity_results | no (Gmail + Calendar APIs) |
-| Content | tasks, external, memories | workspace, content_results | no (Twitter, LinkedIn, Medium APIs) |
-| Scheduler | tasks, schedules | tasks, schedules | no |
 | Memory | tasks, memories | memories | no |
 | Reflection | tasks, builds, reviews, qa_reports, debug_reports, memories | memories | no |
-| Synthesis | tasks, memories, productivity_results, monitor_alerts, knowledge | briefings | no |
-| Knowledge | external | knowledge | no |
-| Monitor | external | monitors, monitor_alerts | no |
 
 ### Pipeline Execution
 
@@ -129,7 +111,6 @@ When a stage runs out of retries the task escalates to `needs_input` (see **Self
 tasks/              # Input: task JSON files dropped by external callers (ingested via db.task_exists check, not moved)
 workspace/          # Per-task working directories where code is built and tested
 outputs/            # Pipeline results written as JSON on completion
-knowledge/          # Drop personal documents here for ingestion (txt, md, pdf)
 db/                 # Database schema and manager
 orchestrator/       # Orchestrator, router, pipeline executor, and validator
 agents/             # One subdirectory per agent
@@ -140,8 +121,8 @@ utils/              # Shared utilities (workspace reader, risk checker + approva
 
 ```bash
 export OPENAI_API_KEY=sk-...
-export SMART_MODEL=gpt-4o      # optional: reasoning agents (PM, Coding, Reviewer, TestDesigner, Synthesis, Reflection, Chat). Defaults to MODEL or gpt-5.4-mini.
-export FAST_MODEL=gpt-4o-mini  # optional: mechanical agents (QA, Content, Productivity, Memory, Knowledge, Monitor, Research, Router). Defaults to gpt-5.4-mini.
+export SMART_MODEL=gpt-4o      # optional: reasoning agents (PM, Coding, Reviewer, TestDesigner, Reflection, Chat). Defaults to MODEL or gpt-5.4-mini.
+export FAST_MODEL=gpt-4o-mini  # optional: mechanical agents (QA, Memory, Research, Router). Defaults to gpt-5.4-mini.
 export ROUTER_MODEL=gpt-4o     # optional: pipeline router specifically. Defaults to FAST_MODEL.
 export GITHUB_TOKEN=ghp_...    # required for git push, gh pr create, and tool calls to GitHub
 export GITHUB_USERNAME=myuser  # required for fork-and-PR workflow on external repos
@@ -184,16 +165,6 @@ To declare dependencies:
 }
 ```
 
-To run a task on a schedule, add `schedule`. `cron` uses the usual rules (Sunday is 0 or 7) in the computer's local time; `run_at` is an ISO time, local unless it names a timezone. `workspace_path` and `deliver` apply to every run. Deleting a schedule is final even if its file stays in `tasks/`; to bring it back, use a new `task_id`.
-
-```json
-{
-  "task_id": "weekday-briefing",
-  "description": "Give me my morning briefing",
-  "schedule": {"type": "recurring", "cron": "0 9 * * 1-5"}
-}
-```
-
 A file that can't be used is skipped with a warning, once until it is edited. A task whose dependencies don't exist yet waits for them.
 
 The orchestrator ingests task files automatically, routes them to the appropriate pipeline, and writes results to `outputs/{task_id}.json`.
@@ -217,8 +188,8 @@ These step types come from the old Planner/Builder plan format. The Coding agent
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `OPENAI_API_KEY` | `$OPENAI_API_KEY` env | OpenAI API key |
-| `SMART_MODEL` | `$MODEL` or `gpt-5.4-mini` | Model for reasoning/judgment agents (PM, Coding, Reviewer, TestDesigner, Synthesis, Reflection, Chat) |
-| `FAST_MODEL` | `gpt-5.4-mini` | Model for mechanical/structured agents (QA, Content, Productivity, Memory, Knowledge, Monitor, Research, Router) |
+| `SMART_MODEL` | `$MODEL` or `gpt-5.4-mini` | Model for reasoning/judgment agents (PM, Coding, Reviewer, TestDesigner, Reflection, Chat) |
+| `FAST_MODEL` | `gpt-5.4-mini` | Model for mechanical/structured agents (QA, Memory, Research, Router) |
 | `MODEL` | _(deprecated)_ | Backward-compatible alias for `SMART_MODEL`. New code should set `SMART_MODEL` and `FAST_MODEL` directly |
 | `ROUTER_MODEL` | `$FAST_MODEL` | Pipeline router model — can be pinned cheaper than the rest of the FAST tier |
 | `AGENT_MODEL_OVERRIDES` | `{}` | Per-agent escape hatch (Python dict in `config.py`); maps agent name → model string. Bypasses the tier default |
@@ -283,12 +254,6 @@ These step types come from the old Planner/Builder plan format. The Coding agent
 | `USAGE_LIMIT_FALLBACK_PAUSE_MIN` | `30` | Pause length when a usage-limit message has no parseable reset time |
 | `NOTIFY_DESKTOP` | `true` | macOS desktop notification when a task needs a human |
 | `APPROVAL_FAIL_FAST_UNATTENDED` | `true` | When an approval needs a human but none is reachable (no chat UI connected), deny immediately (`no_approver`) instead of blocking the stage for `APPROVAL_TIMEOUT_SECONDS` |
-| `KNOWLEDGE_CHUNK_SIZE` | `800` | Words per knowledge chunk |
-| `KNOWLEDGE_CHUNK_OVERLAP` | `100` | Overlapping words between adjacent chunks |
-| `KNOWLEDGE_TOP_K` | `5` | Number of chunks returned per knowledge query |
-| `KNOWLEDGE_EMBEDDING_MODEL` | `text-embedding-3-small` | OpenAI embedding model used by the knowledge agent |
-| `MONITOR_CHECK_INTERVAL` | `300` | Seconds between monitor sweep runs in the orchestrator loop |
-| `BRIEFING_LOOKBACK_HOURS` | `24` | Hours of task history included in a daily briefing |
 
 ## Benchmark vs Claude Code (`eval/bench_vs_claude_code.py`)
 
@@ -406,7 +371,7 @@ Agents run shell commands on the host, so every agent-chosen command is constrai
 |------|---------|
 | `main.py` | Entry point — initialises DB, creates directories, starts the orchestrator |
 | `config.py` | Directory paths and runtime constants |
-| `orchestrator/orchestrator.py` | Central coordinator — routes tasks, runs monitor checks, delegates to pipeline executor |
+| `orchestrator/orchestrator.py` | Central coordinator — routes tasks, delegates to pipeline executor |
 | `orchestrator/router.py` | LLM-powered router — classifies tasks and selects pipeline templates |
 | `orchestrator/agent_registry.py` | Agent registration (output types, input resolvers, failure checks) |
 | `orchestrator/pipeline_executor.py` | Dynamic pipeline runner — walks stages, resolves inputs, handles retries/loops, writes output |
@@ -418,7 +383,6 @@ Agents run shell commands on the host, so every agent-chosen command is constrai
 | `utils/llm_pricing.py` | Token prices, to estimate calls that died before reporting their cost |
 | `utils/tool_runner.py` | Tool definitions + execution: GitHub, URL, RSS, YouTube. `fetch_url` returns readable text in parts of 20,000 characters |
 | `utils/html_text.py` | HTML page → readable text and links (standard library only) |
-| `utils/cron.py` | Cron expressions, in local time |
 | `utils/capabilities.py` | Capability matrix for all agents |
 | `utils/contracts.py` | `filter_context()` — strips context keys agents are not permitted to receive |
 | `utils/sandbox.py` | OS command sandbox (Seatbelt profile, env redirection, process-group timeout) |
@@ -454,13 +418,6 @@ Agents run shell commands on the host, so every agent-chosen command is constrai
 | `utils/tool_groups.py` | Tool→capability groups incl. `web_read` (adds `web_search`) and `repo_discovery` |
 | `orchestrator/failure_classifier.py` | Per-exception retry strategy (abort / backoff / retry-once) |
 | `orchestrator/failure_predicates.py` | Stage-failure policy predicates (incl. `verifier_unmet`) |
-| `agents/synthesis/agent.py` | Synthesis agent — aggregates all sources into a daily briefing |
-| `agents/synthesis/llm.py` | LLM prompt for structured briefing generation |
-| `agents/knowledge/agent.py` | Knowledge agent — ingest, query, delete personal documents |
-| `agents/knowledge/chunker.py` | Word-window text chunker with configurable overlap |
-| `agents/knowledge/embedder.py` | OpenAI embeddings API wrapper with batching + cosine similarity |
-| `agents/knowledge/llm.py` | RAG answer generation from retrieved chunks |
-| `agents/monitor/agent.py` | Monitor agent — conditional external signal monitoring with state diffing |
 | `chat/server.py` | FastAPI + WebSocket server; `notify_monitor_alert()` pushes alerts to clients |
 
 ## Error Recovery
@@ -480,7 +437,7 @@ Four capabilities let the team improve itself, watch its own health, verify it b
 The Reflection → Memory relevance loop already existed (`orchestrator._post_pipeline` boosts/decays `relevance_score` by task outcome), but the core agents never *retrieved* memories, so it was starved of data. `memory_recall.recall(task, agent, db)` runs in the PM/coding/test_designer/verifier input resolvers: it pulls the top-`MEMORY_RECALL_TOP_K` relevant memories, logs the access (feeding the relevance loop), and stashes them on the task dict. Each memory records its project (`memories.repo`, from `project_of`: `owner/name` on GitHub, else the folder, `""` for tasks without a repository); a task only sees memories of its own project and those that apply everywhere (`NULL`: older ones, and reflection findings that span projects). Prompt builders render them via `format_recall_block(task)` — mirroring `format_steering_block`, so no `run()` signatures changed.
 
 ### 2. Self-monitoring (`agents/self_monitor/agent.py`)
-A periodic orchestrator sweep (`SELF_MONITOR_INTERVAL`) scores vital signs — rolling success rate over the last `SELF_MONITOR_WINDOW` terminal tasks, stuck-task count (reuses `get_orphaned_tasks`), escalation backlog (`needs_input` count) — and fires `monitor_alerts` against a reserved `__self__` monitor row (created by `db.ensure_system_monitor()`, `enabled=0` so the external sweep skips it). Alerts reuse the external monitor's WebSocket push + briefing surfacing and dedupe on a `[kind]` content prefix (`db.has_open_self_alert`).
+A periodic orchestrator sweep (`SELF_MONITOR_INTERVAL`) scores vital signs — rolling success rate over the last `SELF_MONITOR_WINDOW` terminal tasks, stuck-task count (reuses `get_orphaned_tasks`), escalation backlog (`needs_input` count) — and fires `monitor_alerts` against a reserved `__self__` monitor row (created by `db.ensure_system_monitor()`, `enabled=0`). Alerts are pushed to open chat pages and dedupe on a `[kind]` content prefix (`db.has_open_self_alert`).
 
 ### 3. Verifier + independent oracle (`agents/verifier/agent.py`)
 Runs after QA in `full_sdlc`/`build_and_test`. Traceability maps each acceptance criterion → satisfying test/code; the independent oracle **generates and runs** fresh property/golden tests against the real implementation (only where no existing test proves the criterion; the model answers by criterion number and writes shared Python setup once, and `agents/verifier/llm.py:_expand` builds the full files, each run on its own), breaking the LLM-checks-LLM circularity. When an oracle fails but the verifier's own review found the criterion met, `recheck_tests` judges it against the task description, without seeing the code: a wrong test is corrected and re-run, or dropped; anything else stays a failure. Verdict `unmet` (a criterion unmet OR an executed oracle failed) is routed back to `coding` by the `verifier_unmet` predicate up to `VERIFIER_MAX_RETRIES`, then escalates. DB-backed inputs (spec from `tasks.spec_json`, QA from the latest report) so an escalation resume starting at `verifier` needs no rehydration.
@@ -540,63 +497,13 @@ A subscription usage limit ("You've hit your 5-hour limit · resets 11pm …") a
 | `audit_log` | Capability use and violation log |
 | `memories` | Semantic/episodic learnings extracted from completed pipelines |
 | `memory_summaries` | Legacy, unused (summarization was removed: it deleted the memories it summarized) |
-| `scheduled_tasks` | Cron/interval/once schedules with task templates |
 | `risk_rules` | Approval-gate patterns for dangerous commands |
 | `workspace_files` | Tracks pre-existing vs. agent-created files per task |
 | `conversations` | Chat message history (session-based) |
 | `approvals` | Pending human approval requests with payloads |
-| `user_feeds` | RSS feed subscriptions |
-| `agent_results` | Generic JSON results for productivity, content, synthesis, knowledge |
-| `briefings` | Generated daily briefings (sections + summary) |
-| `knowledge_documents` | Ingested documents with source info and content hash (dedup) |
-| `knowledge_chunks` | Chunked text with OpenAI embedding vectors for similarity search |
-| `monitors` | Registered proactive monitors with state snapshots and check intervals |
-| `monitor_alerts` | Fired alerts from monitors (seen_at NULL = unread) |
-
-## Phase 6 — Personal Assistant Features
-
-### Daily Briefing
-
-```json
-{"task_id": "brief1", "description": "Give me my morning briefing", "status": "pending"}
-```
-
-### Second Brain — Ingest
-
-```json
-{"task_id": "ingest1", "description": "Add this to my knowledge base: https://docs.python.org/3/", "status": "pending"}
-```
-
-```json
-{"task_id": "ingest2", "description": "Ingest file:/Users/me/notes/project-ideas.md", "status": "pending"}
-```
-
-### Second Brain — Query
-
-```json
-{"task_id": "query1", "description": "What do I know about Python async patterns?", "status": "pending"}
-```
-
-### Proactive Monitor
-
-```json
-{"task_id": "mon1", "description": "Monitor the anthropic/claude-code GitHub repo for new issues", "status": "pending"}
-```
-
-Monitors are registered via the chat UI (`register_monitor` tool) or as tasks. The first check only records what is already there; a failed fetch keeps the saved state. Every `MONITOR_CHECK_INTERVAL` seconds the orchestrator starts a sweep of all due monitors on its own background thread, so slow fetches never delay task dispatch; a sweep still running is not started twice. Alerts appear in:
-- The next daily briefing
-- Immediately in open chat pages (WebSocket push)
-- `list_alerts` tool in the chat UI
-
-Monitor source types:
-
-| `source_type` | Required config keys | What it watches |
-|---------------|---------------------|-----------------|
-| `github_repo` | `repo` | New issues / PRs opened |
-| `rss_feed` | `feed_url` | New feed items |
-| `url_change` | `url` | Page content hash change |
-| `github_issue` | `repo`, `number` | State / label / comment changes |
-| `custom_query` | `url` + `condition_prompt` | LLM evaluates user-defined condition |
+| `agent_results` | Generic JSON results per stage |
+| `monitors` | One reserved row that the self-monitor's alerts belong to |
+| `monitor_alerts` | Self-monitor alerts (seen_at NULL = unread) |
 
 ## Output Format
 

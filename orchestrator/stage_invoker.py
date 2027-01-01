@@ -14,9 +14,7 @@ _AGENT_DISPLAY = {
     "pm": "PM", "coding": "Coding",
     "reviewer": "Reviewer", "test_designer": "Test Designer",
     "qa": "QA", "research": "Research",
-    "productivity": "Productivity", "content": "Content",
-    "knowledge": "Knowledge", "synthesis": "Synthesis",
-    "monitor": "Monitor", "memory": "Memory", "reflection": "Reflection",
+    "memory": "Memory", "reflection": "Reflection",
     "evidence_collector": "Evidence Collector",
     "review_synthesizer": "Review Synthesizer",
 }
@@ -24,8 +22,7 @@ _AGENT_DISPLAY = {
 _STAGE_ICONS = {
     "pm": "📋", "coding": "🔧", "reviewer": "🔍",
     "test_designer": "📝", "qa": "🧪",
-    "research": "🔬", "productivity": "📅", "content": "✍",
-    "knowledge": "🧠", "synthesis": "📊", "monitor": "👁",
+    "research": "🔬",
     "memory": "💾", "reflection": "🪞",
     "evidence_collector": "🧾",
     "review_synthesizer": "🔍",

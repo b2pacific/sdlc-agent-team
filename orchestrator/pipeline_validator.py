@@ -26,9 +26,6 @@ AGENT_DEPENDENCIES: dict[str, list[str]] = {
     "qa": [],
     "memory": [],
     "reflection": [],
-    "scheduler": [],
-    "productivity": [],
-    "content": [],
     "chat": [],
     # review_deep pipeline ordering: collector → synthesizer.
     "evidence_collector": [],

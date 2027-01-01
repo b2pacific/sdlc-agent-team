@@ -18,10 +18,6 @@ def format_result(task: dict, output_data) -> str:
 
     if pipeline_type in ("research_quick", "research_deep") or pipeline_type == "curate":
         return _format_research(task_id, result)
-    elif pipeline_type == "productivity":
-        return _format_productivity(task_id, result)
-    elif pipeline_type == "content_create":
-        return _format_content(task_id, result)
     elif pipeline_type in ("full_sdlc", "plan_and_build", "build_and_test"):
         return _format_sdlc(task_id, status, result)
     elif pipeline_type == "spec_only":
@@ -55,71 +51,6 @@ def _format_research(task_id: str, result: dict) -> str:
             lines.append(f"- {src}")
 
     return "\n".join(lines)
-
-
-def _format_productivity(task_id: str, result: dict) -> str:
-    lines = []
-    summary = result.get("summary", "")
-    if summary:
-        lines.append(summary)
-
-    actions = result.get("actions_taken", [])
-    if actions:
-        lines.append("")
-        lines.append("**Actions taken:**")
-        for act in actions:
-            action = act.get("action", "")
-            detail = act.get("detail", "")
-            status = act.get("status", "")
-            lines.append(f"- {action}: {detail} ({status})")
-
-    data = result.get("data", {})
-    if data:
-        # Format email list
-        emails = data.get("emails", [])
-        if emails:
-            lines.append("")
-            lines.append(f"**{len(emails)} email(s) found:**")
-            for e in emails[:5]:
-                subj = e.get("subject", "(no subject)")
-                sender = e.get("from", "")
-                lines.append(f"- {subj} — from {sender}")
-
-        events = data.get("events", [])
-        if events:
-            lines.append("")
-            lines.append(f"**{len(events)} event(s):**")
-            for ev in events[:5]:
-                title = ev.get("summary", "(no title)")
-                start = ev.get("start", "")
-                lines.append(f"- {title} at {start}")
-
-    return "\n".join(lines) if lines else f"Productivity task `{task_id}` completed."
-
-
-def _format_content(task_id: str, result: dict) -> str:
-    lines = []
-    platform = result.get("platform", "draft")
-    content_type = result.get("content_type", "post")
-    content = result.get("content", "")
-    published_url = result.get("published_url", "")
-    draft_path = result.get("draft_path", "")
-    summary = result.get("summary", "")
-
-    if summary:
-        lines.append(summary)
-        lines.append("")
-
-    if content:
-        lines.append(f"**{content_type.capitalize()} draft:**")
-        lines.append(f"```\n{content[:500]}\n```")
-
-    if published_url:
-        lines.append(f"\nPublished to {platform}: {published_url}")
-    elif draft_path:
-        lines.append(f"\nDraft saved to: `{draft_path}`")
-
-    return "\n".join(lines) if lines else f"Content task `{task_id}` completed."
 
 
 def _format_sdlc(task_id: str, status: str, result: dict) -> str:

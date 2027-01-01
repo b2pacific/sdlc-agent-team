@@ -149,24 +149,6 @@ CREATE TABLE IF NOT EXISTS memory_access_log (
     created_at  TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS scheduled_tasks (
-    id               INTEGER PRIMARY KEY AUTOINCREMENT,
-    schedule_id      TEXT UNIQUE NOT NULL,
-    description      TEXT NOT NULL,
-    schedule_type    TEXT NOT NULL,
-    cron_expression  TEXT,
-    run_at           TEXT,
-    interval_seconds INTEGER,
-    task_template    TEXT NOT NULL,
-    enabled          INTEGER NOT NULL DEFAULT 1,
-    last_run_at      TEXT,
-    next_run_at      TEXT,
-    run_count        INTEGER NOT NULL DEFAULT 0,
-    max_runs         INTEGER,
-    created_at       TEXT NOT NULL,
-    updated_at       TEXT NOT NULL
-);
-
 CREATE TABLE IF NOT EXISTS risk_rules (
     rule_id        INTEGER PRIMARY KEY AUTOINCREMENT,
     condition_type TEXT NOT NULL,
@@ -208,15 +190,6 @@ CREATE TABLE IF NOT EXISTS approvals (
     FOREIGN KEY (task_id) REFERENCES tasks(task_id)
 );
 
-CREATE TABLE IF NOT EXISTS user_feeds (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    feed_url    TEXT UNIQUE NOT NULL,
-    label       TEXT,
-    category    TEXT NOT NULL DEFAULT 'general',
-    enabled     INTEGER NOT NULL DEFAULT 1,
-    created_at  TEXT NOT NULL
-);
-
 CREATE TABLE IF NOT EXISTS agent_results (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     task_id     TEXT NOT NULL,
@@ -226,37 +199,7 @@ CREATE TABLE IF NOT EXISTS agent_results (
     FOREIGN KEY (task_id) REFERENCES tasks(task_id)
 );
 
--- Phase 6 — Synthesis (Daily Briefing)
-CREATE TABLE IF NOT EXISTS briefings (
-    id              TEXT PRIMARY KEY,
-    sections_json   TEXT NOT NULL,
-    summary         TEXT NOT NULL DEFAULT '',
-    created_at      TEXT NOT NULL
-);
-
--- Phase 6 — Knowledge (Second Brain)
-CREATE TABLE IF NOT EXISTS knowledge_documents (
-    id              TEXT PRIMARY KEY,
-    title           TEXT NOT NULL,
-    source_type     TEXT NOT NULL,
-    source_path     TEXT NOT NULL,
-    content_hash    TEXT UNIQUE NOT NULL,
-    created_at      TEXT NOT NULL,
-    metadata_json   TEXT NOT NULL DEFAULT '{}'
-);
-
-CREATE TABLE IF NOT EXISTS knowledge_chunks (
-    id              TEXT PRIMARY KEY,
-    doc_id          TEXT NOT NULL REFERENCES knowledge_documents(id) ON DELETE CASCADE,
-    content         TEXT NOT NULL,
-    embedding_json  TEXT NOT NULL,
-    chunk_index     INTEGER NOT NULL,
-    token_count     INTEGER NOT NULL DEFAULT 0
-);
-
-CREATE INDEX IF NOT EXISTS idx_kchunks_doc ON knowledge_chunks(doc_id);
-
--- Phase 6 — Proactive Monitors
+-- Alerts from the self-monitor, which owns one reserved row in `monitors`
 CREATE TABLE IF NOT EXISTS monitors (
     id                      TEXT PRIMARY KEY,
     name                    TEXT NOT NULL,

@@ -31,7 +31,6 @@ AGENT_TIERS: dict[str, str] = {
     "verifier":            "smart",
     "context_scout":       "smart",
     "decomposer":          "smart",
-    "synthesis":           "smart",
     "reflection":          "smart",
     "chat":                "smart",
     # Comparison harness — reference uses smart (independent reasoner); comparator uses fast (structured diff)
@@ -41,11 +40,7 @@ AGENT_TIERS: dict[str, str] = {
     "router":              "fast",
     "commit_message":      "fast",
     "qa":                  "fast",
-    "content":             "fast",
-    "productivity":        "fast",
     "memory":              "fast",
-    "knowledge":           "fast",
-    "monitor":             "fast",
     "escalation":          "fast",
     "pr_followup":         "fast",      # does a PR comment ask for a change?
     # Tech-lead decider: answers the team's own escalations / questions —

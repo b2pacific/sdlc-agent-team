@@ -386,67 +386,8 @@ class ReflectionResult(_Strict):
 
 
 # ---------------------------------------------------------------------------
-# Scheduler model
+# Self-monitor alerts
 # ---------------------------------------------------------------------------
-
-class ScheduleResult(_Strict):
-    schedule_id: str
-    action: str              # "created" | "updated" | "deleted" | "triggered"
-    next_run_at: str = ""
-    message: str = ""
-
-
-# ---------------------------------------------------------------------------
-# Productivity model (Phase 3)
-# ---------------------------------------------------------------------------
-
-class ProductivityResult(_Strict):
-    actions_taken: list = Field(default_factory=list)  # [{action, detail, status}]
-    summary: str = ""
-    data: dict = Field(default_factory=dict)           # emails found, events listed, etc.
-
-
-# ---------------------------------------------------------------------------
-# Content model (Phase 4)
-# ---------------------------------------------------------------------------
-
-class ContentResult(_Strict):
-    platform: str = ""         # "twitter" | "linkedin" | "medium" | "draft"
-    content_type: str = ""     # "tweet" | "post" | "article"
-    content: str = ""          # the actual text
-    published_url: str = ""    # URL if published, empty if draft
-    draft_path: str = ""       # file path if saved as draft
-    summary: str = ""
-
-
-# ---------------------------------------------------------------------------
-# Phase 6 — Synthesis, Knowledge, Monitor models
-# ---------------------------------------------------------------------------
-
-class BriefingSection(_Strict):
-    heading: str
-    items: list[str] = Field(default_factory=list)
-
-
-class BriefingResult(_Strict):
-    sections: list[BriefingSection] = Field(default_factory=list)
-    priorities: list[str] = Field(default_factory=list)  # top 3-5 actions
-    summary: str = ""
-    briefing_id: str = ""
-
-
-class KnowledgeIngestResult(_Strict):
-    doc_id: str = ""
-    title: str = ""
-    chunks_count: int = 0
-    success: bool = True
-    error: str = ""
-
-
-class KnowledgeQueryResult(_Strict):
-    answer: str = ""
-    sources: list[str] = Field(default_factory=list)   # doc titles / URLs
-    chunks: list[str] = Field(default_factory=list)    # raw retrieved chunks
 
 
 class MonitorAlert(_Strict):
@@ -461,7 +402,6 @@ class MonitorCheckResult(_Strict):
     checked_count: int = 0
     alerts_fired: int = 0
     alerts: list[MonitorAlert] = Field(default_factory=list)
-    monitor_id: str = ""        # set when a monitor was registered
     summary: str = ""
 
 

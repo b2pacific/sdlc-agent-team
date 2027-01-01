@@ -41,14 +41,8 @@ class TaskStatus(str, Enum):
     VERIFYING           = "verifying"
     DEBUGGING           = "debugging"
     RESEARCHING         = "researching"
-    BRIEFING            = "briefing"
-    KNOWLEDGE_INGESTING = "knowledge_ingesting"
-    KNOWLEDGE_QUERYING  = "knowledge_querying"
-    REGISTERING_MONITOR = "registering_monitor"
     REVIEW_PLANNING     = "review_planning"
     EVIDENCE_COLLECTING = "evidence_collecting"
-    MANAGING_PRODUCTIVITY = "managing_productivity"
-    CREATING_CONTENT    = "creating_content"
 
 
 # Convenience subsets used by deps_satisfied, orphan sweep, etc.
@@ -85,12 +79,6 @@ IN_PROGRESS_STATUSES: frozenset[str] = frozenset([
     TaskStatus.VERIFYING,
     TaskStatus.DEBUGGING,
     TaskStatus.RESEARCHING,
-    TaskStatus.BRIEFING,
-    TaskStatus.KNOWLEDGE_INGESTING,
-    TaskStatus.KNOWLEDGE_QUERYING,
-    TaskStatus.REGISTERING_MONITOR,
     TaskStatus.REVIEW_PLANNING,
     TaskStatus.EVIDENCE_COLLECTING,
-    TaskStatus.MANAGING_PRODUCTIVITY,
-    TaskStatus.CREATING_CONTENT,
 ])

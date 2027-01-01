@@ -26,9 +26,7 @@ class ResultRecorder:
         from utils.result_types import (
             SpecResult, CodingResult, ReviewResult,
             QAResult, TestDesignResult,
-            ProductivityResult, ContentResult,
             EvidenceBundle,
-            BriefingResult, KnowledgeIngestResult, KnowledgeQueryResult,
         )
 
         write_res = _WRITE_RESOURCE.get(agent_name)
@@ -96,12 +94,6 @@ class ResultRecorder:
             )
             if result.test_cases:
                 self._db.save_test_cases(report_id, task_id, result.test_cases)
-
-        elif isinstance(result, (ProductivityResult, ContentResult)):
-            self._db.save_agent_result(task_id, agent_name, result.model_dump())
-
-        elif isinstance(result, (BriefingResult, KnowledgeIngestResult, KnowledgeQueryResult)):
-            self._db.save_agent_result(task_id, agent_name, result.model_dump())
 
         elif agent_name in ("reference_agent", "comparator"):
             self._db.save_agent_result(task_id, agent_name, result.model_dump())

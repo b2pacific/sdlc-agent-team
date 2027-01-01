@@ -273,44 +273,6 @@ def test_rm_absolute_path_inside_workspace_is_understood(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# Monitor sweep runs in the background
-# ---------------------------------------------------------------------------
-
-def test_monitor_sweep_does_not_block_the_loop():
-    import threading
-    import time
-    from concurrent.futures import ThreadPoolExecutor
-    from orchestrator.orchestrator import Orchestrator
-
-    release = threading.Event()
-    calls = []
-
-    class _SlowMonitor:
-        def run(self, action):
-            calls.append(action)
-            release.wait(5)
-            return mock.Mock(alerts_fired=0, alerts=[])
-
-    orch = object.__new__(Orchestrator)
-    orch._monitor = _SlowMonitor()
-    orch._monitor_pool = ThreadPoolExecutor(max_workers=1)
-    orch._monitor_future = None
-    orch._last_monitor_check = 0.0
-    try:
-        start = time.time()
-        orch._check_monitors()
-        assert time.time() - start < 1          # returned while the sweep runs
-        orch._last_monitor_check = 0.0          # due again, but still running
-        orch._check_monitors()
-        release.set()
-        orch._monitor_future.result(timeout=5)
-        assert calls == ["check_all"]           # never doubled
-    finally:
-        release.set()
-        orch._monitor_pool.shutdown(wait=True)
-
-
-# ---------------------------------------------------------------------------
 # Chat login
 # ---------------------------------------------------------------------------
 

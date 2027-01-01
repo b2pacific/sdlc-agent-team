@@ -2,12 +2,10 @@ from __future__ import annotations
 """
 Self-Monitor — the team watches its own vital signs.
 
-The MonitorAgent watches *external* sources (repos, feeds, URLs). Nothing
+Nothing
 watched the agents themselves. This agent computes a small set of health KPIs
 over recent task history and fires ``monitor_alerts`` when a threshold trips —
-reusing the exact alert plumbing the external monitor already uses (the
-``monitor_alerts`` table + the orchestrator's WebSocket push + briefing
-surfacing). All self-alerts hang off one reserved monitor row (``__self__``).
+stored in ``monitor_alerts`` and pushed to open chat pages. All self-alerts hang off one reserved monitor row (``__self__``).
 
 KPIs (v1):
 - **success rate** over the last ``SELF_MONITOR_WINDOW`` terminal tasks;

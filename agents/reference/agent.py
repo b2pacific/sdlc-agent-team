@@ -112,14 +112,6 @@ _TASK_TYPE_HINTS = {
         "and edge cases. For each user story: identify the happy path AND at least "
         "two failure/edge scenarios."
     ),
-    "briefing": (
-        "This is a briefing task. Summarise what matters most, what actions to take, "
-        "and what to watch. Prioritise by impact."
-    ),
-    "knowledge_query": (
-        "This is a knowledge query. Answer the question completely and accurately. "
-        "Cite every claim. Flag what you are uncertain about."
-    ),
 }
 
 

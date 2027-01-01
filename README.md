@@ -1,23 +1,20 @@
 # AI Agents
 
-A self-hosted, multi-agent system that automates the software development lifecycle (and a
-few personal-productivity chores) with LLM-powered agents coordinated by a central
+A self-hosted, multi-agent system that automates the software development lifecycle with LLM-powered agents coordinated by a central
 orchestrator.
 
-You drop a task in (chat UI, JSON file, or schedule). An LLM router classifies it and picks a
+You drop a task in (chat UI or JSON file). An LLM router classifies it and picks a
 pipeline, for example `PM → Coding → Reviewer → QA → Verifier` to build
-something, `Research` to answer a question, or `Knowledge` to ingest a document into a
-second brain. Each stage is a specialised agent with its own permissions, retry budget and
+something, or `Research` to answer a question. Each stage is a specialised agent with its own permissions, retry budget and
 failure path.
 
 ## Highlights
 
-- **Dynamic pipeline routing**: about 15 pipeline templates (full SDLC, review-only, QA-only,
-  research, briefing, knowledge ingest/query, and more), chosen per task by a router model.
+- **Dynamic pipeline routing**: about a dozen pipeline templates (full SDLC, review-only, QA-only,
+  research, and more), chosen per task by a router model.
   Pin one with a `Pipeline type: <name>` line in the task.
 - **Specialised agents**: PM, Coding, Reviewer, TestDesigner, QA, Verifier, Research,
-  Knowledge (RAG), Productivity (Gmail and Calendar), Content, Scheduler, Memory, Reflection,
-  Monitor, ContextScout, Decomposer and others, each under `agents/<name>/`.
+  Memory, Reflection, ContextScout, Decomposer and others, each under `agents/<name>/`.
 - **Self-reliability**: per-stage retries and jump-back targets, failure classification,
   circuit breakers, a self-monitor that watches the system's own success rate, and a
   `needs_input` pause that escalates only decisions a human must make.
@@ -56,8 +53,7 @@ Python, Node and Go installs are made readable inside the sandbox; list other to
 credential stripping still apply).
 
 LLM calls go through the OpenAI API, or through the Claude Agent SDK when
-`USE_CLAUDE_CODE=true`. See `.env.example` for every setting. Gmail and Calendar access is
-optional: run `scripts/setup_google_auth.py` once.
+`USE_CLAUDE_CODE=true`. See `.env.example` for every setting.
 
 ## Session hub
 
@@ -91,7 +87,7 @@ this computer. Settings: `HUB_PORT` (default 8100) and `HUB_STORE` (default `hub
 | `main.py`, `config.py` | Entrypoint and all tunables (env-driven) |
 | `orchestrator/` | Router, pipeline executor and validator, failure classifier, stage invoker |
 | `agents/` | One package per agent |
-| `utils/` | LLM client, tool runner, workspace, approval and risk gates, Google and GitHub clients |
+| `utils/` | LLM client, tool runner, workspace, approval and risk gates, GitHub client |
 | `db/` | SQLite schema and data access |
 | `hub/` | Session hub: board, session manager, transcript reader and page |
 | `chat/` | FastAPI and WebSocket chat UI |

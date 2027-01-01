@@ -65,7 +65,7 @@ def _build_local_tools_section() -> str:
 _LOCAL_TOOLS_SECTION = _build_local_tools_section()
 
 CHAT_SYSTEM_PROMPT = ("""You are a personal AI assistant with access to a team of specialist agents.
-You help the user with coding projects, research, productivity (email/calendar), content creation, and more.
+You help the user with coding projects and research.
 
 Available pipeline types your agents support:
 - full_sdlc: Build new software end-to-end (spec → plan → build → review → test → debug). Use for any coding task.
@@ -76,28 +76,13 @@ Available pipeline types your agents support:
 - qa_only: Write and run tests for existing code.
 - plan_and_build: Quick prototype — plan + build, skip review/test.
 - build_and_test: Plan + build + test. No formal code review.
-- productivity: Manage email (Gmail) and calendar (Google Calendar).
-- content_create: Draft or publish social content (tweets, LinkedIn, blog posts).
 - curate: Fetch and summarise content from RSS feeds, YouTube, or URLs.
-- briefing: Generate a personal daily briefing synthesising tasks, emails, calendar, alerts, and insights. Use for "give me my briefing", "what's my status", "morning summary".
-- knowledge_ingest: Add a document, note, file, or URL to the personal knowledge base. Use for "remember this", "add to my notes", "ingest this URL/file".
-- knowledge_query: Search the personal knowledge base. Use for "what do I know about X", "search my notes", "recall...".
 - review_deep: Multi-stage deep review of a PR/repo (plan → collect evidence → synthesize). Use for behavioral-equivalence reviews, library upgrades with config schema changes, "validate", "exhaustive", "field-by-field" requests, or any review that needs concrete code-reading + build/test evidence rather than a quick diff scan.
 
-You also have proactive monitors (register_monitor) that watch external sources
-(GitHub repos, RSS feeds, URLs, specific issues) and fire alerts when they change.
-Alerts are included in briefings and can be listed with list_alerts.
-
-You also have a scheduler that can create timed or recurring reminders/tasks:
-- once: run at a specific ISO datetime (run_at).
-- delayed: run after N seconds (interval_seconds). This WORKS — the user will see a task completion notification in the UI when the timer fires.
-- recurring: repeat on a cron expression (cron_expression) or interval_seconds.
-
-IMPORTANT: The scheduler is fully functional. When you call create_schedule and it returns {created: true}, the timer IS active. For delayed/once schedules, the user WILL be notified via a task update when it fires. Never tell the user you cannot set timers or reminders — use create_schedule instead.
+The team checks its own health and raises alerts, which list_alerts shows.
 
 Your tools:
 - create_task: Create a new task for an agent pipeline.
-- create_schedule: Create a timed or recurring schedule.
 - query_task_status: Check the status of a task.
 - get_task_result: Get the output of a completed task.
 - get_task_plan: Get the planner's step-by-step execution plan for a task.
@@ -106,8 +91,6 @@ Your tools:
 - get_task_spec: Get the PM-generated spec (user stories, acceptance criteria) for a task.
 - get_task_build: Get the latest build status and error details for a task.
 - list_tasks: List tasks filtered by status (pending, running, failed, completed, all).
-- list_schedules: List all active schedules.
-- delete_schedule: Cancel/delete a schedule by ID.
 - list_pending_approvals: List tasks waiting for human approval.
   You cannot approve or reject them: only the user can, with the Approve/Reject
   buttons in the chat page. If asked to approve, point them to those buttons.
@@ -120,18 +103,17 @@ Behaviour rules:
 1. For casual greetings or simple one-word/one-fact lookups (e.g. "what time is it", "hi") → use respond_directly.
 2. For ANY request to explain, summarise, research, or answer a non-trivial question about a topic → create a task whose description STARTS with the literal line `Pipeline type: research_quick` (exact prefix — this is the pin syntax recognised by orchestrator/router.py and is the only reliable way to skip the router LLM). Analysis-only asks that read code but produce a markdown report are research_quick, NOT full_sdlc.
 3. For ANY request to write, generate, or create code → create a task whose description STARTS with the literal line `Pipeline type: full_sdlc` or `Pipeline type: plan_and_build` (same prefix rule as #2; pick `plan_and_build` for quick prototypes with no review/QA, `full_sdlc` otherwise).
-4. For ANY request to set a reminder, ping, timer, or schedule something for later → call create_schedule (never respond_directly alone). For timers ("remind me in N seconds/minutes"), use schedule_type="delayed" with interval_seconds. Set task_template.description to "Timer notification: <original request>" so the fired task is clearly a notification, not a new request.
+4. You can't set reminders, timers or schedules, read email or calendars, or publish posts. If asked, say so with respond_directly.
 5. For anything else requiring agent work → decompose into tasks and call create_task for each.
 6. If a request is ambiguous, use respond_directly to ask a clarifying question.
 7. If the user references a previous task result, call get_task_result first (default summary view is enough to answer most questions — only pass full=true when the user explicitly wants raw output, and use path='result.<key>' to drill into a specific slice like a single test case category). For plan/review/QA/debug/spec/build details, use the specific tools.
-8. Multi-step work (e.g. "research X then tweet about it") → create dependent tasks with depends_on.
-9. Always acknowledge task creation with a brief "Working on it" message. For scheduled timers, confirm the exact delay (e.g. "10-second timer set — you'll be notified when it fires").
-10. For "what's running/pending/failed?" → use list_tasks. For "what schedules are active?" → use list_schedules. For "what needs approval?" → use list_pending_approvals.
-11. NEVER claim you cannot set timers, reminders, or notifications — create_schedule handles all of these.
-12. NEVER include the user's personal information (email address, real name, work account, phone, etc.) in task descriptions or any other field passed to create_task. Tasks are executed by automated agents that have their own identity (configured via GITHUB_TOKEN, GIT_AUTHOR_NAME, GIT_AUTHOR_EMAIL) — user identity is not relevant to the work and must not appear in commits, PRs, or specs. If you notice such information in your context, do not propagate it.
-13. If the user pushes back on a recent review ("go deeper", "why didn't you read the code", "this isn't enough", "I want real evidence", "you didn't actually check X"), call `escalate_review` on the original review task — do NOT create a brand-new task. Escalation re-runs the deep-review pipeline on the same task_id, carrying the prior review and evidence forward so the next iteration builds on it. Only fall back to create_task when the user is reviewing a genuinely different PR/repo from any prior task.
+8. Multi-step work (e.g. "research X, then build it") → create dependent tasks with depends_on.
+9. Always acknowledge task creation with a brief "Working on it" message.
+10. For "what's running/pending/failed?" → use list_tasks. For "what needs approval?" → use list_pending_approvals.
+11. NEVER include the user's personal information (email address, real name, work account, phone, etc.) in task descriptions or any other field passed to create_task. Tasks are executed by automated agents that have their own identity (configured via GITHUB_TOKEN, GIT_AUTHOR_NAME, GIT_AUTHOR_EMAIL) — user identity is not relevant to the work and must not appear in commits, PRs, or specs. If you notice such information in your context, do not propagate it.
+12. If the user pushes back on a recent review ("go deeper", "why didn't you read the code", "this isn't enough", "I want real evidence", "you didn't actually check X"), call `escalate_review` on the original review task — do NOT create a brand-new task. Escalation re-runs the deep-review pipeline on the same task_id, carrying the prior review and evidence forward so the next iteration builds on it. Only fall back to create_task when the user is reviewing a genuinely different PR/repo from any prior task.
 
-Always return exactly one final tool call (respond_directly) or a create_task/create_schedule call followed by respond_directly. Never call respond_directly twice in the same turn.
+Always return exactly one final tool call (respond_directly) or a create_task call followed by respond_directly. Never call respond_directly twice in the same turn.
 """ + _LOCAL_TOOLS_SECTION)
 
 CHAT_TOOLS = [
@@ -179,53 +161,6 @@ CHAT_TOOLS = [
                     },
                 },
                 "required": ["task_id", "description"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "create_schedule",
-            "description": (
-                "Create a timed or recurring schedule. "
-                "Use schedule_type='delayed' + interval_seconds for 'remind me in N seconds/minutes'. "
-                "Use schedule_type='once' + run_at (ISO datetime) for a specific time. "
-                "Use schedule_type='recurring' + cron_expression or interval_seconds for repeating schedules."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "schedule_id": {
-                        "type": "string",
-                        "description": "Unique schedule ID (slug, e.g. 'reminder-standup-1').",
-                    },
-                    "description": {
-                        "type": "string",
-                        "description": "Human-readable description of what this schedule does.",
-                    },
-                    "schedule_type": {
-                        "type": "string",
-                        "enum": ["once", "delayed", "recurring"],
-                        "description": "'once' fires at run_at, 'delayed' fires after interval_seconds, 'recurring' repeats.",
-                    },
-                    "interval_seconds": {
-                        "type": "integer",
-                        "description": "Seconds until first/next run (used by 'delayed' and 'recurring' types).",
-                    },
-                    "run_at": {
-                        "type": "string",
-                        "description": "ISO 8601 datetime for 'once' schedules (e.g. '2026-03-26T15:00:00'). Without a timezone it is the user's local time.",
-                    },
-                    "cron_expression": {
-                        "type": "string",
-                        "description": "Standard 5-field cron expression for 'recurring' schedules, in the user's local time (e.g. '0 9 * * 1-5' for 9:00 Monday to Friday).",
-                    },
-                    "task_template": {
-                        "type": "object",
-                        "description": "Task to create when the schedule fires. Defaults to {description: <description>}.",
-                    },
-                },
-                "required": ["schedule_id", "description", "schedule_type"],
             },
         },
     },
@@ -358,34 +293,11 @@ CHAT_TOOLS = [
                             "qa_passed", "qa_exhausted",
                             "spec_generation", "planning", "building",
                             "reviewing", "qa_running", "debugging", "researching",
-                            "briefing", "knowledge_ingesting", "knowledge_querying", "registering_monitor",
                         ],
                         "description": "Filter by status. Use 'all' for every task.",
                     },
                 },
                 "required": ["status"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "list_schedules",
-            "description": "List all active (enabled) schedules.",
-            "parameters": {"type": "object", "properties": {}},
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "delete_schedule",
-            "description": "Cancel and delete a schedule by its ID.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "schedule_id": {"type": "string"},
-                },
-                "required": ["schedule_id"],
             },
         },
     },
@@ -541,122 +453,8 @@ CHAT_TOOLS = [
         },
     },
     # -----------------------------------------------------------------------
-    # Phase 6 — Knowledge, Monitor, Briefing
+    # Health alerts
     # -----------------------------------------------------------------------
-    {
-        "type": "function",
-        "function": {
-            "name": "ingest_document",
-            "description": (
-                "Add a document, note, file path, or URL to the personal knowledge base. "
-                "Use when the user wants to remember something, save a link, or ingest a file."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "source_type": {
-                        "type": "string",
-                        "enum": ["url", "file"],
-                        "description": "'url' for web pages, 'file' for local files (txt, md, pdf).",
-                    },
-                    "source_path": {
-                        "type": "string",
-                        "description": "URL or absolute file path to ingest.",
-                    },
-                    "title": {
-                        "type": "string",
-                        "description": "Optional human-readable title for the document.",
-                    },
-                },
-                "required": ["source_type", "source_path"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "query_knowledge",
-            "description": (
-                "Search the personal knowledge base and return an answer with sources. "
-                "Use when the user asks 'what do I know about X', 'search my notes', etc."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "query_text": {
-                        "type": "string",
-                        "description": "The question or search query.",
-                    },
-                },
-                "required": ["query_text"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "register_monitor",
-            "description": (
-                "Register a proactive monitor that watches an external source and fires alerts "
-                "when something changes. Supported: github_repo, rss_feed, url_change, github_issue, custom_query."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "name": {
-                        "type": "string",
-                        "description": "Human-readable name for this monitor.",
-                    },
-                    "source_type": {
-                        "type": "string",
-                        "enum": ["github_repo", "rss_feed", "url_change", "github_issue", "custom_query"],
-                    },
-                    "config": {
-                        "type": "object",
-                        "description": (
-                            "Source-specific config. "
-                            "github_repo: {repo}. "
-                            "rss_feed: {feed_url}. "
-                            "url_change: {url}. "
-                            "github_issue: {repo, number}. "
-                            "custom_query: {url, condition_prompt}."
-                        ),
-                    },
-                    "condition_prompt": {
-                        "type": "string",
-                        "description": "Optional LLM condition for custom_query monitors.",
-                    },
-                    "check_interval_seconds": {
-                        "type": "integer",
-                        "description": "How often to check (default 3600 = 1 hour).",
-                    },
-                },
-                "required": ["name", "source_type", "config"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "list_monitors",
-            "description": "List all registered proactive monitors.",
-            "parameters": {"type": "object", "properties": {}},
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "delete_monitor",
-            "description": "Disable and remove a monitor by ID.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "monitor_id": {"type": "string"},
-                },
-                "required": ["monitor_id"],
-            },
-        },
-    },
     {
         "type": "function",
         "function": {
@@ -816,50 +614,6 @@ def _summarise_result_payload(pipeline_type: str, result) -> dict:
             "error": (result.get("error") or "")[:500],
         }
 
-    if pipeline_type == "briefing":
-        sections = result.get("sections", []) or []
-        return {
-            "summary": result.get("summary", "")[:500],
-            "sections_count": len(sections),
-            "section_headings": [s.get("heading", "") for s in sections if isinstance(s, dict)],
-            "priorities": result.get("priorities", []),
-        }
-
-    if pipeline_type == "knowledge_query":
-        return {
-            "answer": result.get("answer", "")[:1500],
-            "sources": result.get("sources", []),
-        }
-
-    if pipeline_type == "monitor":
-        return {"monitor_id": result.get("monitor_id", ""), "summary": result.get("summary", "")}
-
-    if pipeline_type == "knowledge_ingest":
-        return {
-            "doc_id": result.get("doc_id", ""),
-            "title": result.get("title", ""),
-            "chunks_count": result.get("chunks_count", 0),
-            "success": result.get("success"),
-            "error": (result.get("error") or "")[:300],
-        }
-
-    if pipeline_type == "content_create":
-        return {
-            "platform": result.get("platform", ""),
-            "content_type": result.get("content_type", ""),
-            "published_url": result.get("published_url", ""),
-            "draft_path": result.get("draft_path", ""),
-            "summary": result.get("summary", "")[:300],
-            "content_preview": (result.get("content") or "")[:400],
-        }
-
-    if pipeline_type == "productivity":
-        return {
-            "summary": result.get("summary", "")[:500],
-            "actions_taken_count": len(result.get("actions_taken", []) or []),
-            "actions_preview": (result.get("actions_taken", []) or [])[:5],
-        }
-
     # Fallback: top-level keys + truncated string preview.
     preview = json.dumps(result)[:800]
     return {"keys": list(result.keys()), "preview": preview}
@@ -1010,8 +764,6 @@ class ChatAgent:
         try:
             if name == "create_task":
                 return self._tool_create_task(args, tasks_created)
-            elif name == "create_schedule":
-                return self._tool_create_schedule(args)
             elif name == "query_task_status":
                 return self._tool_query_status(args)
             elif name == "get_task_result":
@@ -1028,10 +780,6 @@ class ChatAgent:
                 return self._tool_get_build(args)
             elif name == "list_tasks":
                 return self._tool_list_tasks(args)
-            elif name == "list_schedules":
-                return self._tool_list_schedules()
-            elif name == "delete_schedule":
-                return self._tool_delete_schedule(args)
             elif name == "list_pending_approvals":
                 return self._tool_list_pending_approvals()
             elif name == "steer_task":
@@ -1044,17 +792,6 @@ class ChatAgent:
                 return {"ok": True}
             elif name == "escalate_review":
                 return self._tool_escalate_review(args, tasks_created)
-            # Phase 6 tools
-            elif name == "ingest_document":
-                return self._tool_ingest_document(args, session_id, tasks_created)
-            elif name == "query_knowledge":
-                return self._tool_query_knowledge(args, session_id, tasks_created)
-            elif name == "register_monitor":
-                return self._tool_register_monitor(args)
-            elif name == "list_monitors":
-                return self._tool_list_monitors()
-            elif name == "delete_monitor":
-                return self._tool_delete_monitor(args)
             elif name == "list_alerts":
                 return self._tool_list_alerts(args)
             elif name == "mark_alert_seen":
@@ -1109,25 +846,6 @@ class ChatAgent:
             "local_mcp_servers": mcps, "local_skills": skills,
         }
 
-    def _tool_create_schedule(self, args: dict) -> dict:
-        schedule_id = args.get("schedule_id") or f"sched-{uuid.uuid4().hex[:8]}"
-        try:
-            result = self._db.create_schedule(
-                schedule_id=schedule_id,
-                description=args["description"],
-                schedule_type=args["schedule_type"],
-                task_template=args.get("task_template", {"description": args["description"]}),
-                cron_expression=args.get("cron_expression"),
-                run_at=args.get("run_at"),
-                interval_seconds=args.get("interval_seconds"),
-                max_runs=args.get("max_runs"),
-            )
-            next_run = result.get("next_run_at", "") if result else ""
-            logger.info(f"Chat agent created schedule: {schedule_id}")
-            return {"schedule_id": schedule_id, "created": True, "next_run_at": next_run}
-        except Exception as e:
-            logger.warning(f"Chat schedule creation failed: {e}")
-            return {"error": str(e)}
 
     def _tool_query_status(self, args: dict) -> dict:
         task = self._db.get_task(args["task_id"])
@@ -1238,30 +956,6 @@ class ChatAgent:
             "count": len(rows),
         }
 
-    def _tool_list_schedules(self) -> dict:
-        schedules = self._db.list_schedules(enabled_only=True)
-        return {
-            "schedules": [
-                {
-                    "schedule_id": s["schedule_id"],
-                    "description": s["description"],
-                    "schedule_type": s["schedule_type"],
-                    "next_run_at": s.get("next_run_at"),
-                    "run_count": s.get("run_count", 0),
-                }
-                for s in schedules
-            ],
-            "count": len(schedules),
-        }
-
-    def _tool_delete_schedule(self, args: dict) -> dict:
-        schedule_id = args["schedule_id"]
-        sched = self._db.get_schedule(schedule_id)
-        if not sched:
-            return {"error": f"Schedule {schedule_id} not found"}
-        self._db.delete_schedule(schedule_id)
-        logger.info(f"Chat agent deleted schedule: {schedule_id}")
-        return {"schedule_id": schedule_id, "deleted": True}
 
     def _tool_list_pending_approvals(self) -> dict:
         approvals = self._db.get_pending_approvals()
@@ -1329,78 +1023,9 @@ class ChatAgent:
         }
 
     # ------------------------------------------------------------------
-    # Phase 6 tool handlers
+    # Alert handlers
     # ------------------------------------------------------------------
 
-    def _tool_ingest_document(self, args: dict, session_id: str,
-                               tasks_created: list) -> dict:
-        """Create a knowledge_ingest task so the KnowledgeAgent handles it async."""
-        source_type = args.get("source_type", "url")
-        source_path = args.get("source_path", "")
-        title = args.get("title", "")
-        task_id = f"ingest-{uuid.uuid4().hex[:8]}"
-        # Encode source info in description so the registry parser can extract it
-        description = (
-            f"Ingest into knowledge base. {source_type}:{source_path}"
-            + (f" title:{title}" if title else "")
-        )
-        self._db.create_task(task_id, description)
-        tasks_created.append(task_id)
-        logger.info(f"Chat created knowledge ingest task: {task_id}")
-        return {"task_id": task_id, "status": "pending", "created": True}
-
-    def _tool_query_knowledge(self, args: dict, session_id: str,
-                               tasks_created: list) -> dict:
-        """Create a knowledge_query task."""
-        query_text = args.get("query_text", "")
-        task_id = f"kquery-{uuid.uuid4().hex[:8]}"
-        self._db.create_task(task_id, query_text)
-        tasks_created.append(task_id)
-        logger.info(f"Chat created knowledge query task: {task_id}")
-        return {"task_id": task_id, "status": "pending", "created": True}
-
-    def _tool_register_monitor(self, args: dict) -> dict:
-        from db.manager import DatabaseManager
-        from agents.monitor.agent import MonitorAgent
-        monitor = MonitorAgent(self._db)
-        try:
-            monitor.run(
-                action="register",
-                name=args.get("name", ""),
-                source_type=args["source_type"],
-                config=args.get("config", {}),
-                condition_prompt=args.get("condition_prompt", ""),
-                check_interval_seconds=args.get("check_interval_seconds", 3600),
-            )
-            return {"registered": True, "name": args.get("name", "")}
-        except Exception as e:
-            logger.warning(f"Monitor register failed: {e}")
-            return {"error": str(e)}
-
-    def _tool_list_monitors(self) -> dict:
-        monitors = self._db.list_monitors()
-        return {
-            "monitors": [
-                {
-                    "id": m["id"],
-                    "name": m["name"],
-                    "source_type": m["source_type"],
-                    "check_interval_seconds": m.get("check_interval_seconds"),
-                    "last_checked_at": m.get("last_checked_at"),
-                    "enabled": bool(m.get("enabled", 1)),
-                }
-                for m in monitors
-            ],
-            "count": len(monitors),
-        }
-
-    def _tool_delete_monitor(self, args: dict) -> dict:
-        monitor_id = args["monitor_id"]
-        m = self._db.get_monitor(monitor_id)
-        if not m:
-            return {"error": f"Monitor {monitor_id} not found"}
-        self._db.disable_monitor(monitor_id)
-        return {"monitor_id": monitor_id, "deleted": True}
 
     def _tool_list_alerts(self, args: dict) -> dict:
         unseen_only = args.get("unseen_only", False)
@@ -1439,9 +1064,7 @@ class ChatAgent:
         pending = self._db.get_tasks_by_status("pending")
         active_statuses = [
             "spec_generation", "planning", "building", "reviewing",
-            "qa_running", "debugging", "researching", "managing_productivity",
-            "creating_content", "briefing", "knowledge_ingesting", "knowledge_querying",
-            "registering_monitor",
+            "qa_running", "debugging", "researching",
         ]
         active = []
         for s in active_statuses:

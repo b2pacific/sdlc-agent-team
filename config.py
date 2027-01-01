@@ -51,9 +51,9 @@ TASK_STALE_TIMEOUT = int(os.getenv("TASK_STALE_TIMEOUT", "1800"))
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
 
 # Two-tier model selection. SMART_MODEL is used by reasoning/judgment agents
-# (PM, Planner, Reviewer, Debugger, TestDesigner, Synthesis, Reflection, Chat).
+# (PM, Planner, Reviewer, Debugger, TestDesigner, Reflection, Chat).
 # FAST_MODEL is used by mechanical/structured agents (Router, QA, Content,
-# Productivity, Memory, Knowledge, Monitor, Research). See utils/model_router.py
+# Memory, Research). See utils/model_router.py
 # for the per-agent assignment.
 SMART_MODEL = os.environ.get("SMART_MODEL", os.environ.get("MODEL", "gpt-5.4-mini"))
 FAST_MODEL  = os.environ.get("FAST_MODEL",  "gpt-5.4-mini")
@@ -377,10 +377,6 @@ AUDIT_ANALYSIS_INTERVAL = 5
 AUDIT_RULE_APPROVAL_THRESHOLD = 0.8
 AUDIT_MIN_TRIGGER_COUNT = 5
 
-# Scheduler Agent
-SCHEDULER_ENABLED = True
-SCHEDULER_MAX_RECURRING = 50
-
 # Chat server (Phase 1)
 CHAT_HOST = os.getenv("CHAT_HOST", "127.0.0.1")
 CHAT_PORT = int(os.getenv("CHAT_PORT", "8000"))
@@ -528,44 +524,12 @@ SANDBOX_ALLOW_WRITE_EXTRA = [
     if p.strip()
 ]
 
-# Google OAuth (Phase 3)
-GOOGLE_CREDENTIALS_PATH = os.path.expanduser(
-    os.getenv("GOOGLE_CREDENTIALS_PATH", "~/.ai-agents/google_credentials.json")
-)
-GOOGLE_TOKEN_PATH = os.path.expanduser(
-    os.getenv("GOOGLE_TOKEN_PATH", "~/.ai-agents/google_token.json")
-)
-
-# Social media (Phase 4 — all optional)
-TWITTER_API_KEY = os.getenv("TWITTER_API_KEY", "")
-TWITTER_API_SECRET = os.getenv("TWITTER_API_SECRET", "")
-TWITTER_ACCESS_TOKEN = os.getenv("TWITTER_ACCESS_TOKEN", "")
-TWITTER_ACCESS_SECRET = os.getenv("TWITTER_ACCESS_SECRET", "")
-LINKEDIN_ACCESS_TOKEN = os.getenv("LINKEDIN_ACCESS_TOKEN", "")
-MEDIUM_TOKEN = os.getenv("MEDIUM_TOKEN", "")
-STYLE_GUIDE_PATH = os.path.expanduser(
-    os.getenv("STYLE_GUIDE_PATH", "~/.ai-agents/style_guide.md")
-)
-
 # Planner Recon (Two-Phase Planning)
 RECON_SHALLOW_CLONE = True
 RECON_MAX_CONFIG_FILES = 3
 RECON_FILE_LISTING_DEPTH = 2
 RECON_FILE_LISTING_LIMIT = 80
 RECON_CONFIG_FILE_MAX_SIZE = 3000
-
-# Phase 6 — Knowledge Agent (Second Brain)
-KNOWLEDGE_CHUNK_SIZE      = int(os.getenv("KNOWLEDGE_CHUNK_SIZE", "800"))
-KNOWLEDGE_CHUNK_OVERLAP   = int(os.getenv("KNOWLEDGE_CHUNK_OVERLAP", "100"))
-KNOWLEDGE_TOP_K           = int(os.getenv("KNOWLEDGE_TOP_K", "5"))
-KNOWLEDGE_EMBEDDING_MODEL = os.getenv("KNOWLEDGE_EMBEDDING_MODEL", "text-embedding-3-small")
-KNOWLEDGE_DIR             = os.path.join(BASE_DIR, "knowledge")
-
-# Phase 6 — Monitor Agent (Proactive Monitoring)
-MONITOR_CHECK_INTERVAL    = int(os.getenv("MONITOR_CHECK_INTERVAL", "300"))
-
-# Phase 6 — Synthesis Agent (Daily Briefing)
-BRIEFING_LOOKBACK_HOURS   = int(os.getenv("BRIEFING_LOOKBACK_HOURS", "24"))
 
 # Research Cache TTL — seconds before a cached research result is considered stale.
 # Default 7 days. Time-sensitive queries ("latest", "today", etc.) use 1/7th of this.

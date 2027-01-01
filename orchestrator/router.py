@@ -214,52 +214,12 @@ PIPELINE_TEMPLATES: dict[str, PipelineDefinition] = {
         terminal_status="qa_passed",
         requires=["external_read", "workspace_read", "workspace_write", "shell_exec"],
     ),
-    # Phase 3 — Productivity
-    "productivity": PipelineDefinition(
-        pipeline_type="productivity",
-        stages=[PipelineStage(agent="productivity")],
-        terminal_status="completed",
-        requires=["external_read", "gmail", "calendar"],
-    ),
-    # Phase 4 — Content Creator
-    "content_create": PipelineDefinition(
-        pipeline_type="content_create",
-        stages=[PipelineStage(agent="content")],
-        terminal_status="completed",
-        requires=["external_read", "social_post"],
-    ),
     # Phase 5 — Curation / Research with feeds
     "curate": PipelineDefinition(
         pipeline_type="curate",
         stages=[PipelineStage(agent="research")],
         terminal_status="completed",
         requires=["external_read"],
-    ),
-    # Phase 6 — Synthesis (Daily Briefing)
-    "briefing": PipelineDefinition(
-        pipeline_type="briefing",
-        stages=[PipelineStage(agent="synthesis")],
-        terminal_status="completed",
-        requires=["internal_state_read", "gmail", "calendar"],
-    ),
-    # Phase 6 — Knowledge Base (Second Brain)
-    "knowledge_ingest": PipelineDefinition(
-        pipeline_type="knowledge_ingest",
-        stages=[PipelineStage(agent="knowledge_ingest")],
-        terminal_status="completed",
-        requires=["external_read", "workspace_read", "knowledge_rw"],  # local files too
-    ),
-    "knowledge_query": PipelineDefinition(
-        pipeline_type="knowledge_query",
-        stages=[PipelineStage(agent="knowledge_query")],
-        terminal_status="completed",
-        requires=["external_read", "knowledge_rw"],
-    ),
-    "monitor": PipelineDefinition(
-        pipeline_type="monitor",
-        stages=[PipelineStage(agent="monitor")],
-        terminal_status="completed",
-        requires=["external_read", "internal_state_read"],
     ),
     # Comparison harness — spawned automatically when compare=true on a task
     "reference_agent": PipelineDefinition(
@@ -343,24 +303,14 @@ Available pipeline types:
 - qa_only: Write and RUN tests for existing code. Use when the task asks to test, validate, execute, or run test cases against code that already exists. If the user only wants the LIST of test cases (no running), use test_design instead.
 - plan_and_build: Plan and build code without review or testing. Use ONLY when the user explicitly asks for a quick prototype or throwaway script and wants no tests.
 - build_and_test: Build, test and verify code without a separate spec or review step. The DEFAULT for well-specified coding tasks and bug fixes: when the description already states the requirements precisely (file/function names, signatures, behaviours, edge cases, errors to raise), a PM spec adds nothing and only costs time.
-- productivity: Manage email and calendar. Use when the task involves reading, sending, or drafting emails; checking, creating, updating, or deleting calendar events; or asking about today's schedule.
-- content_create: Draft or publish content (tweets, LinkedIn posts, blog posts, articles). Use when the task involves writing, drafting, or publishing social media content or blog posts.
 - curate: Fetch and summarise content from RSS feeds, YouTube, or URLs. Use for content curation, daily digests, or summarising multiple sources.
-- briefing: Generate a synthesised personal daily briefing. Use when the user asks for a summary of their day, morning briefing, status overview, or "what should I focus on".
-- monitor: Set up ongoing watching of a GitHub repo or issue, an RSS feed or a web page, with an alert when it changes. Use when the user says "monitor X", "watch X for", "alert me when", "let me know if X changes". For a one-time summary use curate; to write monitoring software use a build pipeline.
-- knowledge_ingest: Add a document, note, URL, or file to the personal knowledge base. Use when the user says "remember this", "add this to my notes", "ingest this document", "save this URL", or wants to store information for later retrieval.
-- knowledge_query: Search or query the personal knowledge base. Use when the user asks "what do I know about X", "search my notes", "recall...", or wants to retrieve previously ingested information.
 
 Known resource tags (use these exact strings in the `requires` list):
 - external_read: task needs to fetch URLs, GitHub issues/PRs, RSS feeds, or web content
 - workspace_read: task needs to read files in the local workspace
 - workspace_write: task needs to create or modify files in the local workspace
 - shell_exec: task needs to run shell commands or execute tests
-- gmail: task involves reading or sending email
-- calendar: task involves reading or managing calendar events
-- social_post: task involves publishing to social media or a blog
 - internal_state_read: task needs to read internal state (task history, memories, alerts)
-- knowledge_rw: task involves the personal knowledge base
 
 Classification rules (read carefully):
 - INTENT decides the pipeline, not surface phrasing. If the task asks you to CHANGE
@@ -432,23 +382,6 @@ def _eligible_pipelines(needed: set[str]) -> list[str]:
 # general ones. When nothing matches, falls back to research_quick (cheap)
 # rather than full_sdlc (expensive).
 _KEYWORD_RULES: list[tuple[tuple[str, ...], str]] = [
-    # Productivity / communication
-    (("email", "gmail", "calendar", "schedule meeting", "check my calendar",
-      "inbox", "send mail", "read mail", "unread mail", "draft mail",
-      "book a meeting", "create event"), "productivity"),
-    # Content creation
-    (("tweet", "twitter", "linkedin", "blog post", "publish post",
-      "social media post", "draft post", "write a post"), "content_create"),
-    # Daily briefing
-    (("morning briefing", "daily briefing", "my day", "what should i focus",
-      "status overview", "give me my briefing"), "briefing"),
-    # Knowledge ingest
-    (("remember this", "add to my notes", "add to my knowledge",
-      "add this to my knowledge base", "ingest this", "save this url",
-      "store this document", "add this document"), "knowledge_ingest"),
-    # Knowledge query
-    (("what do i know about", "search my notes", "search my knowledge",
-      "recall what", "what have i learned", "query my knowledge"), "knowledge_query"),
     # Deep review (before light review — more specific)
     (("validate behavioral", "behavioral equivalence", "no logical change",
       "exhaustive review", "field-by-field", "prove safe", "library upgrade",
@@ -477,9 +410,6 @@ _KEYWORD_RULES: list[tuple[tuple[str, ...], str]] = [
       "write a class", "write a script", "add a feature", "add feature",
       "fix the bug", "fix bug", "refactor", "add support for",
       "new feature", "new endpoint", "new api"), "full_sdlc"),
-    # Ongoing watching (after the build rules: "build a service to monitor the ...")
-    (("monitor the", "alert me when", "alert me if", "notify me when",
-      "notify me if", "watch the"), "monitor"),
     # Deep research — investigation that must not hallucinate gaps
     (("gap analysis", "find all gaps", "before and after", "does it have tests",
       "does x have tests", "coverage analysis", "dependency audit",

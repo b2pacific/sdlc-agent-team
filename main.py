@@ -4,7 +4,7 @@ import threading
 
 import uvicorn
 
-from config import DB_PATH, TASKS_DIR, WORKSPACE_DIR, OUTPUTS_DIR, CHAT_HOST, CHAT_PORT, KNOWLEDGE_DIR
+from config import DB_PATH, TASKS_DIR, WORKSPACE_DIR, OUTPUTS_DIR, CHAT_HOST, CHAT_PORT
 from db.schema import initialize_db
 from db.manager import DatabaseManager
 from orchestrator.orchestrator import Orchestrator
@@ -24,7 +24,6 @@ def setup_directories():
         TASKS_DIR,
         WORKSPACE_DIR,
         OUTPUTS_DIR,
-        KNOWLEDGE_DIR,
     ]
     for d in dirs:
         os.makedirs(d, exist_ok=True)

@@ -181,8 +181,7 @@ class ComparatorAgent:
         if self._db:
             for agent in [
                 "review_synthesizer", "reviewer", "coding", "research",
-                "test_designer", "qa", "productivity", "content",
-                "synthesis", "knowledge_query", "knowledge_ingest",
+                "test_designer", "qa",
             ]:
                 rec = self._db.get_agent_result(task_id, agent)
                 if rec:

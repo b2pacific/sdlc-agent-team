@@ -17,7 +17,7 @@ steering-notes mechanism so nothing about agent ``run()`` signatures changes.
 
 Retrieval is keyword-LIKE (``db.query_memories`` already layers relevance +
 temporal decay on top). Semantic recall via embeddings is a deliberate future
-upgrade — the knowledge agent already has an embedder to borrow.
+upgrade.
 """
 import logging
 import os

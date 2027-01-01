@@ -213,8 +213,7 @@ _HOME_WRITABLE_CACHES = [
 
 def _deny_read_paths() -> list[str]:
     from config import (
-        BASE_DIR, DB_PATH, GOOGLE_CREDENTIALS_PATH, GOOGLE_TOKEN_PATH,
-        SANDBOX_DENY_READ_EXTRA,
+        BASE_DIR, DB_PATH, SANDBOX_DENY_READ_EXTRA,
     )
     home = _real("~")
     paths = [os.path.join(home, p) for p in _HOME_SECRETS]
@@ -222,7 +221,6 @@ def _deny_read_paths() -> list[str]:
         os.path.join(_real(BASE_DIR), ".env"),
         os.path.join(_real(BASE_DIR), ".chat_secret"),
         _real(DB_PATH), _real(DB_PATH) + "-wal", _real(DB_PATH) + "-shm",
-        _real(GOOGLE_CREDENTIALS_PATH), _real(GOOGLE_TOKEN_PATH),
         "/Library/Keychains",
     ]
     paths += [_real(p) for p in SANDBOX_DENY_READ_EXTRA]

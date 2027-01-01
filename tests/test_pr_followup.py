@@ -307,7 +307,7 @@ def test_the_orchestrator_checks_only_when_enabled(monkeypatch):
     orch._last_pr_check, orch._pr_future = 0.0, None
     orch._run_pr_sweep = lambda: ran.append(1)
     with ThreadPoolExecutor(1) as pool:
-        orch._monitor_pool = pool
+        orch._background = pool
         monkeypatch.setattr(config, "PR_FOLLOWUP_ENABLED", False)
         orch._check_pull_requests()
         monkeypatch.setattr(config, "PR_FOLLOWUP_ENABLED", True)

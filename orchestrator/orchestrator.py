@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from config import (
     TASKS_DIR, WORKSPACE_DIR, TASK_PICKUP_INTERVAL, WORKER_THREADS,
-    REFLECTION_INTERVAL, SCHEDULER_ENABLED, MONITOR_CHECK_INTERVAL, KNOWLEDGE_DIR,
+    REFLECTION_INTERVAL,
     MEMORY_SUCCESS_BOOST, MEMORY_FAILURE_DECAY,
     AUDIT_ANALYSIS_INTERVAL, AUDIT_RULE_APPROVAL_THRESHOLD, AUDIT_MIN_TRIGGER_COUNT,
     COMPARISON_ENABLED, SELF_MONITOR_INTERVAL, TASK_STALE_TIMEOUT,
@@ -34,13 +34,7 @@ from utils.llm_client import current_agent, get_stage_usage, reset_task_cost
 from agents.research.agent import ResearchAgent
 from agents.memory.agent import MemoryAgent
 from agents.reflection.agent import ReflectionAgent
-from agents.scheduler.agent import SchedulerAgent
-from agents.productivity.agent import ProductivityAgent
-from agents.content.agent import ContentAgent
-from agents.monitor.agent import MonitorAgent
 from agents.self_monitor.agent import SelfMonitorAgent
-from agents.knowledge.agent import KnowledgeAgent
-from agents.synthesis.agent import SynthesisAgent
 from agents.reference.agent import ReferenceAgent
 from agents.comparator.agent import ComparatorAgent
 from orchestrator.router import route_task, PipelineMismatch
@@ -73,19 +67,9 @@ class Orchestrator:
         self._research = ResearchAgent(db)
         self._memory = MemoryAgent(db)
         self._reflection = ReflectionAgent(db, self._memory)
-        self._scheduler = SchedulerAgent(db)
-        self._productivity = ProductivityAgent(db=db)
-        self._content = ContentAgent(db=db, memory_agent=self._memory)
-        self._monitor = MonitorAgent(db)
         self._self_monitor = SelfMonitorAgent(db)
-        self._knowledge = KnowledgeAgent(db)
         self._reference = ReferenceAgent(db)
         self._comparator = ComparatorAgent(db)
-        self._synthesis = SynthesisAgent(
-            db=db,
-            memory_agent=self._memory,
-            productivity_agent=self._productivity,
-        )
 
         self._agents = {
             "pm": self._pm,
@@ -104,16 +88,6 @@ class Orchestrator:
             "research": self._research,
             "memory": self._memory,
             "reflection": self._reflection,
-            "scheduler": self._scheduler,
-            "productivity": self._productivity,
-            "content": self._content,
-            "monitor": self._monitor,
-            "knowledge": self._knowledge,
-            # knowledge_ingest / knowledge_query are the same agent instance;
-            # the action is encoded in the registry resolve_inputs kwargs
-            "knowledge_ingest": self._knowledge,
-            "knowledge_query": self._knowledge,
-            "synthesis": self._synthesis,
             # Comparison harness
             "reference_agent": self._reference,
             "comparator": self._comparator,
@@ -146,9 +120,7 @@ class Orchestrator:
         self._tasks_since_reflection = 0
         self._reflections_since_audit = 0
         self._reflection_lock = threading.Lock()
-        self._last_monitor_check: float = 0.0
-        self._monitor_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="monitor")
-        self._monitor_future = None
+        self._background = ThreadPoolExecutor(max_workers=1, thread_name_prefix="background")
         self._last_self_monitor_check: float = 0.0
         self._last_pr_check: float = 0.0
         self._last_clean_up: float = 0.0
@@ -168,8 +140,7 @@ class Orchestrator:
         _sweep_counter = 0
         try:
             while True:
-                steps = [self._ingest_task_files, self._check_schedules,
-                         self._check_monitors, self._check_self_health,
+                steps = [self._ingest_task_files, self._check_self_health,
                          self._check_pull_requests, self._clean_up,
                          self._dispatch_ready_tasks]
                 _sweep_counter += 1
@@ -184,7 +155,7 @@ class Orchestrator:
         except KeyboardInterrupt:
             logger.info("Orchestrator shutting down...")
             self._pool.shutdown(wait=True)
-            self._monitor_pool.shutdown(wait=False, cancel_futures=True)
+            self._background.shutdown(wait=False, cancel_futures=True)
 
     # -------------------------------------------------------------------------
     # Task ingestion
@@ -236,30 +207,8 @@ class Orchestrator:
         if self.db.task_exists(task_id):
             return
 
-        # Detect schedule JSON — route to scheduler instead of task pipeline
-        if "schedule" in data:
-            if self.db.get_schedule(task_id):       # active, finished or deleted
-                return
-            sched = data["schedule"]
-            if not isinstance(sched, dict):
-                raise ValueError("schedule must be a JSON object")
-            template = {k: data[k] for k in ("description", "depends_on", "spec",
-                                             "workspace_path", "deliver") if k in data}
-            result = self._scheduler.run(
-                action="create",
-                schedule_id=task_id,
-                description=description,
-                schedule_type=sched.get("type", "once"),
-                task_template={**template, **(sched.get("task_template") or {})},
-                cron_expression=sched.get("cron"),
-                run_at=sched.get("run_at"),
-                interval_seconds=sched.get("interval_seconds"),
-                max_runs=sched.get("max_runs"),
-            )
-            if result.action == "error":
-                raise ValueError(result.message)
-            logger.info(f"Ingested schedule: {task_id}")
-            return
+        if "schedule" in data:      # running it now would be worse than not at all
+            raise ValueError("schedules are no longer supported; remove `schedule` to run it now")
 
         # Files are read in no particular order. Creating a task before the ones it
         # depends on fails, and would leave it without its dependencies.
@@ -582,36 +531,7 @@ class Orchestrator:
             self._slow_warned.discard(task_id)
             logger.info(f"Pipeline end: {task_id}")
 
-    # -------------------------------------------------------------------------
-    # Scheduler
-    # -------------------------------------------------------------------------
 
-    def _check_schedules(self):
-        if not SCHEDULER_ENABLED:
-            return
-        try:
-            self._scheduler.run(action="check_and_trigger")
-        except Exception as e:
-            logger.warning(f"Scheduler check failed: {e}")
-
-    # -------------------------------------------------------------------------
-    # Monitor
-    # -------------------------------------------------------------------------
-
-    def _check_monitors(self):
-        """Start a monitor sweep in the background when one is due.
-
-        A sweep fetches every due URL/feed (10 s timeout each) and may call the
-        LLM for custom_query monitors; run inline it would hold up task
-        dispatch for that long. It gets its own single thread so it never
-        takes a task worker, and a sweep still running is never doubled.
-        """
-        if time.time() - self._last_monitor_check < MONITOR_CHECK_INTERVAL:
-            return
-        if self._monitor_future is not None and not self._monitor_future.done():
-            return
-        self._last_monitor_check = time.time()
-        self._monitor_future = self._monitor_pool.submit(self._run_monitor_sweep)
 
     def _check_pull_requests(self):
         """Look for comments and conflicts on the PRs the team opened, in the background."""
@@ -622,7 +542,7 @@ class Orchestrator:
                 or (self._pr_future is not None and not self._pr_future.done())):
             return
         self._last_pr_check = time.time()
-        self._pr_future = self._monitor_pool.submit(self._run_pr_sweep)
+        self._pr_future = self._background.submit(self._run_pr_sweep)
 
     def _is_active(self, task_id: str) -> bool:
         with self._active_lock:
@@ -635,7 +555,7 @@ class Orchestrator:
         if config.CLEANUP_AFTER_DAYS <= 0 or time.time() - self._last_clean_up < 86400:
             return
         self._last_clean_up = time.time()
-        self._monitor_pool.submit(self._run_clean_up)
+        self._background.submit(self._run_clean_up)
 
     def _run_clean_up(self):
         from utils import cleanup
@@ -652,14 +572,6 @@ class Orchestrator:
             logger.warning(f"Pull request check failed: {e}", exc_info=True)
             return []
 
-    def _run_monitor_sweep(self):
-        try:
-            result = self._monitor.run(action="check_all")
-            if result.alerts_fired > 0:
-                logger.info(f"Monitor: {result.alerts_fired} alert(s) fired")
-                self._push_monitor_alerts(result.alerts)
-        except Exception as e:
-            logger.warning(f"Monitor check failed: {e}")
 
     def _check_self_health(self):
         if time.time() - self._last_self_monitor_check < SELF_MONITOR_INTERVAL:

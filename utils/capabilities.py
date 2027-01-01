@@ -164,24 +164,6 @@ CAPABILITY_MATRIX: dict[str, AgentCapabilities] = {
         can_write=frozenset(["memories"]),
         can_trigger=frozenset(),
     ),
-    "scheduler": AgentCapabilities(
-        agent_type="scheduler",
-        can_read=frozenset(["tasks", "schedules", "local_files"]),
-        can_write=frozenset(["tasks", "schedules"]),
-        can_trigger=frozenset(),
-    ),
-    "productivity": AgentCapabilities(
-        agent_type="productivity",
-        can_read=frozenset(["tasks", "external", "local_files"]),
-        can_write=frozenset(["productivity_results"]),
-        can_trigger=frozenset(),
-    ),
-    "content": AgentCapabilities(
-        agent_type="content",
-        can_read=frozenset(["tasks", "external", "memories", "local_files"]),
-        can_write=frozenset(["workspace", "content_results"]),
-        can_trigger=frozenset(),
-    ),
     "chat": AgentCapabilities(
         agent_type="chat",
         # `task_inbox` write lets the chat agent post steering notes, additional
@@ -190,42 +172,6 @@ CAPABILITY_MATRIX: dict[str, AgentCapabilities] = {
         # directly via db calls and audit-logs each drain as 'pipeline'.
         can_read=frozenset(["tasks", "conversations", "task_inbox"]),
         can_write=frozenset(["tasks", "conversations", "task_inbox"]),
-        can_trigger=frozenset(),
-    ),
-    "synthesis": AgentCapabilities(
-        agent_type="synthesis",
-        can_read=frozenset(["tasks", "memories", "productivity_results",
-                            "monitor_alerts", "knowledge", "local_files"]),
-        can_write=frozenset(["briefings"]),
-        can_trigger=frozenset(),
-    ),
-    "knowledge": AgentCapabilities(
-        agent_type="knowledge",
-        can_read=frozenset(["external", "local_files"]),
-        can_write=frozenset(["knowledge"]),
-        can_trigger=frozenset(),
-    ),
-    # The router emits two pipeline stages (`knowledge_ingest`, `knowledge_query`)
-    # backed by the same knowledge agent instance — the action is encoded in
-    # resolve_inputs (orchestrator/agent_registry.py). They share the agent's
-    # permissions; aliasing them here keeps the validator and any future runtime
-    # capability checks happy without an indirection table.
-    "knowledge_ingest": AgentCapabilities(
-        agent_type="knowledge_ingest",
-        can_read=frozenset(["external", "local_files"]),
-        can_write=frozenset(["knowledge"]),
-        can_trigger=frozenset(),
-    ),
-    "knowledge_query": AgentCapabilities(
-        agent_type="knowledge_query",
-        can_read=frozenset(["external", "local_files"]),
-        can_write=frozenset(["knowledge"]),
-        can_trigger=frozenset(),
-    ),
-    "monitor": AgentCapabilities(
-        agent_type="monitor",
-        can_read=frozenset(["external", "local_files"]),
-        can_write=frozenset(["monitor_alerts", "monitors"]),
         can_trigger=frozenset(),
     ),
     # Comparison harness agents
@@ -249,11 +195,7 @@ KNOWN_RESOURCES = frozenset([
     "workspace_read",
     "workspace_write",
     "shell_exec",
-    "gmail",
-    "calendar",
-    "social_post",
     "internal_state_read",
-    "knowledge_rw",
     "task_inbox",
 ])
 

@@ -702,7 +702,7 @@ class DatabaseManager:
     # -------------------------------------------------------------------------
 
     # -------------------------------------------------------------------------
-    # Generic agent results (productivity, content, etc.)
+    # Generic agent results (one row per stage)
     # -------------------------------------------------------------------------
 
     def save_agent_result(self, task_id: str, agent: str, result: dict) -> int:
@@ -1026,108 +1026,6 @@ class DatabaseManager:
         return [dict(r) for r in rows]
 
     # -------------------------------------------------------------------------
-    # Scheduled tasks
-    # -------------------------------------------------------------------------
-
-    def create_schedule(self, schedule_id: str, description: str,
-                        schedule_type: str, task_template: dict,
-                        cron_expression: str = None, run_at: str = None,
-                        interval_seconds: int = None,
-                        max_runs: int = None) -> dict:
-        from utils.cron import next_cron_time, to_utc
-        now = _now()
-        now_dt = datetime.now(timezone.utc)
-
-        if schedule_type == "once":
-            if not run_at:
-                raise ValueError("A one-time schedule needs run_at")
-            next_run = to_utc(run_at)
-        elif schedule_type == "delayed":
-            secs = interval_seconds or 0
-            next_run = (now_dt + timedelta(seconds=secs)).isoformat()
-        elif schedule_type == "recurring":
-            if cron_expression:
-                next_run = next_cron_time(cron_expression).isoformat()
-            elif interval_seconds:
-                next_run = (now_dt + timedelta(seconds=interval_seconds)).isoformat()
-            else:
-                raise ValueError("A recurring schedule needs a cron expression or an interval")
-        else:
-            raise ValueError(f"Unknown schedule type: {schedule_type!r}")
-
-        # A deleted or finished schedule keeps its row; its id may be used again.
-        self._execute("DELETE FROM scheduled_tasks WHERE schedule_id = ? AND enabled = 0",
-                      (schedule_id,))
-        self._execute(
-            "INSERT INTO scheduled_tasks "
-            "(schedule_id, description, schedule_type, cron_expression, run_at, "
-            "interval_seconds, task_template, max_runs, next_run_at, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (schedule_id, description, schedule_type, cron_expression, run_at,
-             interval_seconds, json.dumps(task_template), max_runs,
-             next_run, now, now),
-        )
-        self._commit()
-        return self.get_schedule(schedule_id)
-
-    def get_due_schedules(self) -> list:
-        now = _now()
-        rows = self._execute(
-            "SELECT * FROM scheduled_tasks WHERE enabled = 1 AND next_run_at <= ?",
-            (now,),
-        ).fetchall()
-        return [dict(r) for r in rows]
-
-    def update_schedule_after_run(self, schedule_id: str,
-                                  next_run_at: str = None):
-        now = _now()
-        self._execute(
-            "UPDATE scheduled_tasks SET last_run_at = ?, run_count = run_count + 1, "
-            "next_run_at = ?, updated_at = ? WHERE schedule_id = ?",
-            (now, next_run_at, now, schedule_id),
-        )
-        # Disable if max_runs reached, or if it was the only run
-        row = self._execute(
-            "SELECT run_count, max_runs FROM scheduled_tasks WHERE schedule_id = ?",
-            (schedule_id,),
-        ).fetchone()
-        if row and (next_run_at is None or (
-                row["max_runs"] is not None and row["run_count"] >= row["max_runs"])):
-            self._execute(
-                "UPDATE scheduled_tasks SET enabled = 0, updated_at = ? "
-                "WHERE schedule_id = ?",
-                (now, schedule_id),
-            )
-        self._commit()
-
-    def get_schedule(self, schedule_id: str) -> Optional[dict]:
-        row = self._execute(
-            "SELECT * FROM scheduled_tasks WHERE schedule_id = ?",
-            (schedule_id,),
-        ).fetchone()
-        return dict(row) if row else None
-
-    def delete_schedule(self, schedule_id: str):
-        # Keep the row: the schedule's file may still be in tasks/, and must not
-        # create it again.
-        self._execute(
-            "UPDATE scheduled_tasks SET enabled = 0, updated_at = ? WHERE schedule_id = ?",
-            (_now(), schedule_id),
-        )
-        self._commit()
-
-    def list_schedules(self, enabled_only: bool = True) -> list:
-        if enabled_only:
-            rows = self._execute(
-                "SELECT * FROM scheduled_tasks WHERE enabled = 1 ORDER BY next_run_at"
-            ).fetchall()
-        else:
-            rows = self._execute(
-                "SELECT * FROM scheduled_tasks ORDER BY next_run_at"
-            ).fetchall()
-        return [dict(r) for r in rows]
-
-    # -------------------------------------------------------------------------
     # Risk Rules
     # -------------------------------------------------------------------------
 
@@ -1445,194 +1343,9 @@ class DatabaseManager:
         self._commit()
         return cur.lastrowid
 
-    # -------------------------------------------------------------------------
-    # User Feeds
-    # -------------------------------------------------------------------------
-
-    def add_feed(self, feed_url: str, label: str = None, category: str = "general") -> int:
-        cur = self._execute(
-            "INSERT OR IGNORE INTO user_feeds (feed_url, label, category, created_at) "
-            "VALUES (?, ?, ?, ?)",
-            (feed_url, label, category, _now()),
-        )
-        self._commit()
-        return cur.lastrowid
-
-    def get_feeds(self, enabled_only: bool = True) -> list:
-        if enabled_only:
-            rows = self._execute(
-                "SELECT * FROM user_feeds WHERE enabled = 1 ORDER BY id"
-            ).fetchall()
-        else:
-            rows = self._execute(
-                "SELECT * FROM user_feeds ORDER BY id"
-            ).fetchall()
-        return [dict(r) for r in rows]
-
-    def disable_feed(self, feed_url: str):
-        self._execute(
-            "UPDATE user_feeds SET enabled = 0 WHERE feed_url = ?", (feed_url,)
-        )
-        self._commit()
-
-    # -------------------------------------------------------------------------
-    # Tasks — time-window query (for synthesis)
-    # -------------------------------------------------------------------------
-
-    def get_tasks_since(self, hours: int = 24) -> list:
-        cutoff = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
-        rows = self._execute(
-            "SELECT * FROM tasks WHERE updated_at >= ? ORDER BY updated_at DESC",
-            (cutoff,),
-        ).fetchall()
-        return [dict(r) for r in rows]
-
-    # -------------------------------------------------------------------------
-    # Briefings
-    # -------------------------------------------------------------------------
-
-    def save_briefing(self, briefing_id: str, sections: list, summary: str) -> str:
-        self._execute(
-            "INSERT INTO briefings (id, sections_json, summary, created_at) VALUES (?, ?, ?, ?)",
-            (briefing_id, json.dumps(sections), summary, _now()),
-        )
-        self._commit()
-        return briefing_id
-
-    def get_briefing(self, briefing_id: str) -> Optional[dict]:
-        row = self._execute(
-            "SELECT * FROM briefings WHERE id = ?", (briefing_id,)
-        ).fetchone()
-        if row is None:
-            return None
-        b = dict(row)
-        b["sections"] = json.loads(b["sections_json"])
-        return b
-
-    # -------------------------------------------------------------------------
-    # Knowledge — documents
-    # -------------------------------------------------------------------------
-
-    def create_knowledge_document(self, doc_id: str, title: str, source_type: str,
-                                   source_path: str, content_hash: str,
-                                   metadata: dict = None) -> dict:
-        self._execute(
-            "INSERT INTO knowledge_documents "
-            "(id, title, source_type, source_path, content_hash, metadata_json, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (doc_id, title, source_type, source_path, content_hash,
-             json.dumps(metadata or {}), _now()),
-        )
-        self._commit()
-        return self.get_knowledge_document(doc_id)
-
-    def get_knowledge_document(self, doc_id: str) -> Optional[dict]:
-        row = self._execute(
-            "SELECT * FROM knowledge_documents WHERE id = ?", (doc_id,)
-        ).fetchone()
-        if row is None:
-            return None
-        d = dict(row)
-        d["metadata"] = json.loads(d.get("metadata_json") or "{}")
-        return d
-
-    def find_knowledge_document_by_hash(self, content_hash: str) -> Optional[dict]:
-        row = self._execute(
-            "SELECT * FROM knowledge_documents WHERE content_hash = ?", (content_hash,)
-        ).fetchone()
-        if row is None:
-            return None
-        d = dict(row)
-        d["metadata"] = json.loads(d.get("metadata_json") or "{}")
-        return d
-
-    def list_knowledge_documents(self) -> list:
-        rows = self._execute(
-            "SELECT * FROM knowledge_documents ORDER BY created_at DESC"
-        ).fetchall()
-        result = []
-        for r in rows:
-            d = dict(r)
-            d["metadata"] = json.loads(d.get("metadata_json") or "{}")
-            result.append(d)
-        return result
-
-    def delete_knowledge_document(self, doc_id: str):
-        self._execute("DELETE FROM knowledge_documents WHERE id = ?", (doc_id,))
-        self._commit()
-
-    # -------------------------------------------------------------------------
-    # Knowledge — chunks
-    # -------------------------------------------------------------------------
-
-    def create_knowledge_chunk(self, chunk_id: str, doc_id: str, content: str,
-                                embedding: list, chunk_index: int,
-                                token_count: int = 0):
-        self._execute(
-            "INSERT INTO knowledge_chunks "
-            "(id, doc_id, content, embedding_json, chunk_index, token_count) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (chunk_id, doc_id, content, json.dumps(embedding), chunk_index, token_count),
-        )
-        self._commit()
-
-    def get_all_knowledge_chunks(self) -> list:
-        """Return all chunks with embeddings for similarity search."""
-        rows = self._execute(
-            "SELECT id, doc_id, content, embedding_json, chunk_index FROM knowledge_chunks"
-        ).fetchall()
-        result = []
-        for r in rows:
-            d = dict(r)
-            d["embedding"] = json.loads(d.pop("embedding_json"))
-            result.append(d)
-        return result
-
-    def get_chunks_for_document(self, doc_id: str) -> list:
-        rows = self._execute(
-            "SELECT id, doc_id, content, chunk_index FROM knowledge_chunks "
-            "WHERE doc_id = ? ORDER BY chunk_index",
-            (doc_id,),
-        ).fetchall()
-        return [dict(r) for r in rows]
-
-    # -------------------------------------------------------------------------
-    # Monitors
-    # -------------------------------------------------------------------------
-
-    def create_monitor(self, monitor_id: str, name: str, source_type: str,
-                       config: dict, condition_prompt: str = "",
-                       check_interval_seconds: int = 3600) -> dict:
-        self._execute(
-            "INSERT INTO monitors "
-            "(id, name, source_type, config_json, condition_prompt, "
-            "check_interval_seconds, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (monitor_id, name, source_type, json.dumps(config),
-             condition_prompt, check_interval_seconds, _now()),
-        )
-        self._commit()
-        return self.get_monitor(monitor_id)
-
-    def get_monitor(self, monitor_id: str) -> Optional[dict]:
-        row = self._execute(
-            "SELECT * FROM monitors WHERE id = ?", (monitor_id,)
-        ).fetchone()
-        if row is None:
-            return None
-        m = dict(row)
-        m["config"] = json.loads(m.get("config_json") or "{}")
-        if m.get("last_state_json"):
-            try:
-                m["last_state"] = json.loads(m["last_state_json"])
-            except Exception:
-                m["last_state"] = None
-        return m
-
     def ensure_system_monitor(self) -> None:
         """Idempotently create the reserved monitor row that self-monitor alerts
-        hang off. ``enabled=0`` so the MonitorAgent's due-sweep never picks it up
-        (``get_due_monitors`` filters ``enabled = 1``)."""
+        hang off. ``enabled=0``: it is not a source to check."""
         from config import SELF_MONITOR_ID
         self._execute(
             "INSERT OR IGNORE INTO monitors "
@@ -1675,57 +1388,6 @@ class DatabaseManager:
         ).fetchone()
         return row is not None
 
-    def list_monitors(self, enabled_only: bool = False) -> list:
-        if enabled_only:
-            rows = self._execute(
-                "SELECT * FROM monitors WHERE enabled = 1 ORDER BY created_at"
-            ).fetchall()
-        else:
-            rows = self._execute(
-                "SELECT * FROM monitors ORDER BY created_at"
-            ).fetchall()
-        result = []
-        for r in rows:
-            m = dict(r)
-            m["config"] = json.loads(m.get("config_json") or "{}")
-            result.append(m)
-        return result
-
-    def get_due_monitors(self) -> list:
-        now = _now()
-        rows = self._execute(
-            "SELECT * FROM monitors WHERE enabled = 1 AND "
-            "(last_checked_at IS NULL OR "
-            " datetime(last_checked_at, '+' || check_interval_seconds || ' seconds') "
-            "   <= datetime(?))",
-            (now,),
-        ).fetchall()
-        result = []
-        for r in rows:
-            m = dict(r)
-            m["config"] = json.loads(m.get("config_json") or "{}")
-            if m.get("last_state_json"):
-                try:
-                    m["last_state"] = json.loads(m["last_state_json"])
-                except Exception:
-                    m["last_state"] = None
-            else:
-                m["last_state"] = None
-            result.append(m)
-        return result
-
-    def update_monitor_state(self, monitor_id: str, last_state: dict):
-        self._execute(
-            "UPDATE monitors SET last_checked_at = ?, last_state_json = ? WHERE id = ?",
-            (_now(), json.dumps(last_state), monitor_id),
-        )
-        self._commit()
-
-    def disable_monitor(self, monitor_id: str):
-        self._execute(
-            "UPDATE monitors SET enabled = 0 WHERE id = ?", (monitor_id,)
-        )
-        self._commit()
 
     # -------------------------------------------------------------------------
     # Monitor alerts
@@ -1752,20 +1414,14 @@ class DatabaseManager:
         ).fetchall()
         return [dict(r) for r in rows]
 
-    def mark_alerts_seen(self, alert_ids: list, briefing_id: str = None):
+    def mark_alerts_seen(self, alert_ids: list):
         if not alert_ids:
             return
         now = _now()
         placeholders = ",".join("?" * len(alert_ids))
-        params = [now]
-        if briefing_id:
-            params.append(briefing_id)
-        params.extend(alert_ids)
         self._execute(
-            f"UPDATE monitor_alerts SET seen_at = ?"
-            f"{', briefing_id = ?' if briefing_id else ''} "
-            f"WHERE id IN ({placeholders})",
-            params,
+            f"UPDATE monitor_alerts SET seen_at = ? WHERE id IN ({placeholders})",
+            [now, *alert_ids],
         )
         self._commit()
 

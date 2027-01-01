@@ -30,9 +30,8 @@ class TestDbHelpers:
         db.ensure_system_monitor()
         db.ensure_system_monitor()  # second call must not raise / duplicate
         from config import SELF_MONITOR_ID
-        assert db.get_monitor(SELF_MONITOR_ID) is not None
-        # reserved row is disabled so the external monitor sweep skips it
-        assert db.get_monitor(SELF_MONITOR_ID)["enabled"] == 0
+        rows = db._execute("SELECT id FROM monitors").fetchall()
+        assert [r["id"] for r in rows] == [SELF_MONITOR_ID]
 
     def test_recent_terminal_tasks_excludes_in_progress(self, db):
         _seed(db, "done1", "completed")
