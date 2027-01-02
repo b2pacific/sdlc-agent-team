@@ -16,6 +16,7 @@ set_key CFBundleIconFile AppIcon
 set_key CFBundleName "Session Hub"
 set_key CFBundlePackageType APPL
 set_key CFBundleShortVersionString 1.0
+set_key CFBundleVersion "$(date +%Y%m%d.%H%M%S)"     # a new one makes macOS refresh the icon
 set_key LSMinimumSystemVersion 13.0
 set_key NSMicrophoneUsageDescription "To write messages by speaking."
 set_key NSSpeechRecognitionUsageDescription "To turn what you say into a message."

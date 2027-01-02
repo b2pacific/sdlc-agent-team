@@ -175,7 +175,8 @@ final class App: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavi
         switch body["type"] as? String {
         case "notify":
             let content = UNMutableNotificationContent()
-            content.title = body["title"] as? String ?? "Session Hub"
+            content.title = "Session Hub"
+            content.subtitle = body["title"] as? String ?? ""       // the session
             content.body = body["body"] as? String ?? ""
             content.sound = .default
             content.userInfo = ["id": body["id"] as? String ?? ""]
