@@ -44,7 +44,7 @@ connects to it and asks for its login token. Keep this folder where it is: the a
 - **Close, reopen, delete:** closing takes a session off the board and keeps its conversation under **Past
   conversations**. Deleting removes Claude Code's saved conversation for good.
 - **Notifications:** with the page in the background, you are told when a session needs you, fails or finishes, a
-  check ends, or a pull request needs attention. The button at the top turns them on and sends a test.
+  check ends, or a pull request needs attention. Until they are allowed, a button at the top turns them on.
 - **Move to hub:** terminal sessions are read-only here, though the central Claude can message them. Moving an
   idle one closes it in its terminal and continues the same conversation on the page.
 - **Check work:** a separate Claude that didn't write the code tests it against what you asked. You decide
