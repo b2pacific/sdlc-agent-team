@@ -18,6 +18,9 @@ set_key CFBundleShortVersionString 1.0
 set_key LSMinimumSystemVersion 13.0
 set_key NSMicrophoneUsageDescription "To write messages by speaking."
 set_key NSSpeechRecognitionUsageDescription "To turn what you say into a message."
+for folder in Documents Desktop Downloads; do
+  set_key "NS${folder}FolderUsageDescription" "The hub runs from a folder in $folder, and your projects may be there."
+done
 set_key HubRoot "$root"
 set_key HubPython "$python"
 plutil -insert NSAppTransportSecurity -json '{"NSAllowsLocalNetworking": true}' "$plist"

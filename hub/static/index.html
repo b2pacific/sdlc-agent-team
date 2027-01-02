@@ -32,7 +32,7 @@
   #counts { color: var(--soft); flex: 1 1 200px; }
   .entry code { background: var(--bg); border-radius: 4px; padding: 1px 4px; font-size: 13px; }
   .entry pre { overflow-x: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; margin: 4px 0; }
-  #notice { color: var(--bad); }
+  #notice { color: var(--bad); } #notice.info { color: var(--soft); }
   main { display: grid; grid-template-columns: minmax(280px, 380px) 1fr; min-height: 0; }
   #board { overflow-y: auto; border-right: 1px solid var(--line); padding: 8px 12px 24px; }
   #board h2 { font-size: 13px; margin: 16px 4px 6px; color: var(--soft); font-weight: 600; }
@@ -186,7 +186,7 @@ async function api(path, body, base = "/api/sessions") {
   if (!res.ok) throw new Error(typeof data.detail === "string" ? data.detail : "The hub refused the request");
   return data;
 }
-const notice = text => { $("notice").textContent = text || ""; };
+const notice = (text, info = false) => { $("notice").textContent = text || ""; $("notice").className = info ? "info" : ""; };
 const attempt = async work => { try { notice(""); await work(); return true; } catch (e) { notice(e.message); return false; } };
 
 function connect() {
@@ -593,17 +593,27 @@ function notifyUser(title, body, id) {
   const n = new Notification(title, { body });
   n.onclick = () => { window.focus(); if (id) select(id); n.close(); };
 }
-function offerNotifications() {
-  const state = app ? "granted" : "Notification" in window ? Notification.permission : "none";
+let appAllows = "default";      // the desktop app reports what macOS allows
+function notificationState(state) { appAllows = state; showNotifications(); }
+const allowed = () => app ? appAllows : "Notification" in window ? Notification.permission : "none";
+function offerNotifications() { app?.postMessage({ type: "notifications" }); showNotifications(); }
+function showNotifications() {
+  const state = allowed();
   $("notify").hidden = state === "none";
   $("notify").textContent = { granted: "Test notification", denied: "Notifications are blocked", default: "Turn on notifications" }[state] || "";
 }
 $("notify").onclick = async () => {
-  if (!app && Notification.permission === "default") await Notification.requestPermission();
+  if (app && allowed() === "default") { app.postMessage({ type: "askNotifications" }); return; }
+  if (!app && allowed() === "default") await Notification.requestPermission();
   offerNotifications();
-  if (!app && Notification.permission !== "granted") { notice("Your browser blocks notifications for this page. Allow them in its site settings for localhost."); return; }
+  if (allowed() !== "granted") {
+    if (app) app.postMessage({ type: "notificationSettings" });
+    notice(app ? "macOS blocks them. In the settings that just opened, allow notifications for Session Hub and choose Banners or Alerts."
+      : "Your browser blocks notifications for this page. Allow them in its site settings for localhost.");
+    return;
+  }
   notifyUser("Session hub", "Notifications work. You get one when a session needs you or finishes while this page is in the background.", "");
-  notice("Sent one. If nothing appeared, allow notifications for " + (app ? "Session Hub" : "your browser") + " in System Settings → Notifications, and check that Focus is off.");
+  notice(app ? "Test sent. If nothing appeared, check that Focus is off." : "Test sent. If nothing appeared, allow notifications for your browser in System Settings → Notifications, and check that Focus is off.", true);
 };
 window.addEventListener("focus", offerNotifications);
 offerNotifications();

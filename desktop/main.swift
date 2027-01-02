@@ -95,10 +95,16 @@ final class App: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavi
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         UNUserNotificationCenter.current().delegate = self
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
+        askNotifications()
         voice.heard = { [weak self] in self?.call("hear", $0) }
         voice.failed = { [weak self] in self?.call("speechFailed", $0) }
         message("Starting…")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+            guard let self, self.page.url?.host != "localhost", self.hub?.isRunning == true else { return }
+            self.message("Starting…\n\nIf macOS asks whether Session Hub may access a folder, click Allow: the hub is in "
+                + "\(Bundle.main.infoDictionary?["HubRoot"] as? String ?? "that folder"). The question may be behind another window."
+                + "\n\nNo question? Allow the folder in System Settings → Privacy & Security → Files and Folders, then open the app again.")
+        }
         URLSession.shared.dataTask(with: URL(string: "http://localhost:\(port)/")!) { data, _, _ in
             let running = data.map { String(decoding: $0, as: UTF8.self).contains("<title>Session hub</title>") } ?? false
             DispatchQueue.main.async { running ? self.open("http://localhost:\(self.port)/") : self.startHub() }
@@ -178,9 +184,29 @@ final class App: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavi
             let count = body["count"] as? Int ?? 0
             working = body["working"] as? Int ?? 0
             NSApp.dockTile.badgeLabel = count > 0 ? String(count) : nil
+        case "notifications": reportNotifications()
+        case "askNotifications": askNotifications()
+        case "notificationSettings":
+            let id = Bundle.main.bundleIdentifier ?? ""
+            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=\(id)")!)
         case "voice":
             if body["on"] as? Bool == true { voice.start(body["language"] as? String ?? "en-US") } else { voice.stop() }
         default: break
+        }
+    }
+
+    private func askNotifications() {
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in
+            DispatchQueue.main.async { self.reportNotifications() }
+        }
+    }
+
+    /// Tell the page whether a notification would really be seen.
+    private func reportNotifications() {
+        UNUserNotificationCenter.current().getNotificationSettings { settings in
+            let state = settings.authorizationStatus == .notDetermined ? "default"
+                : settings.authorizationStatus == .authorized && settings.alertStyle != .none ? "granted" : "denied"
+            DispatchQueue.main.async { if self.isHub(self.page.url) { self.call("notificationState", state) } }
         }
     }
 
