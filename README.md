@@ -14,6 +14,18 @@ pip install -r requirements.txt
 python -m hub               # prints a login link for http://localhost:8100
 ```
 
+### As a Mac app
+
+```bash
+desktop/build.sh            # needs Apple's command line tools (xcode-select --install)
+open "dist/Session Hub.app"
+```
+
+The app is a window around the same page. It starts the hub by itself, so you need no terminal, shows macOS
+notifications and the number of waiting sessions in the Dock, and turns speech into text on your Mac. Closing its
+window leaves the sessions running; quitting stops them. If a hub is already running in a terminal, the app
+connects to it and asks for its login token. Keep this folder where it is: the app runs the hub from it.
+
 ## What it does
 
 - **Central Claude:** reports on every session, suggests what to do next, and starts, messages or checks
@@ -21,12 +33,18 @@ python -m hub               # prints a login link for http://localhost:8100
   use your Claude quota and can be turned off in the chat.
 - **Every session on one board:** project, branch, status and latest reply, with what needs you first.
   Sessions in your terminals appear too.
-- **Control:** start, message, interrupt, stop and resume hub sessions, answer their questions, and approve
-  or decline what they ask to do.
-- **Permissions per session:** ask before edits and commands (the default), edit files without asking, or Claude
-  Code's auto mode. Only you can change this, on the page.
-- **Notifications:** with the page in the background, your browser tells you when a session needs you, fails or
-  finishes, a check ends, or a pull request needs attention. Turn them on with the button at the top.
+  Sessions that scripts run (`claude -p`) are listed apart, collapsed.
+- **Control:** start, message, interrupt, stop and resume sessions, choose the model, use slash commands, open any
+  tool call to see its input and result, answer questions, and approve or decline what they ask to do.
+- **Permissions per session:** Claude Code's auto mode (the default: it runs ordinary commands and holds back risky
+  ones), ask before edits and commands, edit files without asking, or plan first. Only you can change this, on the page.
+- **Files:** attach, paste or drop files and images on a message.
+- **Voice:** **Speak** writes what you say into the message. It works in the Mac app and in Chrome (which may send the
+  audio to Google), not in Firefox.
+- **Close, reopen, delete:** closing takes a session off the board and keeps its conversation under **Past
+  conversations**. Deleting removes Claude Code's saved conversation for good.
+- **Notifications:** with the page in the background, you are told when a session needs you, fails or finishes, a
+  check ends, or a pull request needs attention. The button at the top turns them on and sends a test.
 - **Move to hub:** terminal sessions are read-only here, though the central Claude can message them. Moving an
   idle one closes it in its terminal and continues the same conversation on the page.
 - **Check work:** a separate Claude that didn't write the code tests it against what you asked. You decide
@@ -41,12 +59,10 @@ python -m hub               # prints a login link for http://localhost:8100
   "Allow for this session" is never saved to your settings.
 - The central Claude can't approve anything, and can't start or message sessions while reacting to an update.
 - Before a hub session pushes, its unpublished commits are scanned for passwords and keys. Force pushes, deleting
-  a remote branch, pushes to the main branch and merges always ask you. This catches mistakes; it can't see
-  what a script does.
-- The hub only listens on this computer and always needs its login link.
-
-**Remove from board** takes a stopped session off the page. Claude Code keeps the conversation, so you can still
-resume it in a terminal with `claude --resume`.
+  a remote branch, pushes to the main branch and merges always ask you, in every permission mode. This catches
+  mistakes; it can't see what a script does.
+- The hub only listens on this computer and always needs its login link. It stores only a hash of the login token,
+  so that a session can't read it and approve its own requests. Sessions still run as you: this is not a sandbox.
 
 Hub sessions stop when the hub stops and resume on your next message. Claude Code skips its "do you trust this
 folder" question for them, so only start sessions in folders you trust.
@@ -58,8 +74,8 @@ Environment variables, all optional:
 | Name | Default | Meaning |
 |---|---|---|
 | `HUB_PORT` | `8100` | Port of the page |
-| `HUB_DATA` | `hub_data/` | Where the session list and login secret are kept |
-| `HUB_SECRET` | random, saved in `HUB_DATA` | Login secret |
+| `HUB_DATA` | `hub_data/` | Where the session list, login hashes and attached files (for 30 days) are kept |
+| `HUB_SECRET` | random at each start | A fixed login token. Other programs you run may be able to read it |
 | `HUB_CHECKER_MODEL` | `sonnet` | Model for **Check work** |
 | `SECRET_SCAN_ALLOW` | | Ids of secret findings you have checked and accept |
 

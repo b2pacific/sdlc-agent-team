@@ -2,13 +2,17 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 import logging
+import re
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse
+from claude_agent_sdk import list_sessions
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel
 
 from hub.auth import DATA_DIR, check_secret, host_allowed, origin_allowed
@@ -17,11 +21,13 @@ from hub.central import Central
 from hub.manager import HubError, SessionManager
 from hub.pulls import PullRequests
 from hub.terminals import CloseError, close_terminal_session, list_terminal_sessions
+from hub.uploads import MAX_BYTES, TooLarge, Uploads
 
 logger = logging.getLogger(__name__)
 _ROOT = Path(__file__).resolve().parent
 POLL_SEC = 3
 PULLS_SEC = 180
+HISTORY = 300
 DRAFT_PR = """Get this work ready to publish and open a draft pull request.
 
 1. Read the project's contribution guide and follow it. If it says a person must do something, stop and tell me.
@@ -37,7 +43,13 @@ class NewSession(BaseModel):
     cwd: str
     prompt: str
     name: str = ""
-    mode: str = "default"
+    mode: str = ""
+    model: str = ""
+    files: list[str] = []
+
+
+class Model(BaseModel):
+    model: str
 
 
 class Mode(BaseModel):
@@ -46,6 +58,7 @@ class Mode(BaseModel):
 
 class Message(BaseModel):
     text: str
+    files: list[str] = []
 
 
 class AutoUpdates(BaseModel):
@@ -56,6 +69,7 @@ class Answer(BaseModel):
     decision: str
     answers: dict[str, str] | None = None
     message: str = ""
+    mode: str = ""
 
 
 def _require_auth(authorization: str = Header(default="")) -> None:
@@ -78,7 +92,9 @@ class Board:
         self._changed = asyncio.Event()
         self._clients: set[WebSocket] = set()
         extra = {"client_factory": client_factory} if client_factory else {}
-        self.manager = SessionManager(store, self._changed.set, self._open_elsewhere, **extra)
+        self.uploads = Uploads(store.parent / "uploads")
+        self.manager = SessionManager(store, self._changed.set, self._open_elsewhere,
+                                      readable=self.uploads.folder, **extra)
         self.central = Central(self.manager, store.parent, self._current_rows)
         central_turn_ended = self.manager.on_turn_end
 
@@ -123,6 +139,39 @@ class Board:
             raise HubError(f"Could not check the session: {e}") from e
         finally:
             self._moving.discard(session_id)
+
+    async def close(self, session_id: str, delete: bool = False) -> None:
+        """Close a session wherever it runs, or delete a saved conversation. Only the page calls this."""
+        if session_id in self.manager.sessions:
+            await self.manager.close(session_id, delete)
+            return
+        try:
+            if await self._open_elsewhere(session_id):
+                await self._close_terminal(session_id)
+                await self.refresh_terminals()
+            if delete:
+                await self.manager.delete_conversation(session_id)
+        except CloseError as e:
+            raise HubError(str(e)) from e
+        except RuntimeError as e:
+            raise HubError(f"Could not check the session: {e}") from e
+        self._changed.set()
+
+    async def history(self) -> list[dict]:
+        """Saved conversations that are not on the board, newest first."""
+        await self.refresh_terminals()
+        shown = {*self.manager.sessions, *(t["id"] for t in self._terminals)}
+        saved = await asyncio.to_thread(list_sessions, limit=HISTORY)
+        return [{"id": s.session_id, "name": s.summary[:120], "cwd": s.cwd, "at": s.last_modified}
+                for s in saved if s.session_id not in shown and s.cwd and Path(s.cwd).is_dir()]
+
+    async def reopen(self, session_id: str) -> None:
+        """Put a saved conversation on the board. It resumes on the next message."""
+        found = next((h for h in await self.history() if h["id"] == session_id), None)
+        folder = found and await asyncio.to_thread(transcripts.resume_folder, session_id)
+        if not folder:
+            raise HubError("That conversation can't be resumed: it is already open, or its folder is gone")
+        self.manager.adopt(session_id, found["name"], folder)
 
     async def _current_rows(self) -> list[dict]:
         await self.refresh_terminals()
@@ -235,6 +284,12 @@ def create_app(store: Path | None = None, **board_options) -> FastAPI:
     def manager() -> SessionManager:
         return app.state.board.manager
 
+    def with_files(text: str, files: list[str]) -> str:
+        try:
+            return app.state.board.uploads.attach(text, files)
+        except ValueError as e:
+            raise HubError(str(e)) from e
+
     @app.exception_handler(HubError)
     async def _hub_error(_request: Request, exc: HubError):
         return JSONResponse({"detail": str(exc)}, status_code=409)
@@ -250,32 +305,60 @@ def create_app(store: Path | None = None, **board_options) -> FastAPI:
 
     @app.get("/")
     async def page():
-        return FileResponse(_ROOT / "static" / "index.html", headers={
-            "Cache-Control": "no-store",
-            "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
-                                       "connect-src 'self'; img-src data:; frame-ancestors 'none'; base-uri 'none'",
+        html = (_ROOT / "static" / "index.html").read_text()
+        # Only the page's own script may run, even if text from a session ever ended up as HTML.
+        script = re.search(r"<script>(.*?)</script>", html, re.S)[1]
+        allowed = base64.b64encode(hashlib.sha256(script.encode()).digest()).decode()
+        return HTMLResponse(html, headers={
+            "Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": f"default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-{allowed}'; "
+                                       "connect-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'",
         })
 
     @app.get("/api/sessions/{session_id}/conversation", dependencies=auth)
     async def conversation(session_id: str):
         return {"entries": await asyncio.to_thread(transcripts.conversation, session_id)}
 
+    @app.get("/api/sessions/{session_id}/tools/{tool_id}", dependencies=auth)
+    async def tool_call(session_id: str, tool_id: str):
+        return await asyncio.to_thread(transcripts.tool_call, session_id, tool_id)
+
+    @app.get("/api/sessions/{session_id}/commands", dependencies=auth)
+    async def commands(session_id: str):
+        return {"commands": manager().get(session_id).commands}
+
+    @app.get("/api/history", dependencies=auth)
+    async def history():
+        return {"sessions": await app.state.board.history()}
+
+    @app.post("/api/uploads", dependencies=auth)
+    async def upload(request: Request, name: str = Query(default="file")):
+        try:
+            return {"id": await app.state.board.uploads.save(name, request.stream())}
+        except TooLarge:
+            raise HubError(f"{name} is larger than {MAX_BYTES // 1024 ** 2} MB") from None
+
     @app.post("/api/sessions", dependencies=auth)
     async def create(req: NewSession):
-        return {"id": (await manager().create(req.cwd, req.prompt, req.name, req.mode)).id}
+        session = await manager().create(req.cwd, with_files(req.prompt, req.files),
+                                         req.name or req.prompt.strip()[:60].split("\n")[0], req.mode, req.model)
+        if req.mode and req.mode != "plan":
+            manager().default_mode = req.mode
+            manager().save()
+        return {"id": session.id}
 
     @app.post("/api/sessions/{session_id}/messages", dependencies=auth)
     async def send(session_id: str, req: Message):
-        central = app.state.board.central
+        central, text = app.state.board.central, with_files(req.text, req.files)
         if session_id == central.session.id:
-            central.ask(req.text)
+            central.ask(text)
         else:
-            await manager().send(session_id, req.text)
+            await manager().send(session_id, text)
         return {"ok": True}
 
     @app.post("/api/sessions/{session_id}/requests/{request_id}", dependencies=auth)
     async def answer(session_id: str, request_id: str, req: Answer):
-        manager().answer(session_id, request_id, req.decision, req.answers, req.message)
+        manager().answer(session_id, request_id, req.decision, req.answers, req.message, req.mode)
         return {"ok": True}
 
     @app.post("/api/sessions/{session_id}/interrupt", dependencies=auth)
@@ -293,9 +376,24 @@ def create_app(store: Path | None = None, **board_options) -> FastAPI:
         await manager().set_mode(session_id, req.mode)
         return {"ok": True}
 
-    @app.post("/api/sessions/{session_id}/remove", dependencies=auth)
-    async def remove(session_id: str):
-        manager().remove(session_id)
+    @app.post("/api/sessions/{session_id}/model", dependencies=auth)
+    async def model(session_id: str, req: Model):
+        await manager().set_model(session_id, req.model)
+        return {"ok": True}
+
+    @app.post("/api/sessions/{session_id}/close", dependencies=auth)
+    async def close(session_id: str):
+        await app.state.board.close(session_id)
+        return {"ok": True}
+
+    @app.post("/api/sessions/{session_id}/delete", dependencies=auth)
+    async def delete(session_id: str):
+        await app.state.board.close(session_id, delete=True)
+        return {"ok": True}
+
+    @app.post("/api/sessions/{session_id}/reopen", dependencies=auth)
+    async def reopen(session_id: str):
+        await app.state.board.reopen(session_id)
         return {"ok": True}
 
     @app.post("/api/sessions/{session_id}/check", dependencies=auth)

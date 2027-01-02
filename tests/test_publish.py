@@ -27,6 +27,9 @@ class Reporter:
     async def __aexit__(self, *exc):
         return False
 
+    async def get_server_info(self):
+        return None
+
     async def query(self, text):
         await self.inbox.put(text)
         self.asked = text

@@ -95,7 +95,7 @@ class Central:
         """Note sessions that finished, failed or started waiting for the user."""
         for row in rows:
             sid, status = row["id"], row["status"]
-            if sid == self.session.id:
+            if sid == self.session.id or row.get("scripted"):
                 continue
             self._note_pull_requests(row)
             before = self._last_status.get(sid)
@@ -197,7 +197,7 @@ class Central:
                 "waiting_for": describe(r), "error": r.get("error", ""), "latest_reply": r.get("last_text", ""),
                 "check": (r.get("check") or {}).get("status", "not checked"),
                 "pull_requests": [{k: p[k] for k in ("url", "title", "state", "attention")} for p in r.get("prs") or []],
-            } for r in await self._rows() if r["id"] != self.session.id])
+            } for r in await self._rows() if r["id"] != self.session.id and not r.get("scripted")])
 
         @tool("read_session", "Read the recent conversation of one session.", {"session_id": str})
         async def read_session(args):

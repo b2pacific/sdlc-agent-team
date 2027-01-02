@@ -18,13 +18,14 @@ from typing import Awaitable, Callable
 
 from claude_agent_sdk import (
     AssistantMessage, ClaudeAgentOptions, ClaudeSDKClient,
-    HookMatcher, PermissionResultAllow, PermissionResultDeny, ResultMessage,
+    HookMatcher, PermissionResultAllow, PermissionResultDeny, ResultMessage, delete_session,
 )
 from claude_agent_sdk.types import PermissionRuleValue, PermissionUpdate
 
-from hub import checker
+from hub import checker, transcripts
+from hub.auth import write_private
 from hub.gitrepo import fingerprint, head
-from hub.guard import before_bash
+from hub.guard import before_bash, before_merge_tool
 from hub.terminals import claude_path
 
 logger = logging.getLogger(__name__)
@@ -45,7 +46,9 @@ class Session:
     base: str = ""                   # the commit its work started from
     parent: str = ""                 # checker only: the session it checks
     before: str = ""                 # checker only: the project's state when it began
-    mode: str = "default"           # worker only: a key of MODES
+    mode: str = "default"           # worker only: one of MODES
+    model: str = ""                  # worker only: one of MODELS
+    default_mode: str = "auto"       # central only: for sessions it starts and ones moved here
     check: dict | None = None        # the latest check: {status, session, state}
     auto_updates: bool = True        # central only
     started: bool = False            # has a transcript, so it can be resumed
@@ -57,12 +60,13 @@ class Session:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     pending: dict[str, dict] = field(default_factory=dict)
     queued: list[str] = field(default_factory=list)
+    commands: list[dict] = field(default_factory=list)     # the slash commands it knows
 
     def public(self) -> dict:
         return {
             "id": self.id, "name": self.name, "cwd": self.cwd, "kind": "hub", "role": self.role,
             "check": self.check and {k: self.check[k] for k in ("status", "session")},
-            "mode": self.mode, "queued": self.queued, "auto_updates": self.auto_updates,
+            "mode": self.mode, "model": self.model, "default_mode": self.default_mode, "queued": self.queued, "auto_updates": self.auto_updates,
             "status": "needs_you" if self.pending else self.status,
             "error": self.error, "started_at": int(self.created_at * 1000),
             "pending": [{k: v for k, v in p.items() if not k.startswith("_")}
@@ -84,13 +88,17 @@ def _session_rules(suggestions: list) -> list[PermissionUpdate]:
 
 
 # The permission modes the user can choose. Never bypassPermissions: the page is the approval.
-MODES = ("default", "acceptEdits", "auto")
+MODES = ("default", "acceptEdits", "auto", "plan")
+MODELS = ("", "fable", "opus", "sonnet", "haiku")     # "" is the user's default
+# These start another session inside this one, which the board would lose track of.
+_REPLACES_SESSION = ("/clear", "/reset", "/new")
 
 
 class SessionManager:
     def __init__(self, store: Path, on_change: Callable[[], None],
                  is_open_elsewhere: Callable[[str], Awaitable[bool]],
-                 client_factory=ClaudeSDKClient):
+                 client_factory=ClaudeSDKClient, readable: Path | None = None):
+        self._readable = [str(readable)] if readable else []    # the attached files
         self._store = store
         self.on_change = on_change
         self.central_options: Callable[[], dict] | None = None
@@ -107,16 +115,28 @@ class SessionManager:
             return
         for row in json.loads(self._store.read_text()):
             session = self.sessions[row["id"]] = Session(**row)
+            # The file could have been edited. It must not grant a mode the page doesn't offer.
+            session.mode = session.mode if session.mode in MODES else "default"
+            session.default_mode = session.default_mode if session.default_mode in MODES else "default"
             if session.check and session.check["status"] == "running":
                 session.check["status"] = "failed"      # the hub stopped during it
 
     def save(self) -> None:
-        self._store.parent.mkdir(parents=True, exist_ok=True)
         keys = ("id", "name", "cwd", "created_at", "started", "role", "auto_updates",
-                "base", "parent", "before", "mode", "check")
-        tmp = self._store.with_suffix(".tmp")
-        tmp.write_text(json.dumps([{k: getattr(s, k) for k in keys} for s in self.sessions.values()], indent=1))
-        tmp.replace(self._store)
+                "base", "parent", "before", "mode", "model", "default_mode", "check")
+        write_private(self._store, json.dumps(
+            [{k: getattr(s, k) for k in keys} for s in self.sessions.values()], indent=1))
+
+    @property
+    def default_mode(self) -> str:
+        """What the user last chose for a new session."""
+        return next((s.default_mode for s in self.sessions.values() if s.role == "central"), "default")
+
+    @default_mode.setter
+    def default_mode(self, mode: str) -> None:
+        for s in self.sessions.values():
+            if s.role == "central":
+                s.default_mode = mode
 
     def get(self, session_id: str) -> Session:
         if session_id not in self.sessions:
@@ -125,16 +145,18 @@ class SessionManager:
 
     # -- actions ----------------------------------------------------------
 
-    async def create(self, cwd: str, prompt: str, name: str = "", mode: str = "default") -> Session:
+    async def create(self, cwd: str, prompt: str, name: str = "", mode: str = "",
+                     model: str = "") -> Session:
         path = os.path.realpath(os.path.expanduser(cwd.strip()))
         if not cwd.strip() or not os.path.isdir(path):
             raise HubError(f"Folder not found: {cwd}")
         if not prompt.strip():
             raise HubError("Write what the session should do")
-        if mode not in MODES:
-            raise HubError("Unknown permission mode")
+        mode = mode or self.default_mode
+        if mode not in MODES or model not in MODELS:
+            raise HubError("Unknown permission mode or model")
         title = name.strip() or prompt.strip().splitlines()[0][:60]
-        session = Session(id=str(uuid.uuid4()), name=title, cwd=path, created_at=time.time(), mode=mode,
+        session = Session(id=str(uuid.uuid4()), name=title, cwd=path, created_at=time.time(), mode=mode, model=model,
                           base=await asyncio.to_thread(head, path))
         self.sessions[session.id] = session
         self.save()
@@ -204,7 +226,8 @@ class SessionManager:
             session.name, session.cwd, session.status, session.error = name, cwd, "stopped", ""
         else:
             self.sessions[session_id] = Session(
-                id=session_id, name=name, cwd=cwd, created_at=time.time(), started=True)
+                id=session_id, name=name, cwd=cwd, created_at=time.time(), started=True,
+                mode=self.default_mode)
         self.save()
         self.on_change()
 
@@ -212,6 +235,8 @@ class SessionManager:
         session = self.get(session_id)
         if not text.strip():
             raise HubError("The message is empty")
+        if text.split()[0] in _REPLACES_SESSION:
+            raise HubError("To start with an empty conversation, use New session")
         async with session.lock:  # two quick messages must not start two processes
             if session.task is None or session.task.done():
                 await self._start(session)
@@ -256,6 +281,45 @@ class SessionManager:
         self.save()
         self.on_change()
 
+    async def set_model(self, session_id: str, model: str) -> None:
+        session = self.get(session_id)
+        if session.role != "worker" or model not in MODELS:
+            raise HubError("That model can't be used here")
+        async with session.lock:
+            if session.client:
+                try:
+                    await session.client.set_model(model or None)
+                except Exception as e:
+                    raise HubError(f"Claude Code did not accept the model: {e}") from e
+            session.model = model
+        self.save()
+        self.on_change()
+
+    async def close(self, session_id: str, delete: bool = False) -> None:
+        """Stop a session and take it off the board, with its checks. ``delete`` also deletes
+        Claude Code's saved conversation, for good."""
+        session = self.get(session_id)
+        if session.role == "central":
+            raise HubError("The central Claude can't be closed")
+        if delete and await self._is_open_elsewhere(session_id):
+            raise HubError("This session is open in a terminal. Close it there first.")
+        gone = [session_id, *(s.id for s in self.sessions.values() if s.parent == session_id)]
+        for i in gone:
+            await self.stop(i)
+        self.remove(session_id)
+        if delete:
+            for i in gone:
+                await self.delete_conversation(i)
+
+    async def delete_conversation(self, session_id: str) -> None:
+        if session_id in self.sessions or await self._is_open_elsewhere(session_id):
+            raise HubError("Close the session first")
+        if await asyncio.to_thread(transcripts.find, session_id):
+            try:
+                await asyncio.to_thread(delete_session, session_id)
+            except (OSError, ValueError) as e:
+                raise HubError(f"Could not delete the conversation: {e}") from e
+
     def remove(self, session_id: str) -> None:
         """Take a stopped session and its checks off the board. Claude Code keeps the conversation."""
         session = self.get(session_id)
@@ -271,9 +335,11 @@ class SessionManager:
         await asyncio.gather(*(self.stop(i) for i in list(self.sessions)), return_exceptions=True)
 
     def answer(self, session_id: str, request_id: str, decision: str,
-               answers: dict | None = None, message: str = "") -> None:
-        """Resolve a permission request or a question. Only the page calls this."""
-        request = self.get(session_id).pending.get(request_id)
+               answers: dict | None = None, message: str = "", mode: str = "") -> None:
+        """Resolve a permission request or a question, and with ``mode`` also change what is asked
+        from now on. Only the page calls this."""
+        session = self.get(session_id)
+        request = session.pending.get(request_id)
         if not request or request["_future"].done():
             raise HubError("That request was already answered or withdrawn")
         if decision == "deny":
@@ -284,7 +350,15 @@ class SessionManager:
                 raise HubError("Answer every question first")
             result = PermissionResultAllow(updated_input={**request["_input"], "answers": answers})
         elif decision == "allow":
-            result = PermissionResultAllow(updated_input=request["_input"])
+            if mode and (mode not in MODES or session.role != "worker"):
+                raise HubError("That permission mode can't be used here")
+            if request["tool"] == "ExitPlanMode":       # planning is over, so something else must apply
+                mode = mode or "default"
+            change = [PermissionUpdate(type="setMode", mode=mode, destination="session")] if mode else None
+            result = PermissionResultAllow(updated_input=request["_input"], updated_permissions=change)
+            if mode:
+                session.mode = mode
+                self.save()
         elif decision == "allow_session" and request["_rules"]:
             result = PermissionResultAllow(updated_input=request["_input"], updated_permissions=request["_rules"])
         else:
@@ -324,7 +398,9 @@ class SessionManager:
             specific = {
                 "system_prompt": {"type": "preset", "preset": "claude_code"},
                 "setting_sources": ["user", "project", "local"],
-                "hooks": {"PreToolUse": [HookMatcher(matcher="Bash", hooks=[before_bash], timeout=120)]},
+                "hooks": {"PreToolUse": [HookMatcher(matcher="Bash|Monitor", hooks=[before_bash], timeout=120),
+                                         HookMatcher(matcher="mcp__.*merge_pull_request.*", hooks=[before_merge_tool])]},
+                "model": session.model or None,
             }
         options = ClaudeAgentOptions(
             cwd=session.cwd,
@@ -332,11 +408,16 @@ class SessionManager:
             permission_mode=session.mode,
             can_use_tool=self._permission_callback(session),
             stderr=lambda line: logger.debug("%s: %s", session.id, line),
+            add_dirs=[] if session.role == "central" else self._readable,
             **identity, **specific,
         )
         try:
             async with self._client_factory(options) as client:
                 session.client = client
+                session.commands = [
+                    {k: c.get(k) or "" for k in ("name", "description", "argumentHint")}
+                    for c in (await client.get_server_info() or {}).get("commands") or []
+                    if "/" + c.get("name", "") not in _REPLACES_SESSION]
                 session.ready.set()
                 async for message in client.receive_messages():
                     if isinstance(message, AssistantMessage):
