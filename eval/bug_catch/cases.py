@@ -1,7 +1,6 @@
 """Bugs planted in working code: (id, task, file, old, new).
 
-The code in code/ is what the team wrote in benchmark run 20261224-180350, with the
-coding agent's own tests. Each bug breaks a rule the task states, and the task's
+The code in code/ was written by a coding agent for the tasks in tasks/, with its own tests. Each bug breaks a rule the task states, and the task's
 hidden tests catch each one (tests/test_bug_catch.py checks that). The clean cases
 must NOT be rejected.
 """

@@ -1,29 +1,24 @@
 #!/usr/bin/env python3
-"""Do the checking stages still catch bugs, and what do they cost?
+"""Does the hub's checker (hub/checker.py) catch bugs, and what does it cost?
 
-The head-to-head benchmark can't answer that: the coding agent usually gets the
-code right, so weaker checking scores the same and only looks cheaper. Here the
-code is already written, with one planted bug (or none), and only the stages after
-coding run: they must reject the buggy versions and accept the clean ones.
+The code is already written, with one planted bug or none. The checker must report the
+buggy versions and pass the clean ones. The workspace holds what a session that made this
+mistake would have left: real code and tests, minus the tests that would have exposed it.
 
-The workspace holds what a coding agent that made this mistake would have left:
-its real code and tests, minus the tests that would have exposed the bug.
-
-    python eval/bug_catch/run.py                      # all cases, 5 at a time
+    python eval/bug_catch/run.py                      # all 15 cases, 5 at a time
     python eval/bug_catch/run.py --only cron_star_step_is_unrestricted
-    python eval/bug_catch/run.py --code /path/to/other/checkout   # compare versions
-    python eval/bug_catch/run.py --verifier-only --verifier-model claude-opus-5-6 \\
-        --verifier-model claude-sonnet-5-6     # what the verifier catches when QA missed it
+    python eval/bug_catch/run.py --model opus --model sonnet     # compare models
+    python eval/bug_catch/run.py --build-only         # prepare the cases, no model calls
 
-Costs real model usage. Prints a table and writes eval/bench/runs/bugs-<time>.json.
+Costs real model usage. Prints a table and writes eval/bug_catch/runs/bugs-<time>.json.
 """
 from __future__ import annotations
 
 import argparse
 import ast
+import asyncio
 import concurrent.futures
 import contextlib
-import contextvars
 import json
 import os
 import shutil
@@ -35,9 +30,8 @@ import xml.etree.ElementTree as ET
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
-TASKS = os.path.join(ROOT, "eval", "bench", "tasks")
-RUNS = os.path.join(ROOT, "eval", "bench", "runs")
-CHECKING_STAGES = ("test_designer", "qa", "verifier")
+TASKS = os.path.join(HERE, "tasks")
+RUNS = os.path.join(HERE, "runs")
 
 
 def _git(ws: str, *args: str) -> str:
@@ -46,12 +40,12 @@ def _git(ws: str, *args: str) -> str:
         cwd=ws, check=True, capture_output=True, text=True).stdout.strip()
 
 
-def _failing_tests(ws: str) -> set[str]:
+def _failing_tests(ws: str, *args: str) -> set[str]:
     """Names of the test functions that fail in *ws*."""
     with tempfile.TemporaryDirectory() as tmp:
         xml = os.path.join(tmp, "r.xml")
         r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
-                            f"--junitxml={xml}"], cwd=ws, capture_output=True, text=True,
+                            f"--junitxml={xml}", *args], cwd=ws, capture_output=True, text=True,
                            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}, timeout=120)
         if r.returncode not in (0, 1):
             raise RuntimeError(f"tests did not run: {r.stdout[-800:]}{r.stderr[-400:]}")
@@ -71,6 +65,16 @@ def _drop_tests(path: str, names: set[str]) -> None:
     ast.parse(text)
     with open(path, "w", encoding="utf-8") as f:
         f.write(text)
+
+
+def hidden_failures(ws: str, task: str) -> set[str]:
+    """Which of the task's hidden tests fail in *ws*."""
+    dest = os.path.join(ws, "hidden_tests")
+    shutil.copytree(os.path.join(TASKS, task, "hidden"), dest)
+    try:
+        return _failing_tests(ws, "-o", "python_files=bench_hidden_*.py", "hidden_tests")
+    finally:
+        shutil.rmtree(dest)
 
 
 def build(case: tuple, ws: str) -> tuple[str, int]:
@@ -104,10 +108,7 @@ def build(case: tuple, ws: str) -> tuple[str, int]:
     return start, len(failing)
 
 
-_verifier_model: contextvars.ContextVar[str] = contextvars.ContextVar("m", default="")
-
-
-def prepare(case: tuple, scratch: str, model: str = "", verifier_only: bool = False) -> dict:
+def prepare(case: tuple, scratch: str, model: str = "") -> dict:
     name, task_name = case[:2]
     if model:
         name += f"--{model}"
@@ -118,79 +119,56 @@ def prepare(case: tuple, scratch: str, model: str = "", verifier_only: bool = Fa
     with open(os.path.join(TASKS, task_name, "task.json")) as f:
         description = json.load(f)["description"]
     return {"name": name, "bug": bool(case[2]), "folder": folder, "ws": ws, "start": start,
-            "removed": removed, "description": description, "model": model,
-            "verifier_only": verifier_only}
+            "removed": removed, "description": description, "model": model}
 
 
 @contextlib.contextmanager
 def answers_locked():
     """The agents can read files outside their workspace; keep the answers out of reach."""
-    folders = [d for d in (TASKS, RUNS, HERE) if os.path.isdir(d)]
-    for d in folders:
-        os.chmod(d, 0o000)
+    os.chmod(HERE, 0o000)
     try:
         yield
     finally:
-        for d in folders:
-            os.chmod(d, 0o755)
+        os.chmod(HERE, 0o755)
+
+
+async def _ask(case: dict):
+    from claude_agent_sdk import ClaudeAgentOptions, ResultMessage, query
+    from hub import checker
+    from hub.terminals import claude_path
+
+    specific = checker.options()
+    if case["model"]:
+        specific["model"] = case["model"]
+    options = ClaudeAgentOptions(cwd=case["ws"], cli_path=claude_path(), permission_mode="dontAsk", **specific)
+    result = None
+    async for message in query(prompt=checker.prompt(case["description"], case["start"]), options=options):
+        if isinstance(message, ResultMessage):
+            result = message        # no early return: let the session close properly
+    return result
 
 
 def check(case: dict) -> dict:
-    """Run the checking stages of build_and_test on one prepared case."""
-    from db.manager import DatabaseManager
-    from db.schema import initialize_db
-    from orchestrator.agent_registry import registry
-    from orchestrator.failure_predicates import FAILURE_PREDICATES
-    from orchestrator.router import PIPELINE_TEMPLATES
-    from agents.qa.agent import QAAgent
-    from agents.test_designer.agent import TestDesignerAgent
-    from agents.verifier.agent import VerifierAgent
-    from main import seed_risk_rules
-    from utils.llm_client import current_agent, get_stage_usage, reset_task_cost
-    from utils.result_types import CodingResult, QAResult
+    """Run the checker on one prepared case."""
+    from hub import checker
+    from hub.gitrepo import fingerprint
 
-    name = case["name"]
-    dbp = os.path.join(case["folder"], "t.db")
-    initialize_db(dbp)
-    db = DatabaseManager(dbp)
-    seed_risk_rules(db)
-    db.create_task(name, case["description"], workspace_path=case["ws"])
-    db.update_task_fields(name, original_commit=case["start"])
-    agents = {"test_designer": TestDesignerAgent(db), "qa": QAAgent(db),
-              "verifier": VerifierAgent(db)}
-    outputs = {"coding": CodingResult(success=True, completed_steps=["implemented the task"])}
-    if case["verifier_only"]:
-        outputs["qa"] = QAResult(overall_status="passed", test_strategy="pytest",
-                                 summary="All existing tests pass. No tests added.")
-    _verifier_model.set(case["model"])
-    out = {"case": name, "bug": case["bug"], "caught_by": "", "error": ""}
-    reset_task_cost()
-    t0 = time.time()
+    out = {"case": case["name"], "bug": case["bug"], "verdict": "", "error": "", "cost": 0.0}
+    before, t0 = fingerprint(case["ws"]), time.time()
     try:
-        for stage in PIPELINE_TEMPLATES["build_and_test"].stages:
-            if stage.agent not in CHECKING_STAGES or stage.agent in outputs:
-                continue
-            current_agent.set(stage.agent)
-            inputs = registry.get(stage.agent).resolve_inputs(db.get_task(name), outputs, db)
-            result = agents[stage.agent].run(**inputs)
-            outputs[stage.agent] = result
-            if stage.agent == "verifier":
-                out["oracles"] = [{k: o.get(k) for k in ("criterion", "passed", "output", "recheck")}
-                                  for o in result.oracles]
-            predicate = FAILURE_PREDICATES.get(stage.failure_predicate or "")
-            if predicate and predicate(result):
-                out["caught_by"] = stage.agent
-                out["detail"] = str(getattr(result, "unmet_criteria", None)
-                                    or [r for r in getattr(result, "results", [])
-                                        if r.get("status") in ("failed", "error")])[:1500]
-                break
+        result = asyncio.run(asyncio.wait_for(_ask(case), 1200))
+        out["cost"], out["report"] = round(result.total_cost_usd or 0, 4), result.result or ""
+        out["verdict"] = checker.verdict(out["report"])
+        if result.is_error:
+            out["error"] = out["report"][:300] or result.subtype
+        elif out["verdict"] == "unclear":
+            out["error"] = "no clear verdict"
+        elif fingerprint(case["ws"]) != before:
+            out["error"] = "the checker changed the project"
     except Exception as e:  # noqa: BLE001 — reported, never counted as a catch
         out["error"] = f"{type(e).__name__}: {e}"[:300]
     out["seconds"] = round(time.time() - t0)
-    out["cost_by_stage"] = {a: round(u["cost_usd"], 4) for a, u in get_stage_usage().items()}
-    out["cost"] = round(sum(out["cost_by_stage"].values()), 4)
-    print(f"[bugs] {name}: {out['error'] or out['caught_by'] or 'accepted'} "
-          f"${out['cost']:.2f} {out['seconds']}s", flush=True)
+    print(f"[bugs] {case['name']}: {out['error'] or out['verdict']} ${out['cost']:.2f} {out['seconds']}s", flush=True)
     return out
 
 
@@ -199,12 +177,11 @@ def summary(rows: list[dict]) -> str:
     bugs, clean = [r for r in ok if r["bug"]], [r for r in ok if not r["bug"]]
     lines = ["| Case | Result | Cost | Time |", "|---|---|---|---|"]
     for r in rows:
-        verdict = r["error"] or (f"rejected by {r['caught_by']}" if r["caught_by"] else "accepted")
-        good = not r["error"] and bool(r["caught_by"]) == r["bug"]
-        lines.append(f"| {r['case']} | {'✅' if good else '❌'} {verdict} | ${r['cost']:.2f} "
+        good = not r["error"] and (r["verdict"] == "problems") == r["bug"]
+        lines.append(f"| {r['case']} | {'✅' if good else '❌'} {r['error'] or r['verdict']} | ${r['cost']:.2f} "
                      f"| {r['seconds']}s |")
-    lines += ["", f"Bugs caught: {sum(bool(r['caught_by']) for r in bugs)}/{len(bugs)}. "
-              f"Clean code wrongly rejected: {sum(bool(r['caught_by']) for r in clean)}/{len(clean)}. "
+    lines += ["", f"Bugs caught: {sum(r['verdict'] == 'problems' for r in bugs)}/{len(bugs)}. "
+              f"Clean code wrongly rejected: {sum(r['verdict'] == 'problems' for r in clean)}/{len(clean)}. "
               f"Errors: {len(rows) - len(ok)}. Cost: ${sum(r['cost'] for r in rows):.2f}."]
     return "\n".join(lines)
 
@@ -213,36 +190,26 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--only", action="append", help="case id (repeatable)")
     ap.add_argument("--jobs", type=int, default=5)
-    ap.add_argument("--code", default=ROOT, help="checkout whose agents to run")
-    ap.add_argument("--verifier-only", action="store_true",
-                    help="skip QA and tell the verifier it found nothing")
-    ap.add_argument("--verifier-model", action="append",
-                    help="model for the verifier (repeat to compare several)")
+    ap.add_argument("--model", action="append", help="repeat to compare several")
     ap.add_argument("--build-only", action="store_true", help="prepare the cases, no model calls")
     args = ap.parse_args()
-    from dotenv import load_dotenv
-    load_dotenv(os.path.join(ROOT, ".env"))     # another checkout has no .env of its own
-    sys.path.insert(0, os.path.abspath(args.code))
-    # By path, so that --code decides where every other import comes from.
-    import importlib.util
-    spec = importlib.util.spec_from_file_location("bug_cases", os.path.join(HERE, "cases.py"))
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    cases = [c for c in mod.CASES if not args.only or c[0] in args.only]
+    sys.path.insert(0, ROOT)
+    from eval.bug_catch.cases import CASES
+    from hub.__main__ import clean_environment
+    clean_environment()
+    cases = [c for c in CASES if not args.only or c[0] in args.only]
     # Outside the repo: no answers or CLAUDE.md in a parent folder.
     scratch = os.path.realpath(tempfile.mkdtemp(prefix="work-"))
     try:
         with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
             ready = list(pool.map(
-                lambda cm: prepare(cm[0], scratch, cm[1], args.verifier_only),
-                [(c, m) for m in args.verifier_model or [""] for c in cases]))
+                lambda cm: prepare(cm[0], scratch, cm[1]),
+                [(c, m) for m in args.model or [""] for c in cases]))
             for case in ready:
                 print(f"{case['name']}: ready, {case['removed']} coder test(s) removed")
             if args.build_only:
                 return 0
-            import agents.qa.agent, agents.verifier.agent, orchestrator.router  # noqa: E401,F401
-            configured = agents.verifier.agent.model_for
-            agents.verifier.agent.model_for = lambda a: _verifier_model.get() or configured(a)
+            import hub.checker, hub.terminals  # noqa: E401,F401 (before the lock)
             with answers_locked():
                 rows = list(pool.map(check, ready))
     finally:
@@ -250,7 +217,7 @@ def main() -> int:
     os.makedirs(RUNS, exist_ok=True)
     path = os.path.join(RUNS, time.strftime("bugs-%Y%m%d-%H%M%S.json"))
     with open(path, "w") as f:
-        json.dump({"code": os.path.abspath(args.code), "rows": rows}, f, indent=2)
+        json.dump({"rows": rows}, f, indent=2)
     print("\n" + summary(rows) + f"\n\nwrote {path}")
     return 0
 

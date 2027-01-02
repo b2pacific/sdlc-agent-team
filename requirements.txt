@@ -1,24 +1,7 @@
-# Core
-openai>=1.0.0
-claude-agent-sdk
-pydantic
-python-dotenv
-
-# Phase 1 — Chat Interface
+claude-agent-sdk>=0.1.68
 fastapi
 uvicorn[standard]
 
-# Phase 3 — Productivity (Google Gmail + Calendar)
-google-auth
-google-auth-oauthlib
-google-api-python-client
-
-# Phase 4 — Content Creator
-tweepy
-
-# Phase 5 — Research Upgrade
-youtube-transcript-api
-feedparser
-
-# Phase 6 — Knowledge Agent (Second Brain)
-pypdf
+# Tests
+pytest
+httpx

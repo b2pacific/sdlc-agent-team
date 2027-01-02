@@ -27,6 +27,7 @@ workspace/
 outputs/
 eval/runs/
 eval/bench/runs/
+eval/bug_catch/runs/
 plans/
 code_reviews/
 qa_reports/
@@ -36,3 +37,6 @@ locks/
 # Local tool state (editor/assistant settings, code graph cache)
 .claude/
 .code-review-graph/
+
+# Session hub: names and folders of the sessions it runs
+/hub_data/
