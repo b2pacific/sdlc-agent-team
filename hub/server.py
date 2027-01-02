@@ -351,6 +351,8 @@ def create_app(store: Path | None = None, **board_options) -> FastAPI:
     async def send(session_id: str, req: Message):
         central, text = app.state.board.central, with_files(req.text, req.files)
         if session_id == central.session.id:
+            if text.strip() == "/clear":
+                return {"id": (await central.clear()).id}
             central.ask(text)
         else:
             await manager().send(session_id, text)
@@ -419,6 +421,10 @@ def create_app(store: Path | None = None, **board_options) -> FastAPI:
     async def move(session_id: str):
         await app.state.board.move_to_hub(session_id)
         return {"ok": True}
+
+    @app.post("/api/clear-central", dependencies=auth)
+    async def clear_central():
+        return {"id": (await app.state.board.central.clear()).id}
 
     @app.post("/api/auto-updates", dependencies=auth)
     async def auto_updates(req: AutoUpdates):

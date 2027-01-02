@@ -98,6 +98,7 @@
     <div id="top" hidden>
       <div><h2 id="title"></h2><div class="meta" id="about"></div><div class="meta" id="checked"></div><div id="prs"></div><div class="bad" id="failure"></div></div>
       <label id="auto"><input type="checkbox" id="autoBox"> Automatic updates</label>
+      <button id="clear">Clear chat</button>
       <div class="row" id="actions">
         <button id="check">Check work</button><button id="findings" class="primary">Send findings to session</button>
         <button id="draft">Open draft PR</button><button id="fix" class="primary">Fix PR issues</button>
@@ -291,7 +292,7 @@ function renderDetail() {
     return;
   }
   const mine = s.kind === "hub", main = s.role === "central";
-  $("auto").hidden = !main; $("autoBox").checked = !!s.auto_updates;
+  $("auto").hidden = $("clear").hidden = !main; $("clear").disabled = !s.last_text && s.status === "stopped"; $("autoBox").checked = !!s.auto_updates;
   $("title").textContent = s.name;
   $("about").textContent = main ? "Reports on every session and gives them work. Only you can approve." : [s.cwd, s.branch].filter(Boolean).join(" · ");
   $("failure").textContent = s.error || "";
@@ -420,9 +421,10 @@ $("send").onsubmit = async e => {
   const files = composer.files;
   if (!text.trim() && !files.length || button.disabled) return;
   stopSpeaking(); button.disabled = true; $("commands").hidden = true;
-  if (await attempt(() => api(`/${id}/messages`, { text, files: files.map(f => f.id) }))) {
+  let cleared;
+  if (await attempt(async () => { cleared = (await api(`/${id}/messages`, { text, files: files.map(f => f.id) })).id; })) {
     if (id !== selected) drafts.delete(id);
-    else { $("text").value = ""; composer.files = []; composer.show(); }
+    else { $("text").value = ""; composer.files = []; composer.show(); if (cleared) select(cleared); }
   }
   button.disabled = false;
 };
@@ -551,6 +553,11 @@ const DELETE = "The saved conversation is deleted for good, also for the termina
 $("delete").onclick = async () => {
   const s = sessions.find(x => x.id === selected), id = selected;
   if (await sure(`Delete “${s.name}”?`, DELETE, "Delete for good")) leave(id, "delete");
+};
+
+$("clear").onclick = async () => {
+  if (await sure("Clear the chat with Central Claude?", "It stops what it is doing and starts again without remembering this chat. Your other sessions go on. The old chat stays under Past conversations, where you can delete it.", "Clear chat"))
+    attempt(async () => { const old = selected, { id } = await api("/clear-central", {}, "/api"); select(id); drafts.delete(old); });
 };
 
 let past = [];

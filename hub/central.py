@@ -70,12 +70,30 @@ class Central:
         self._events: dict[str, tuple[float, str]] = {}
         self._last_prs: dict[str, list[str]] = {}
         home.mkdir(parents=True, exist_ok=True)
+        self._home = home
         found = [s for s in manager.sessions.values() if s.role == "central"]
-        self.session = found[0] if found else Session(
-            id=str(uuid.uuid4()), name="Central Claude", cwd=str(home), created_at=time.time(), role="central")
+        self.session = found[0] if found else self._new_session()
         manager.sessions[self.session.id] = self.session
         manager.central_options = self._options
         manager.on_turn_end = self._turn_ended
+
+    def _new_session(self) -> Session:
+        return Session(id=str(uuid.uuid4()), name="Central Claude", cwd=str(self._home), created_at=time.time(),
+                       role="central")
+
+    async def clear(self) -> Session:
+        """Start over with an empty conversation. The user's settings and the saved conversation are kept."""
+        old, new = self.session, self._new_session()
+        new.auto_updates, new.default_mode = old.auto_updates, old.default_mode
+        self._queue.clear()
+        self._events.clear()
+        self._user_turn = False
+        self.session = new
+        del self._manager.sessions[old.id]
+        self._manager.sessions[new.id] = new
+        self._manager.save()
+        await self._manager.end(old)
+        return new
 
     # -- messages in ------------------------------------------------------
 
@@ -154,11 +172,14 @@ class Central:
             if not item:
                 continue
             text, self._user_turn = item
+            session = self.session
             try:
-                await self._manager.send(self.session.id, text)
+                await self._manager.send(session.id, text)
             except HubError as e:
+                if session is not self.session:
+                    continue        # cleared meanwhile
                 self._user_turn = False
-                self.session.status, self.session.error = "error", str(e)
+                session.status, session.error = "error", str(e)
                 self._manager.on_change()
 
     # -- tools ------------------------------------------------------------

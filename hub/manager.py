@@ -259,7 +259,9 @@ class SessionManager:
 
     async def stop(self, session_id: str) -> None:
         """End the process. The conversation is kept and resumes on the next message."""
-        session = self.get(session_id)
+        await self.end(self.get(session_id))
+
+    async def end(self, session: Session) -> None:
         if session.task and not session.task.done():
             session.task.cancel()
             await asyncio.gather(session.task, return_exceptions=True)

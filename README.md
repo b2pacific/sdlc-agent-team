@@ -30,7 +30,7 @@ connects to it and asks for its login token. Keep this folder where it is: the a
 
 - **Central Claude:** reports on every session, suggests what to do next, and starts, messages or checks
   sessions when you ask. It tells you when a session finishes, fails or needs you. Those automatic updates
-  use your Claude quota and can be turned off in the chat.
+  use your Claude quota and can be turned off in the chat. **Clear chat**, or `/clear`, starts it over.
 - **Every session on one board:** project, branch, status and latest reply, with what needs you first.
   Sessions in your terminals appear too.
   Sessions that scripts run (`claude -p`) are listed apart, collapsed.

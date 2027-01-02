@@ -616,3 +616,33 @@ def test_scripts_cause_no_updates(tmp_path, monkeypatch):
         c.observe([row("idle", scripted=True)])
         assert not c._events
     run_central(tmp_path, scenario, monkeypatch)
+
+
+def test_clearing_the_central_chat_starts_over(tmp_path, monkeypatch):
+    async def scenario(m, c):
+        worker = await m.create(str(tmp_path), "hello")
+        c.set_auto_updates(False)
+        m.default_mode = "acceptEdits"
+        old = c.session
+        c.ask("ask Bash")
+        await until(lambda: old.pending)
+        c.ask("never sent")
+        new = await c.clear()
+        assert new is c.session and new.id != old.id and old.id not in m.sessions and old.task.done()
+        assert (new.auto_updates, m.default_mode, c.session.queued) == (False, "acceptEdits", [])
+        assert not worker.task.done(), "other sessions go on"
+        assert await decision(c, "SendMessage") == "deny"
+        c.ask("fresh")
+        await until(lambda: new.started and new.status == "idle")
+        assert FakeClient.made[-1].options.session_id == new.id and FakeClient.made[-1].inbox.empty()
+    run_central(tmp_path, scenario, monkeypatch)
+
+
+def test_clear_as_a_command(app_client):
+    headers = {"Authorization": f"Bearer {TOKEN}"}
+    central = app_client.app.state.board.central
+    old = central.session.id
+    reply = app_client.post(f"/api/sessions/{old}/messages", json={"text": "/clear"}, headers=headers)
+    assert reply.json()["id"] == central.session.id != old and not FakeClient.made
+    assert app_client.post("/api/clear-central", headers=headers, json={}).json()["id"] == central.session.id
+    assert app_client.post("/api/clear-central", json={}).status_code == 401
