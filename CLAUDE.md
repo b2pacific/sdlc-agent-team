@@ -18,17 +18,20 @@ model can't: seeing all sessions, the user's approval, and an independent look a
 | `hub/checker.py` | Prompt and limits of the independent check |
 | `hub/guard.py`, `hub/secret_scan.py` | What is looked at before a session pushes |
 | `hub/pulls.py` | Pull requests of each session and what they need |
-| `hub/auth.py` | Login secret, Host and Origin checks |
+| `hub/auth.py` | Login tokens, Host and Origin checks |
+| `hub/uploads.py` | Files the user attaches |
 | `hub/static/index.html` | The whole page |
+| `desktop/` | The Mac app: a window around the page that starts the hub, with notifications and voice |
 | `eval/bug_catch/` | Planted bugs that measure the checker |
 
 ## Must stay true
 
 - Only the user approves. The central Claude has no approval tool and is told to say so.
-- Permission modes are chosen only on the page, and `bypassPermissions` is never offered.
+- A login token is never written to disk or given to a session, which could use it to approve its own requests.
+- Permission modes are chosen only on the page (sessions the central Claude starts get the user's last choice), and `bypassPermissions` is never offered.
 - The central Claude acts (`ACT_TOOLS`) only in a turn the user started, because session output can contain
   someone else's instructions. Comments on pull requests are never passed to it, only counts.
-- The server listens on loopback only, and every route except the page itself needs the secret.
+- The server listens on loopback only, and every route except the page itself needs a login token.
 - Closing a terminal session: only when idle, only a process verified to be Claude, never forced.
 - The secret scan fails closed: if the commits can't be listed, nothing is pushed. Findings never contain the secret.
 - A check doesn't count if tracked files changed while it ran.

@@ -20,6 +20,12 @@ _GIT_VALUE_OPTIONS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--
 _PUSH_VALUE_OPTIONS = {"-o", "--push-option", "--repo", "--receive-pack", "--exec"}
 _MAKES_COMMITS = {"commit", "merge", "rebase", "cherry-pick", "am", "revert", "pull", "reset", "checkout", "switch"}
 _SHELLS = {"bash", "sh", "zsh", "eval", "xargs"}
+_KEYWORDS = {"if", "then", "elif", "else", "do", "while", "until", "!", "{", "time", "coproc"}
+_WRAPPERS = {"env", "command", "builtin", "exec", "nohup", "sudo", "doas", "nice", "timeout", "gtimeout", "noglob",
+             "caffeinate", "stdbuf", "setsid", "arch"}
+_GH_VALUE_OPTIONS = {"-R", "--repo", "--hostname"}
+_MERGES = re.compile(r"/merges?\b|mergePullRequest|enablePullRequestAutoMerge|enqueuePullRequest|mergeBranch")
+_MERGE_REASON = "This merges a pull request."
 _ALONE = "Run git push as a command of its own, with the branch name written out, so it can be checked."
 
 
@@ -49,9 +55,30 @@ def _segments(command: str) -> list[list[str]]:
 
 
 def _program(words: list[str]) -> list[str]:
-    while words and re.match(r"\w+=", words[0]):
-        words = words[1:]
+    """The command that really runs: without assignments, shell keywords and wrappers like env."""
+    while words:
+        if re.match(r"\w+=", words[0]) or words[0] in _KEYWORDS:
+            words = words[1:]
+        elif os.path.basename(words[0]) in _WRAPPERS:
+            names = [os.path.basename(w) for w in words]
+            inner = next((i for i, n in enumerate(names) if i and n in {"git", "gh", *_SHELLS}), None)
+            if inner is None:
+                break
+            words = words[inner:]
+        else:
+            break
     return [os.path.basename(words[0]), *words[1:]] if words else []
+
+
+def _gh_words(args: list[str]) -> list[str]:
+    """The subcommand and arguments of gh, without options, which may come before it."""
+    words, rest = [], iter(args)
+    for a in rest:
+        if a in _GH_VALUE_OPTIONS:
+            next(rest, None)
+        elif not a.startswith("-"):
+            words.append(a)
+    return words
 
 
 def _check_push(folder: str, args: list[str]) -> str:
@@ -125,8 +152,10 @@ def review(command: str, folder: str) -> str:
         name, args = words[0], words[1:]
         if name == "cd":
             folder = os.path.join(folder, os.path.expanduser(args[0])) if args else os.path.expanduser("~")
-        elif name in _SHELLS and any(re.search(r"\bgit\b.*\bpush\b", a, re.S) for a in args):
+        elif name in _SHELLS and re.search(r"\bgit\b.*\bpush\b", " ".join(args), re.S):
             raise Blocked(_ALONE)
+        elif name in _SHELLS and re.search(r"\bgh\b.*\bmerge|\bgh\b.*" + _MERGES.pattern, " ".join(args), re.S):
+            confirm = confirm or _MERGE_REASON
         elif name == "git":
             where = folder
             while args and args[0].startswith("-"):
@@ -138,10 +167,10 @@ def review(command: str, folder: str) -> str:
                     raise Blocked("Commit first, then push in a separate command: the commits are checked before a push.")
                 confirm = confirm or _check_push(where, args[1:])
             changed = changed or bool(args) and args[0] in _MAKES_COMMITS
-        elif name == "gh" and len(args) > 1:
-            if args[:2] == ["pr", "merge"]:
-                confirm = confirm or "This merges a pull request."
-            elif args[1] in ("create", "comment", "edit", "review") and (kinds := secret_scan.kinds_in(command)):
+        elif name == "gh" and len(gh := _gh_words(args)) > 1:
+            if gh[:2] == ["pr", "merge"] or gh[0] == "api" and _MERGES.search(" ".join(args)):
+                confirm = confirm or _MERGE_REASON
+            elif gh[1] in ("create", "comment", "edit", "review") and (kinds := secret_scan.kinds_in(command)):
                 raise Blocked(f"Not sent: the text seems to contain a secret ({', '.join(kinds)}).")
     return confirm
 
@@ -153,6 +182,15 @@ async def before_bash(data, _tool_use_id, _context) -> dict:
         decision = "ask"
     except Blocked as e:
         decision, reason = "deny", str(e)
+    return _decide(decision, reason)
+
+
+async def before_merge_tool(_data, _tool_use_id, _context) -> dict:
+    """The same for connectors that can merge, such as GitHub's."""
+    return _decide("ask", _MERGE_REASON)
+
+
+def _decide(decision: str, reason: str) -> dict:
     if not reason:
         return {}   # the user's normal permission rules decide
     return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": decision,

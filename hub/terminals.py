@@ -66,6 +66,18 @@ async def close_terminal_session(session_id: str, list_sessions=None) -> None:
     raise CloseError("The session did not exit. Exit it in its terminal, then start it again from there")
 
 
+async def _processes(pids: list[int]) -> dict[int, tuple[int, bool]]:
+    """pid -> (parent, whether it has a terminal)"""
+    if not pids:
+        return {}
+    proc = await asyncio.create_subprocess_exec(
+        "ps", "-o", "pid=,ppid=,tty=", "-p", ",".join(map(str, pids)),
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    lines = (await proc.communicate())[0].decode(errors="replace").splitlines()
+    return {int(pid): (int(parent), "?" not in tty and tty != "-")
+            for pid, parent, tty in (line.split() for line in lines if len(line.split()) == 3)}
+
+
 async def list_terminal_sessions() -> list[dict]:
     """Every session ``claude agents --json`` reports. Raises RuntimeError on failure:
     an empty board must never mean "could not check"."""
@@ -89,9 +101,12 @@ async def list_terminal_sessions() -> list[dict]:
         rows = json.loads(out)
     except ValueError:
         raise RuntimeError("Could not read the session list from claude") from None
+    found = await _processes([r["pid"] for r in rows if isinstance(r.get("pid"), int)])
     return [
         {
             "id": r["sessionId"],
+            # A script or another app runs it: nobody can type in it.
+            "scripted": r.get("kind") != "background" and not found.get(r.get("pid"), (0, True))[1],
             "name": r.get("name") or "Untitled session",
             "cwd": r.get("cwd") or "",
             # Any state we don't know is one where the session is not simply running.
@@ -102,4 +117,5 @@ async def list_terminal_sessions() -> list[dict]:
             "started_at": r.get("startedAt"),
         }
         for r in rows if r.get("sessionId")
+        and found.get(r.get("pid"), (0, True))[0] != os.getpid()     # the hub's own, known to the manager
     ]

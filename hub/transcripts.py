@@ -76,8 +76,28 @@ def _entries(row: dict):
         if kind == "text" and block.get("text", "").strip():
             yield {"role": row["type"], "text": block["text"], "at": when}
         elif kind == "tool_use":
-            yield {"role": "tool", "tool": block.get("name", ""),
+            yield {"role": "tool", "tool": block.get("name", ""), "id": block.get("id", ""),
                    "text": tool_detail(block.get("input") or {}), "at": when}
+
+
+def tool_call(session_id: str, tool_id: str, limit: int = 20_000) -> dict:
+    """What one tool call did in full: its input and its result."""
+    found = {"input": {}, "output": "", "error": False}
+    path = find(session_id)
+    for row in _tail_rows(path, VIEW_BYTES) if path else ():
+        content = (row.get("message") or {}).get("content")
+        for block in content if isinstance(content, list) else []:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "tool_use" and block.get("id") == tool_id:
+                found["input"] = {k: v[:limit] if isinstance(v, str) else v
+                                  for k, v in (block.get("input") or {}).items()}
+            elif block.get("type") == "tool_result" and block.get("tool_use_id") == tool_id:
+                out = block.get("content") or ""
+                if isinstance(out, list):
+                    out = "\n".join(b.get("text") or f"[{b.get('type')}]" for b in out if isinstance(b, dict))
+                found["output"], found["error"] = str(out)[:limit], bool(block.get("is_error"))
+    return found
 
 
 def resume_folder(session_id: str) -> str | None:

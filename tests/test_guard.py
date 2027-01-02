@@ -150,3 +150,29 @@ def test_found(ws, name, text):
 def test_not_found(ws, name, text):
     commit(ws, name, text)
     assert scan_unpublished(str(ws)) == []
+
+
+@pytest.mark.parametrize("command", [
+    "if true; then git push origin main; fi", "for i in 1; do git push origin main; done", "{ git push origin main; }",
+    "! git push origin main", "time git push origin main", "env A=b git push origin main", "command git push origin main",
+    "sudo -u me /usr/bin/git push origin main", "timeout 30 git push origin main", "nohup git push origin main &"])
+def test_a_push_is_seen_behind_keywords_and_wrappers(ws, command):
+    assert "main branch" in review(command, str(ws))
+
+
+@pytest.mark.parametrize("command", [
+    "gh pr merge 1", "gh -R o/r pr merge 1", "gh pr -R o/r merge 1 --squash", "env gh pr merge 1", "bash -c 'gh pr merge 1'",
+    "gh api -X PUT repos/o/r/pulls/1/merge", "gh api graphql -f query='mutation{mergePullRequest(input:{})}'"])
+def test_every_way_to_merge_asks(ws, command):
+    assert "merges" in review(command, str(ws))
+
+
+@pytest.mark.parametrize("command", ["gh pr view 1", "gh -R o/r pr list", "gh api repos/o/r/pulls/1", "env | grep git",
+                                     "git commit -m 'push it'", "git stash push", "time ls"])
+def test_ordinary_commands_are_left_alone(ws, command):
+    assert review(command, str(ws)) == ""
+
+
+def test_xargs_cannot_hide_a_push(ws):
+    with pytest.raises(Blocked):
+        review("echo main | xargs git push origin", str(ws))

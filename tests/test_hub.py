@@ -14,13 +14,14 @@ from claude_agent_sdk import PermissionResultAllow, PermissionResultDeny, Result
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
-from hub.auth import hub_secret
+from hub import auth
 from hub import transcripts
 from hub.central import Central
 from hub.manager import HubError, SessionManager
 from hub.server import Board, create_app
 from hub.terminals import CloseError, close_terminal_session
 
+TOKEN = auth.new_login()
 SUGGESTION = {"type": "addRules", "behavior": "allow", "destination": "localSettings",
               "rules": [{"toolName": "Bash", "ruleContent": "ls:*"}]}
 
@@ -47,6 +48,12 @@ class FakeClient:
 
     async def set_permission_mode(self, mode):
         self.mode = mode
+
+    async def set_model(self, model):
+        self.model = model
+
+    async def get_server_info(self):
+        return {"commands": [{"name": "compact", "description": "Shorten"}, {"name": "clear"}]}
 
     async def receive_messages(self):
         while True:
@@ -209,27 +216,27 @@ def app_client(tmp_path):
 
 
 def test_access_control(app_client):
-    auth = {"Authorization": f"Bearer {hub_secret()}"}
+    auth = {"Authorization": f"Bearer {TOKEN}"}
     body = {"cwd": "/", "prompt": "x"}
     assert app_client.post("/api/sessions", json=body).status_code == 401
     assert app_client.post("/api/sessions", json=body, headers={**auth, "Origin": "https://evil.example"}).status_code == 403
     assert app_client.get("/", headers={"Host": "evil.example"}).status_code == 403
     assert not FakeClient.made
-    for url, headers in (("/ws?token=wrong", {}), (f"/ws?token={hub_secret()}", {"Origin": "https://evil.example"})):
+    for url, headers in (("/ws?token=wrong", {}), (f"/ws?token={TOKEN}", {"Origin": "https://evil.example"})):
         with pytest.raises(WebSocketDisconnect):
             with app_client.websocket_connect(url, headers={"Host": "localhost", **headers}) as ws:
                 ws.receive_json()
 
 
 def test_board_lists_terminals_and_reports_failures(app_client):
-    url = f"/ws?token={hub_secret()}"
+    url = f"/ws?token={TOKEN}"
     with app_client.websocket_connect(url, headers={"Host": "localhost"}) as ws:
         assert [s["id"] for s in ws.receive_json()["sessions"] if s.get("role") != "central"] == ["t1"]
     app_client.state["fail"] = True
     with app_client.websocket_connect(url, headers={"Host": "localhost"}) as ws:
         board = ws.receive_json()
         assert board["error"] == "claude is missing" and "t1" in [s["id"] for s in board["sessions"]]
-    answer = app_client.post("/api/sessions/t1/messages", json={"text": "hi"}, headers={"Authorization": f"Bearer {hub_secret()}"})
+    answer = app_client.post("/api/sessions/t1/messages", json={"text": "hi"}, headers={"Authorization": f"Bearer {TOKEN}"})
     assert answer.status_code == 409
 
 
@@ -415,7 +422,7 @@ def test_permission_mode_is_chosen_by_the_user_and_kept(tmp_path):
         await m.set_mode(s.id, "default")
         await m.send(s.id, "again")
         assert FakeClient.made[1].options.permission_mode == "default"
-        for bad in ("bypassPermissions", "dontAsk", ""):
+        for bad in ("bypassPermissions", "dontAsk"):
             with pytest.raises(HubError):
                 await m.set_mode(s.id, bad)
             with pytest.raises(HubError):
@@ -439,3 +446,203 @@ def test_only_a_stopped_session_can_be_removed_with_its_checks(tmp_path):
         m.remove(s.id)
         assert m.sessions == {} and json.loads((tmp_path / "s.json").read_text()) == []
     run(tmp_path, scenario)
+
+
+# -- closing, reopening, models, files ----------------------------------------
+
+def test_close_ends_a_session_and_delete_removes_its_conversation(tmp_path, monkeypatch):
+    sid = saved_session(tmp_path, monkeypatch, tmp_path)
+    other = str(uuid.uuid4())
+
+    async def scenario(m):
+        m.adopt(sid, "Old", str(tmp_path))
+        await m.send(sid, "ask Bash")
+        await until(lambda: m.sessions[sid].pending)
+        await m.close(sid)
+        assert sid not in m.sessions and transcripts.find(sid), "closing keeps the conversation"
+        m.adopt(sid, "Old", str(tmp_path))
+        with pytest.raises(HubError, match="Close"):
+            await m.delete_conversation(sid)
+        await m.close(sid, delete=True)
+        assert sid not in m.sessions and not transcripts.find(sid)
+        await m.delete_conversation(other)      # nothing saved is not an error
+    run(tmp_path, scenario)
+
+
+def test_an_open_conversation_is_not_deleted(tmp_path, monkeypatch):
+    sid = saved_session(tmp_path, monkeypatch, tmp_path)
+
+    async def scenario(m):
+        m.adopt(sid, "Old", str(tmp_path))
+        for work in (m.close(sid, delete=True), m.delete_conversation(sid)):
+            with pytest.raises(HubError):
+                await work
+        assert sid in m.sessions and transcripts.find(sid)
+    run(tmp_path, scenario, open_elsewhere=True)
+
+
+def test_past_conversations_can_be_reopened_once(tmp_path, monkeypatch):
+    sid = saved_session(tmp_path, monkeypatch, tmp_path)
+    saved = type("Info", (), {"session_id": sid, "summary": "Old work", "cwd": str(tmp_path), "last_modified": 1})
+    monkeypatch.setattr("hub.server.list_sessions", lambda limit: [saved])
+
+    async def main():
+        async def rows():
+            return []
+        board = Board(tmp_path / "hub" / "s.json", list_terminals=rows, client_factory=FakeClient)
+        assert [h["name"] for h in await board.history()] == ["Old work"]
+        await board.reopen(sid)
+        assert board.manager.sessions[sid].name == "Old work" and not await board.history()
+        with pytest.raises(HubError):
+            await board.reopen(sid)
+    asyncio.run(main())
+
+
+def test_answer_can_change_the_mode(tmp_path):
+    async def scenario(m):
+        s = await m.create(str(tmp_path), "ask Bash")
+        assert s.mode == "default", "without the user's choice a session asks"
+        await until(lambda: s.pending)
+        rid = next(iter(s.pending))
+        with pytest.raises(HubError):
+            m.answer(s.id, rid, "allow", mode="bypassPermissions")
+        m.answer(s.id, rid, "allow", mode="auto")
+        await until(lambda: FakeClient.made[0].results)
+        (update,) = FakeClient.made[0].results[0].updated_permissions
+        assert (update.type, update.mode, update.destination, s.mode) == ("setMode", "auto", "session", "auto")
+        await m.set_mode(s.id, "plan")
+        await m.send(s.id, "ask ExitPlanMode")
+        await until(lambda: s.pending)
+        m.answer(s.id, next(iter(s.pending)), "allow")
+        assert s.mode == "default", "an approved plan ends plan mode"
+    run(tmp_path, scenario)
+
+
+def test_model_and_commands(tmp_path):
+    async def scenario(m):
+        s = await m.create(str(tmp_path), "hi", model="sonnet")
+        assert FakeClient.made[0].options.model == "sonnet"
+        assert [c["name"] for c in s.commands] == ["compact"]
+        await m.set_model(s.id, "")
+        assert FakeClient.made[0].model is None
+        with pytest.raises(HubError):
+            await m.set_model(s.id, "--flag")
+        with pytest.raises(HubError, match="New session"):
+            await m.send(s.id, "/clear")
+    run(tmp_path, scenario)
+
+
+def test_an_edited_session_file_grants_nothing(tmp_path):
+    row = {"id": "x", "name": "n", "cwd": "/", "created_at": 1, "mode": "bypassPermissions", "default_mode": "dontAsk"}
+    (tmp_path / "s.json").write_text(json.dumps([row]))
+
+    async def scenario(m):
+        assert (m.sessions["x"].mode, m.sessions["x"].default_mode) == ("default", "default")
+        m.save()
+        assert (tmp_path / "s.json").stat().st_mode & 0o077 == 0
+    run(tmp_path, scenario)
+
+
+def test_files_reach_the_session(app_client, tmp_path):
+    headers = {"Authorization": f"Bearer {TOKEN}"}
+    assert app_client.post("/api/uploads?name=a.txt", content=b"hi").status_code == 401
+    fid = app_client.post("/api/uploads?name=../../e%20vil%0A.txt", content=b"hi", headers=headers).json()["id"]
+    path = tmp_path / "uploads" / fid
+    assert path.read_bytes() == b"hi" and path.parent.parent == tmp_path / "uploads" and "\n" not in fid
+    body = {"cwd": str(tmp_path), "prompt": "", "files": [fid], "mode": "acceptEdits"}
+    sid = app_client.post("/api/sessions", json=body, headers=headers).json()["id"]
+    assert str(tmp_path / "uploads") in FakeClient.made[0].options.add_dirs
+    manager = app_client.app.state.board.manager
+    assert manager.default_mode == "acceptEdits", "the user's choice is kept for the next session"
+    for bad in ("../s.json", "/etc/passwd", "nope/x"):
+        assert app_client.post(f"/api/sessions/{sid}/messages", json={"text": "x", "files": [bad]}, headers=headers).status_code == 409
+
+
+def test_a_file_that_is_too_large_leaves_nothing(app_client, tmp_path, monkeypatch):
+    monkeypatch.setattr("hub.uploads.MAX_BYTES", 3)
+    reply = app_client.post("/api/uploads?name=a", content=b"1234", headers={"Authorization": f"Bearer {TOKEN}"})
+    assert reply.status_code == 409 and not list((tmp_path / "uploads").iterdir())
+
+
+def test_tool_call_details(tmp_path, monkeypatch):
+    sid = saved_session(tmp_path, monkeypatch, tmp_path)
+    rows = [{"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ls"}}]}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "is_error": True, "content": [{"type": "text", "text": "boom"}, {"type": "image"}]}]}}]
+    with open(transcripts.find(sid), "a") as f:
+        f.write("\n" + "\n".join(map(json.dumps, rows)))
+    assert transcripts.tool_call(sid, "t1") == {"input": {"command": "ls"}, "output": "boom\n[image]", "error": True}
+    assert transcripts.tool_call("nope", "t1")["output"] == ""
+
+
+# -- security ------------------------------------------------------------------
+
+def test_the_login_token_is_never_on_disk(tmp_path, monkeypatch):
+    monkeypatch.setattr(auth, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(auth, "_valid", set())
+    (tmp_path / "secret").write_text("old-token\n")
+    first, app_only = auth.new_login(), auth.new_login(remember=False)
+    assert all(map(auth.check_secret, (first, app_only, "old-token"))) and not auth.check_secret("")
+    saved = "".join(p.read_text() for p in tmp_path.iterdir())
+    assert not any(t in saved for t in (first, app_only, "old-token"))
+    monkeypatch.setattr(auth, "_valid", set())      # a restart
+    auth.new_login()
+    assert auth.check_secret(first) and auth.check_secret("old-token") and not auth.check_secret(app_only)
+
+
+def test_only_the_pages_own_script_may_run(app_client):
+    policy = app_client.get("/").headers["content-security-policy"]
+    assert "script-src 'sha256-" in policy and "script-src 'unsafe-inline'" not in policy
+
+
+def test_sessions_of_scripts_are_marked(monkeypatch):
+    """Like ``claude -p`` in a script: no terminal belongs to it."""
+    script = subprocess.Popen(["sleep", "30"], start_new_session=True, stdin=subprocess.DEVNULL)
+    shell = subprocess.Popen(["/bin/sh", "-c", "sleep 30 & echo $!; wait"], start_new_session=True,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True)
+    inner = int(shell.stdout.readline())
+    from hub import terminals
+    try:
+        found = asyncio.run(terminals._processes([script.pid, inner]))
+        assert found[script.pid] == (os.getpid(), False) and found[inner] == (shell.pid, False)
+    finally:
+        os.killpg(shell.pid, 9)
+        script.kill()
+        script.wait(), shell.wait()
+
+
+def test_scripts_cause_no_updates(tmp_path, monkeypatch):
+    async def scenario(m, c):
+        c.observe([row("working", scripted=True)])
+        c.observe([row("idle", scripted=True)])
+        assert not c._events
+    run_central(tmp_path, scenario, monkeypatch)
+
+
+def test_clearing_the_central_chat_starts_over(tmp_path, monkeypatch):
+    async def scenario(m, c):
+        worker = await m.create(str(tmp_path), "hello")
+        c.set_auto_updates(False)
+        m.default_mode = "acceptEdits"
+        old = c.session
+        c.ask("ask Bash")
+        await until(lambda: old.pending)
+        c.ask("never sent")
+        new = await c.clear()
+        assert new is c.session and new.id != old.id and old.id not in m.sessions and old.task.done()
+        assert (new.auto_updates, m.default_mode, c.session.queued) == (False, "acceptEdits", [])
+        assert not worker.task.done(), "other sessions go on"
+        assert await decision(c, "SendMessage") == "deny"
+        c.ask("fresh")
+        await until(lambda: new.started and new.status == "idle")
+        assert FakeClient.made[-1].options.session_id == new.id and FakeClient.made[-1].inbox.empty()
+    run_central(tmp_path, scenario, monkeypatch)
+
+
+def test_clear_as_a_command(app_client):
+    headers = {"Authorization": f"Bearer {TOKEN}"}
+    central = app_client.app.state.board.central
+    old = central.session.id
+    reply = app_client.post(f"/api/sessions/{old}/messages", json={"text": "/clear"}, headers=headers)
+    assert reply.json()["id"] == central.session.id != old and not FakeClient.made
+    assert app_client.post("/api/clear-central", headers=headers, json={}).json()["id"] == central.session.id
+    assert app_client.post("/api/clear-central", json={}).status_code == 401

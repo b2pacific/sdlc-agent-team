@@ -58,10 +58,22 @@
   .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
   #compose { padding: 12px 20px; border-top: 1px solid var(--line); background: var(--panel); }
   #compose form { display: flex; gap: 8px; align-items: end; }
-  #top { flex-wrap: wrap; } #top > div:first-child { min-width: 260px; } #top > #actions { flex: 0 1 auto; }
+  #top { flex-wrap: wrap; } #top > div:first-child { flex: 1 1 100%; } #top > #actions { flex: 0 1 auto; }
   .pr { font-size: 13px; } .pr a { color: var(--accent); } .attention { color: var(--warn); font-weight: 600; }
   #auto { white-space: nowrap; padding: 6px 0; } #auto input { width: auto; }
   .entry.queued { opacity: .6; }
+  details.entry > summary { cursor: pointer; list-style: none; } details.entry > summary::before { content: "▸ "; } details.entry[open] > summary::before { content: "▾ "; }
+  details.entry pre { max-height: 360px; overflow: auto; white-space: pre-wrap; }
+  #board details > summary { font-size: 13px; margin: 16px 4px 6px; color: var(--soft); cursor: pointer; }
+  #compose { position: relative; } #compose.drop, #create.drop { outline: 2px dashed var(--accent); outline-offset: -4px; }
+  .files { display: flex; flex-wrap: wrap; gap: 6px; } .files:not(:empty) { margin-bottom: 8px; }
+  .files button { font-size: 13px; padding: 2px 8px; }
+  .listening { background: var(--bad); border-color: var(--bad); color: var(--panel); }
+  #commands { position: absolute; bottom: 100%; left: 20px; right: 20px; max-height: 260px; overflow-y: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 4px; }
+  #commands button { display: block; width: 100%; text-align: left; border: 0; } #commands button[aria-selected=true] { background: var(--mine); }
+  #past { width: min(720px, 94vw); } #pastList { max-height: 50vh; overflow-y: auto; margin: 12px 0; }
+  #pastList > div { display: flex; gap: 8px; align-items: center; padding: 8px 0; border-bottom: 1px solid var(--line); } #pastList > div > div { flex: 1; min-width: 0; }
+  .danger { color: var(--bad); }
   .empty { color: var(--soft); padding: 32px 20px; max-width: 60ch; }
   dialog { border: 1px solid var(--line); border-radius: 10px; background: var(--panel); color: var(--text); width: min(560px, 92vw); padding: 20px; }
   dialog::backdrop { background: rgb(0 0 0 / .45); }
@@ -77,6 +89,7 @@
   <span id="counts" aria-live="polite">Connecting…</span>
   <span id="notice" role="alert"></span>
   <button id="notify" hidden>Turn on notifications</button>
+  <button id="openPast">Past conversations</button>
   <button class="primary" id="new">New session</button>
 </header>
 <main>
@@ -85,19 +98,24 @@
     <div id="top" hidden>
       <div><h2 id="title"></h2><div class="meta" id="about"></div><div class="meta" id="checked"></div><div id="prs"></div><div class="bad" id="failure"></div></div>
       <label id="auto"><input type="checkbox" id="autoBox"> Automatic updates</label>
+      <button id="clear">Clear chat</button>
       <div class="row" id="actions">
         <button id="check">Check work</button><button id="findings" class="primary">Send findings to session</button>
         <button id="draft">Open draft PR</button><button id="fix" class="primary">Fix PR issues</button>
       </div>
       <button id="interrupt">Interrupt</button>
-      <label id="modeBox" class="meta">Permissions <select id="mode"><option value="default">Ask before edits and commands</option><option value="acceptEdits">Edit files without asking</option><option value="auto">Auto: Claude decides what is safe</option></select></label>
-      <button id="stop">Stop session</button>
-      <button id="remove">Remove from board</button>
+      <label id="modeBox" class="meta">Permissions <select id="mode"><option value="auto">Auto: asks only about risky steps</option><option value="default">Ask before edits and commands</option><option value="acceptEdits">Edit files without asking</option><option value="plan">Plan first, change nothing</option></select></label>
+      <label id="modelBox" class="meta">Model <select id="model"><option value="">Default model</option><option value="fable">Fable</option><option value="opus">Opus</option><option value="sonnet">Sonnet</option><option value="haiku">Haiku</option></select></label>
+      <button id="stop">Stop</button>
+      <button id="close">Close</button>
+      <button id="delete" class="danger">Delete</button>
     </div>
     <div id="log"><p class="empty">Choose a session to read its conversation, or start a new one.</p></div>
     <div id="requests"></div>
     <div id="compose" hidden>
-      <form id="send"><textarea id="text" rows="2" aria-label="Message" placeholder="Message this session. Enter sends, Shift+Enter adds a line."></textarea><button class="primary">Send</button></form>
+      <div id="commands" role="listbox" aria-label="Commands" hidden></div>
+      <div class="files" id="files"></div>
+      <form id="send"><textarea id="text" rows="2" aria-label="Message" placeholder="Message this session. Enter sends, Shift+Enter adds a line, / lists commands."></textarea><button type="button" id="attach">Attach</button><button type="button" id="speak" aria-pressed="false">Speak</button><button class="primary">Send</button></form>
       <div class="row" id="readonly"><span class="meta" id="moveNote"></span><button id="move">Move to hub</button></div>
     </div>
   </section>
@@ -107,8 +125,11 @@
     <h2>New session</h2>
     <label>Project folder<input id="cwd" list="folders" required autocomplete="off"><datalist id="folders"></datalist></label>
     <p class="meta">Choose only folders you trust: their Claude settings can run code without asking.</p>
-    <label>What should it do?<textarea id="prompt" rows="5" required></textarea></label>
-    <label>Permissions<select id="newMode"><option value="default">Ask before edits and commands</option><option value="acceptEdits">Edit files without asking</option><option value="auto">Auto: Claude decides what is safe</option></select></label>
+    <label>What should it do?<textarea id="prompt" rows="5"></textarea></label>
+    <div class="files" id="newFiles"></div>
+    <div class="row" style="margin-bottom:12px"><button type="button" id="newAttach">Attach</button><button type="button" id="newSpeak" aria-pressed="false">Speak</button></div>
+    <label>Permissions<select id="newMode"><option value="auto">Auto: asks only about risky steps</option><option value="default">Ask before edits and commands</option><option value="acceptEdits">Edit files without asking</option><option value="plan">Plan first, change nothing</option></select><span class="meta">Your choice is also used for sessions that Central Claude starts or that you move here, except Plan.</span></label>
+    <label>Model<select id="newModel"><option value="">Default model</option><option value="fable">Fable</option><option value="opus">Opus</option><option value="sonnet">Sonnet</option><option value="haiku">Haiku</option></select></label>
     <label>Name (optional)<input id="name" autocomplete="off"></label>
     <p class="bad" id="createError" role="alert"></p>
     <div class="row"><button class="primary" id="start">Start session</button><button type="button" id="cancel">Cancel</button></div>
@@ -118,11 +139,25 @@
   <form>
     <h2>Move this session to the hub?</h2>
     <p>It closes in its terminal and continues here with the same conversation, so you can reply and approve on this page.</p>
-    <p class="meta">Anything typed there but not sent is lost, and commands it left running may stop. It will use your default permission mode.</p>
+    <p class="meta">Anything typed there but not sent is lost, and commands it left running may stop. Its permissions: <span id="moveMode"></span>.</p>
     <p class="bad" id="moveError" role="alert"></p>
     <div class="row"><button class="primary" id="moveGo">Close terminal session and move</button><button type="button" id="moveCancel">Cancel</button></div>
   </form>
 </dialog>
+<dialog id="past">
+  <h2>Past conversations</h2>
+  <input id="pastFind" type="search" placeholder="Search by title or folder" aria-label="Search by title or folder">
+  <p class="bad" id="pastError" role="alert"></p>
+  <div id="pastList"></div>
+  <button id="pastClose">Done</button>
+</dialog>
+<dialog id="confirm">
+  <form method="dialog">
+    <h2 id="confirmTitle"></h2><p id="confirmText"></p>
+    <div class="row"><button class="primary" id="confirmYes" value="yes"></button><button value="no">Cancel</button></div>
+  </form>
+</dialog>
+<input type="file" id="picker" multiple hidden>
 <dialog id="login">
   <form>
     <h2>Log in to the hub</h2>
@@ -135,6 +170,7 @@
 const $ = id => document.getElementById(id);
 const el = (tag, props = {}, ...kids) => { const n = Object.assign(document.createElement(tag), props); n.append(...kids); return n; };
 const GROUPS = [["needs_you", "Needs you"], ["error", "Failed"], ["working", "Working"], ["starting", "Starting"], ["idle", "Idle"], ["stopped", "Stopped"]];
+let scriptsOpen = false;
 let sessions = [], selected = null, logKey = "", boardKey = "", socket;
 
 const fromLink = new URLSearchParams(location.hash.slice(1)).get("token");
@@ -186,7 +222,7 @@ function ago(when) {
 }
 
 // A finished check is opened from the session it checked.
-const onBoard = s => s.role !== "central" && !(s.role === "checker" && ["stopped", "error"].includes(s.status));
+const onBoard = s => !s.scripted && s.role !== "central" && !(s.role === "checker" && ["stopped", "error"].includes(s.status));
 
 function render() {
   announce();
@@ -213,7 +249,7 @@ function renderBoard() {
     const node = el("button", { className: "card " + s.status, onclick: () => select(s.id) },
       el("strong", { textContent: s.name }),
       el("div", { className: "meta", textContent: main ? (s.status === "working" ? "Working…" : "Ask about or direct every session")
-        : [folder(s.cwd), s.branch, s.kind === "hub" ? "hub" : "terminal", ago(s.last_activity)].filter(Boolean).join(" · ") }),
+        : [folder(s.cwd), s.branch, s.kind === "hub" ? "hub" : s.scripted ? "script" : "terminal", ago(s.last_activity)].filter(Boolean).join(" · ") }),
       ...(prNotes(s) ? [el("div", { className: "meta attention", textContent: prNotes(s) })] : []),
       el("div", { className: "last", textContent: s.pending.length ? ask(s.pending[0]) : plain(s.last_text || "") }));
     node.dataset.session = s.id;
@@ -224,15 +260,28 @@ function renderBoard() {
     const group = sessions.filter(s => s.status === status && onBoard(s))
       .sort((a, b) => new Date(b.last_activity || 0) - new Date(a.last_activity || 0));
     const title = el("h2", { textContent: `${label} (${group.length})` });
-    if (status === "stopped" && group.length > 1) title.append(" ", el("button", { textContent: "Remove all", onclick: () => attempt(() => Promise.all(group.map(s => api(`/${s.id}/remove`, {})))) }));
+    if (status === "stopped" && group.length > 1) title.append(" ", el("button", { textContent: "Close all", onclick: () => attempt(() => Promise.all(group.map(s => api(`/${s.id}/close`, {})))) }));
     return group.length ? [title, ...group.map(card)] : [];
   }));
+  const scripts = sessions.filter(s => s.scripted);
+  if (scripts.length) {
+    const box = el("details", { open: scriptsOpen, ontoggle: e => { scriptsOpen = e.target.open; } }, el("summary", { textContent: `Started by scripts or other apps (${scripts.length})` }), ...scripts.map(card));
+    $("board").append(box);
+  }
   if (!sessions.some(onBoard)) $("board").append(el("p", { className: "empty", textContent: "No sessions are running. Start one with New session." }));
   if (focused) $("board").querySelector(`[data-session="${CSS.escape(focused)}"]`)?.focus();
 }
-const ask = r => r.type === "question" ? r.questions[0]?.question || "Has a question" : `Wants to use ${r.tool}`;
+const ask = r => r.type === "question" ? r.questions[0]?.question || "Has a question" : r.tool === "ExitPlanMode" ? "Has a plan for you to approve" : `Wants to use ${r.tool}`;
 
-function select(id) { selected = id; logKey = ""; $("requests").replaceChildren(); $("text").value = ""; render(); }
+// What is typed and attached stays with its session.
+const drafts = new Map(), blank = () => ({ text: "", files: [] });
+function select(id) {
+  stopSpeaking();
+  drafts.set(selected, { text: $("text").value, files: composer.files });
+  selected = id; logKey = ""; $("requests").replaceChildren(); $("commands").hidden = true;
+  const draft = drafts.get(id) || blank();
+  $("text").value = draft.text; composer.files = draft.files; composer.show(); render();
+}
 
 function renderDetail() {
   const s = sessions.find(x => x.id === selected);
@@ -243,18 +292,21 @@ function renderDetail() {
     return;
   }
   const mine = s.kind === "hub", main = s.role === "central";
-  $("auto").hidden = !main; $("autoBox").checked = !!s.auto_updates;
+  $("auto").hidden = $("clear").hidden = !main; $("clear").disabled = !s.last_text && s.status === "stopped"; $("autoBox").checked = !!s.auto_updates;
   $("title").textContent = s.name;
   $("about").textContent = main ? "Reports on every session and gives them work. Only you can approve." : [s.cwd, s.branch].filter(Boolean).join(" · ");
   $("failure").textContent = s.error || "";
-  $("interrupt").hidden = !mine || s.status !== "working";
+  $("interrupt").hidden = !mine || !["working", "needs_you"].includes(s.status);
   $("stop").hidden = !mine || main || ["stopped", "error"].includes(s.status);
-  $("remove").hidden = !mine || main || !["stopped", "error"].includes(s.status);
+  $("close").hidden = main || s.scripted; $("close").disabled = !mine && s.status !== "idle";
+  $("delete").hidden = !mine || main;
+  $("modelBox").hidden = !mine || s.role !== "worker";
+  if (document.activeElement !== $("model")) $("model").value = s.model || "";
   $("modeBox").hidden = !mine || s.role !== "worker";
   if (document.activeElement !== $("mode")) $("mode").value = s.mode || "default";
   $("send").hidden = !mine; $("readonly").hidden = mine;
-  $("move").disabled = s.status !== "idle";
-  $("moveNote").textContent = s.status === "idle" ? "This session runs in its own terminal. Move it here to reply and approve on this page." : "This session runs in its own terminal. Reply and approve there, or move it here once it is idle.";
+  $("move").hidden = !!s.scripted; $("move").disabled = s.status !== "idle";
+  $("moveNote").textContent = s.scripted ? "A script or another app runs this session, so it can only be read here." : s.status === "idle" ? "This session runs in its own terminal. Move it here to reply and approve on this page." : "This session runs in its own terminal. Reply and approve there, or move it here once it is idle.";
   // The central chat collects what every hub session is waiting for.
   const worker = mine && s.role === "worker", ready = worker && ["idle", "stopped"].includes(s.status), check = s.check?.status;
   $("actions").hidden = !ready;
@@ -278,14 +330,36 @@ async function loadLog(id) {
   log.dataset.session = id;
   const s = sessions.find(x => x.id === id), queued = s?.queued || [];
   log.replaceChildren(...entries.map(e => {
+    if (e.role === "tool") return toolEntry(id, e);
     const auto = e.role === "user" && e.text.startsWith("[Hub update]");
     if (e.role === "assistant") return el("div", { className: "entry assistant" }, ...formatted(e.text));
-    return el("div", { className: "entry " + (auto ? "tool" : e.role), textContent: e.role === "tool" ? `${e.tool.replace("mcp__hub__", "").replaceAll("_", " ")}  ${e.text}` : auto ? e.text.split("\n")[0] : e.text });
+    return el("div", { className: "entry " + (auto ? "tool" : e.role), textContent: auto ? e.text.split("\n")[0] : e.text.replace(FILES, (_, list) => "\n\nAttached: " + list.trim().split("\n").map(folder).join(", ")) });
   }), ...queued.map(text => el("div", { className: "entry user queued", textContent: text + "\n(waiting to be sent)" })));
   if (!entries.length && !queued.length && s?.role === "central")
     log.append(el("p", { className: "empty", textContent: "Ask “What needs me right now?”, or give it work: “Start a session in crossripple to fix the failing test.” After your first message, it also tells you when a session finishes or needs you." }));
   else if (!entries.length && !queued.length) log.append(el("p", { className: "empty", textContent: "Nothing to show yet." }));
   if (atEnd) log.scrollTop = log.scrollHeight;
+}
+
+const FILES = /\n\n\[Attached files, [^\]]*\]\n((?:- .*\n?)+)$/;
+// A tool call opens to show its full input and result, which are fetched only then.
+const openTools = new Set(), toolDetails = new Map();
+const show = input => Object.entries(input).map(([k, v]) => `${k}: ${typeof v === "string" ? v : JSON.stringify(v, null, 2)}`).join("\n");
+const change = i => "old_string" in i && "new_string" in i && `${i.file_path}\n` + [["- ", i.old_string], ["+ ", i.new_string]].flatMap(([mark, text]) => text.split("\n").map(l => mark + l)).join("\n");
+function toolEntry(sid, e) {
+  const body = el("div");
+  const fill = async () => {
+    let d = toolDetails.get(e.id);
+    if (!d) {
+      try { d = await api(`/${sid}/tools/${encodeURIComponent(e.id)}`); } catch (err) { d = { input: {}, output: err.message }; }
+      if (d.output) toolDetails.set(e.id, d);
+    }
+    body.replaceChildren(...(Object.keys(d.input).length ? [el("pre", { textContent: change(d.input) || show(d.input) })] : []), el("pre", { className: d.error ? "bad" : "", textContent: d.output || "No result yet" }));
+  };
+  const node = el("details", { className: "entry tool", open: openTools.has(e.id) },
+    el("summary", { textContent: `${e.tool.replace("mcp__hub__", "").replaceAll("_", " ")}  ${e.text}` }), body);
+  node.ontoggle = () => { if (node.open) { openTools.add(e.id); fill(); } else openTools.delete(e.id); };
+  return node;
 }
 
 // Existing forms are kept, so an update never wipes an answer being typed.
@@ -319,6 +393,12 @@ function requestForm(sid, r) {
     });
     form.onsubmit = e => { e.preventDefault(); reply({ decision: "allow", answers: Object.fromEntries(reads.map(f => f())) }); };
     form.append(el("div", { className: "row" }, el("button", { className: "primary", textContent: "Send answer" }), deny, reason));
+  } else if (r.tool === "ExitPlanMode") {
+    form.append(el("strong", { textContent: "Claude has a plan. Approve it?" }), el("div", { className: "entry plan" }, ...formatted(r.input.plan || "The plan is in the conversation above.")));
+    const modes = el("select", {}, ...[...$("newMode").options].filter(o => o.value !== "plan").map(o => el("option", { value: o.value, textContent: o.textContent })));
+    modes.setAttribute("aria-label", "Permissions while it does the work"); modes.value = central()?.default_mode || "default";
+    form.onsubmit = e => { e.preventDefault(); reply({ decision: "allow", mode: modes.value }); };
+    form.append(el("div", { className: "row" }, el("button", { className: "primary", textContent: "Approve plan" }), modes, deny, reason));
   } else {
     const command = r.tool === "Bash" && r.input.command;
     form.append(el("strong", { textContent: `Claude wants to use ${r.tool}` }));
@@ -328,6 +408,8 @@ function requestForm(sid, r) {
     form.onsubmit = e => { e.preventDefault(); reply({ decision: "allow" }); };
     const row = el("div", { className: "row" }, el("button", { className: "primary", textContent: "Allow once" }));
     if (r.session_rules.length) row.append(el("button", { type: "button", textContent: `Allow for this session: ${r.session_rules.join(", ")}`, onclick: () => reply({ decision: "allow_session" }) }));
+    const from = sessions.find(x => x.id === sid);
+    if (from?.role === "worker" && from.mode !== "auto") row.append(el("button", { type: "button", textContent: "Allow, and use Auto from now on", title: "Auto asks only about risky steps", onclick: () => reply({ decision: "allow", mode: "auto" }) }));
     row.append(deny, reason); form.append(row);
   }
   return form;
@@ -336,14 +418,109 @@ function requestForm(sid, r) {
 $("send").onsubmit = async e => {
   e.preventDefault();
   const text = $("text").value, id = selected, button = e.submitter || $("send").querySelector("button");
-  if (!text.trim() || button.disabled) return;
-  button.disabled = true;
-  if (await attempt(() => api(`/${id}/messages`, { text })) && id === selected) $("text").value = "";
+  const files = composer.files;
+  if (!text.trim() && !files.length || button.disabled) return;
+  stopSpeaking(); button.disabled = true; $("commands").hidden = true;
+  let cleared;
+  if (await attempt(async () => { cleared = (await api(`/${id}/messages`, { text, files: files.map(f => f.id) })).id; })) {
+    if (id !== selected) drafts.delete(id);
+    else { $("text").value = ""; composer.files = []; composer.show(); if (cleared) select(cleared); }
+  }
   button.disabled = false;
 };
-$("text").onkeydown = e => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("send").requestSubmit(); } };
+
+// Attached files: chosen, pasted or dropped. The hub keeps them and tells the session where they are.
+function attachments(list, area, button, zone, fail) {
+  const a = { files: [] };
+  a.show = () => list.replaceChildren(...a.files.map(f => el("button", { type: "button", textContent: `${f.name} ✕`, title: "Remove", onclick: () => { a.files = a.files.filter(x => x !== f); a.show(); } })));
+  a.add = async picked => {
+    const target = a.files; fail(""); button.disabled = true;
+    for (const file of picked) {
+      const name = file.name || "pasted";
+      try {
+        const res = await fetch("/api/uploads?name=" + encodeURIComponent(name), { method: "POST", headers: { Authorization: "Bearer " + token() }, body: file });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.detail || "The file was refused");
+        target.push({ id: data.id, name });      // also right if another session was opened meanwhile
+      } catch (err) { fail(`${name}: ${err.message}`); }
+    }
+    button.disabled = false; a.show();
+  };
+  button.onclick = () => { $("picker").value = ""; $("picker").onchange = () => a.add([...$("picker").files]); $("picker").click(); };
+  area.addEventListener("paste", e => { if (e.clipboardData.files.length) { e.preventDefault(); a.add([...e.clipboardData.files]); } });
+  zone.addEventListener("dragover", e => { if (e.dataTransfer.types.includes("Files")) { e.preventDefault(); zone.classList.add("drop"); } });
+  zone.addEventListener("dragleave", () => zone.classList.remove("drop"));
+  zone.addEventListener("drop", e => { zone.classList.remove("drop"); if (e.dataTransfer.files.length) { e.preventDefault(); a.add([...e.dataTransfer.files]); } });
+  return a;
+}
+const composer = attachments($("files"), $("text"), $("attach"), $("compose"), notice);
+const newFiles = attachments($("newFiles"), $("prompt"), $("newAttach"), $("create"), text => { $("createError").textContent = text; });
+for (const type of ["dragover", "drop"]) window.addEventListener(type, e => e.preventDefault());   // never leave the page for a dropped file
+
+// Voice: the desktop app uses the Mac's own recognition, a browser uses its own if it has one.
+const app = window.webkit?.messageHandlers?.hub, Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+let speaking = null;
+function hear(text) {
+  if (!speaking) return;
+  const { area, before } = speaking;
+  area.value = before + (before && !/\s$/.test(before) ? " " : "") + text;
+}
+function stopSpeaking() {
+  if (!speaking) return;
+  const { button, recognition } = speaking; speaking = null;
+  button.textContent = "Speak"; button.classList.remove("listening"); button.setAttribute("aria-pressed", "false");
+  if (recognition) { recognition.onresult = recognition.onend = null; recognition.stop(); } else app?.postMessage({ type: "voice", on: false });
+}
+function speechFailed(text) { stopSpeaking(); notice(text); }
+function voice(button, area) {
+  button.onclick = () => {
+    if (speaking?.button === button) { stopSpeaking(); area.focus(); return; }
+    stopSpeaking(); notice("");
+    if (!app && !Recognition) { notice("This browser can't turn speech into text. Use the desktop app or Chrome, or your Mac's dictation key."); return; }
+    speaking = { button, area, before: area.value };
+    button.textContent = "Stop"; button.classList.add("listening"); button.setAttribute("aria-pressed", "true");
+    if (app) { app.postMessage({ type: "voice", on: true, language: navigator.language }); return; }
+    const r = speaking.recognition = new Recognition();
+    r.continuous = r.interimResults = true; r.lang = navigator.language;
+    r.onresult = e => hear([...e.results].map(x => x[0].transcript).join(""));
+    r.onerror = e => { if (e.error !== "no-speech") speechFailed(e.error === "not-allowed" ? "Allow the microphone for this page in your browser's settings." : "Speech recognition failed: " + e.error); };
+    r.onend = stopSpeaking;
+    r.start();
+  };
+}
+voice($("speak"), $("text")); voice($("newSpeak"), $("prompt"));
+
+// Slash commands, as in the terminal. The session itself says which it has.
+let known = { id: null, list: [] }, picked = 0;
+async function suggest() {
+  const typed = /^\/(\S*)$/.exec($("text").value), s = sessions.find(x => x.id === selected);
+  if (!typed || s?.role !== "worker") { $("commands").hidden = true; return; }
+  if (known.id !== s.id || !known.list.length)
+    try { known = { id: s.id, list: (await api(`/${s.id}/commands`)).commands }; } catch { return; }
+  if (typed[0] !== $("text").value) return;
+  const found = known.list.filter(c => c.name.toLowerCase().includes(typed[1].toLowerCase())).sort((a, b) => b.name.startsWith(typed[1]) - a.name.startsWith(typed[1])).slice(0, 30);
+  picked = 0;
+  $("commands").replaceChildren(...found.map((c, i) => {
+    const b = el("button", { type: "button", role: "option", onclick: () => { $("text").value = `/${c.name} `; $("commands").hidden = true; $("text").focus(); } },
+      el("strong", { textContent: "/" + c.name }), " ", el("span", { className: "meta", textContent: [c.argumentHint, c.description.slice(0, 120)].filter(Boolean).join("  ") }));
+    b.tabIndex = -1; b.setAttribute("aria-selected", i === 0); return b;
+  }));
+  if (!known.list.length) $("commands").replaceChildren(el("span", { className: "meta", textContent: "Commands are listed once the session is running. Send it a message first." }));
+  $("commands").hidden = !found.length && !!known.list.length;
+}
+$("text").oninput = suggest;
+$("text").onkeydown = e => {
+  const options = $("commands").hidden ? [] : [...$("commands").querySelectorAll("button")];
+  if (e.key === "Escape") { $("commands").hidden = true; return; }
+  if (options.length && ["ArrowDown", "ArrowUp"].includes(e.key)) {
+    e.preventDefault(); picked = (picked + (e.key === "ArrowDown" ? 1 : -1) + options.length) % options.length;
+    options.forEach((o, i) => o.setAttribute("aria-selected", i === picked)); options[picked].scrollIntoView({ block: "nearest" }); return;
+  }
+  // Enter completes a command that is only partly typed, and sends one that is complete.
+  if (options.length && (e.key === "Tab" || e.key === "Enter" && !known.list.some(c => "/" + c.name === $("text").value))) { e.preventDefault(); options[picked].click(); return; }
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("send").requestSubmit(); } };
 let moving = null;
-$("move").onclick = () => { moving = selected; $("moveError").textContent = ""; $("moveDialog").showModal(); };
+$("move").onclick = () => { moving = selected; $("moveError").textContent = ""; $("moveMode").textContent = [...$("newMode").options].find(o => o.value === (central()?.default_mode || "default")).textContent; $("moveDialog").showModal(); };
 $("moveCancel").onclick = () => $("moveDialog").close();
 $("moveDialog").querySelector("form").onsubmit = async e => {
   e.preventDefault(); $("moveGo").disabled = true; $("moveError").textContent = "";
@@ -357,42 +534,108 @@ $("check").onclick = () => attempt(() => api(`/${selected}/check`, {}));
 $("interrupt").onclick = () => attempt(() => api(`/${selected}/interrupt`, {}));
 $("stop").onclick = () => attempt(() => api(`/${selected}/stop`, {}));
 $("mode").onchange = async e => { if (!await attempt(() => api(`/${selected}/mode`, { mode: e.target.value }))) e.target.blur(); render(); };
-$("remove").onclick = () => attempt(async () => { await api(`/${selected}/remove`, {}); select(central()?.id); });
+$("model").onchange = async e => { if (!await attempt(() => api(`/${selected}/model`, { model: e.target.value }))) e.target.blur(); render(); };
+function sure(title, text, yes) {
+  $("confirmTitle").textContent = title; $("confirmText").textContent = text; $("confirmYes").textContent = yes;
+  $("confirm").returnValue = ""; $("confirm").showModal();
+  return new Promise(done => { $("confirm").onclose = () => done($("confirm").returnValue === "yes"); });
+}
+const leave = (id, path) => attempt(async () => { await api(`/${id}/${path}`, {}); drafts.delete(id); if (selected === id) { select(central()?.id); drafts.delete(id); } });
+$("close").onclick = async () => {
+  const s = sessions.find(x => x.id === selected), id = selected;
+  if (s.kind !== "hub" || ["working", "starting", "needs_you"].includes(s.status)) {
+    const text = s.kind === "hub" ? "It is in the middle of something, which will stop." : "It ends in its terminal. Anything typed there but not sent is lost, and commands it left running may stop.";
+    if (!await sure(`Close “${s.name}”?`, text + " You can reopen the conversation from Past conversations.", "Close session")) return;
+  }
+  leave(id, "close");
+};
+const DELETE = "The saved conversation is deleted for good, also for the terminal. Files the session changed stay as they are.";
+$("delete").onclick = async () => {
+  const s = sessions.find(x => x.id === selected), id = selected;
+  if (await sure(`Delete “${s.name}”?`, DELETE, "Delete for good")) leave(id, "delete");
+};
 
-// Notifications, only while this page is out of sight.
+$("clear").onclick = async () => {
+  if (await sure("Clear the chat with Central Claude?", "It stops what it is doing and starts again without remembering this chat. Your other sessions go on. The old chat stays under Past conversations, where you can delete it.", "Clear chat"))
+    attempt(async () => { const old = selected, { id } = await api("/clear-central", {}, "/api"); select(id); drafts.delete(old); });
+};
+
+let past = [];
+function showPast() {
+  const words = $("pastFind").value.toLowerCase().split(/\s+/).filter(Boolean);
+  const found = past.filter(p => words.every(w => (p.name + " " + p.cwd).toLowerCase().includes(w))).slice(0, 100);
+  $("pastList").replaceChildren(...found.map(p => el("div", {}, el("div", {}, el("strong", { textContent: p.name }), el("div", { className: "meta", textContent: `${p.cwd} · ${ago(p.at)}` })),
+    el("button", { textContent: "Reopen", onclick: () => pastDo(async () => { await api(`/${p.id}/reopen`, {}); $("past").close(); select(p.id); }) }),
+    el("button", { className: "danger", textContent: "Delete", onclick: async () => { if (await sure(`Delete “${p.name}”?`, DELETE, "Delete for good")) pastDo(async () => { await api(`/${p.id}/delete`, {}); past = past.filter(x => x !== p); showPast(); }); } }))));
+  if (!found.length) $("pastList").append(el("p", { className: "meta", textContent: past.length ? "Nothing matches." : "No other saved conversations." }));
+}
+const pastDo = async work => { $("pastError").textContent = ""; try { await work(); } catch (e) { $("pastError").textContent = e.message; } };
+$("openPast").onclick = () => { past = []; $("pastFind").value = ""; $("pastList").textContent = "Loading…"; $("past").showModal(); pastDo(async () => { past = (await api("/history", undefined, "/api")).sessions; showPast(); }); };
+$("pastFind").oninput = showPast;
+$("pastClose").onclick = () => $("past").close();
+
+// Notifications, only while this page is out of sight. The desktop app shows its own.
 const seen = new Map();
 function news(s, before) {
-  if (s.status === "needs_you" && before.status !== "needs_you") return s.pending[0] ? ask(s.pending[0]) : "Needs you";
+  if (s.status === "needs_you" && (before.status !== "needs_you" || (s.pending.at(-1)?.id || "") !== before.request)) return s.pending[0] ? ask(s.pending[0]) : "Needs you";
   if (s.status === "error" && before.status !== "error" && s.role !== "checker") return "Failed: " + s.error;
   if (s.check && s.check.status !== before.check && !["running", "sent"].includes(s.check.status)) return CHECKS[s.check.status];
   if (prNotes(s) && prNotes(s) !== before.prs) return prNotes(s);
-  if (s.status === "idle" && before.status === "working" && s.kind === "hub" && s.role === "worker") return "Finished its turn";
+  if (s.status === "idle" && before.status === "working" && (s.kind === "terminal" || s.role === "worker")) return "Finished its turn";
 }
 function announce() {
   const first = !seen.size;
+  app?.postMessage({ type: "badge", count: sessions.filter(s => onBoard(s) && s.status === "needs_you").length, working: sessions.filter(s => s.kind === "hub" && ["working", "needs_you"].includes(s.status)).length });
   for (const s of sessions) {
+    if (s.scripted) continue;
     const before = seen.get(s.id), text = before ? news(s, before) : !first && s.status === "needs_you" && "Needs you";
-    seen.set(s.id, { status: s.status, check: s.check?.status, prs: prNotes(s) });
-    if (!text || document.hasFocus() || !("Notification" in window) || Notification.permission !== "granted") continue;
-    const n = new Notification(s.name, { body: text.slice(0, 200), tag: s.id });
-    n.onclick = () => { window.focus(); select(s.id); n.close(); };
+    seen.set(s.id, { status: s.status, check: s.check?.status, prs: prNotes(s), request: s.pending.at(-1)?.id || "" });
+    if (text && !document.hasFocus()) notifyUser(s.name, text.slice(0, 200), s.id);
   }
 }
-const offerNotifications = () => { $("notify").hidden = !("Notification" in window) || Notification.permission !== "default"; };
-$("notify").onclick = async () => { await Notification.requestPermission(); offerNotifications(); };
+function notifyUser(title, body, id) {
+  if (app) { app.postMessage({ type: "notify", title, body, id }); return; }
+  if (!("Notification" in window) || Notification.permission !== "granted") return;
+  // No tag: a browser replaces a notification with the same tag silently, so later ones would go unnoticed.
+  const n = new Notification(title, { body });
+  n.onclick = () => { window.focus(); if (id) select(id); n.close(); };
+}
+let appAllows = "";      // the desktop app reports what macOS allows
+function notificationState(state) { appAllows = state; showNotifications(); }
+const allowed = () => app ? appAllows : "Notification" in window ? Notification.permission : "none";
+function offerNotifications() { app?.postMessage({ type: "notifications" }); showNotifications(); }
+function showNotifications() {
+  const state = allowed();
+  $("notify").hidden = !["default", "denied"].includes(state);
+  $("notify").textContent = { denied: "Notifications are blocked", default: "Turn on notifications" }[state] || "";
+}
+$("notify").onclick = async () => {
+  if (app && allowed() === "default") { app.postMessage({ type: "askNotifications" }); return; }
+  if (!app && allowed() === "default") await Notification.requestPermission();
+  offerNotifications();
+  if (allowed() !== "granted") {
+    if (app) app.postMessage({ type: "notificationSettings" });
+    notice(app ? "macOS blocks them. In the settings that just opened, allow notifications for Session Hub and choose Banners or Alerts."
+      : "Your browser blocks notifications for this page. Allow them in its site settings for localhost.");
+    return;
+  }
+};
+window.addEventListener("focus", offerNotifications);
 offerNotifications();
 $("new").onclick = () => {
   const s = sessions.find(x => x.id === selected);
   $("folders").replaceChildren(...[...new Set(sessions.filter(onBoard).map(x => x.cwd))].map(value => el("option", { value })));
   if (s && s.role !== "central" && !$("cwd").value) $("cwd").value = s.cwd;
+  $("newMode").value = central()?.default_mode || "default";
   $("createError").textContent = ""; $("create").showModal();
 };
 $("cancel").onclick = () => $("create").close();
+$("create").onclose = stopSpeaking;
 $("create").querySelector("form").onsubmit = async e => {
   e.preventDefault(); $("start").disabled = true; $("createError").textContent = "";
   try {
-    const { id } = await api("", { cwd: $("cwd").value, prompt: $("prompt").value, name: $("name").value, mode: $("newMode").value });
-    $("create").close(); $("prompt").value = $("name").value = ""; select(id);
+    const { id } = await api("", { cwd: $("cwd").value, prompt: $("prompt").value, name: $("name").value, mode: $("newMode").value, model: $("newModel").value, files: newFiles.files.map(f => f.id) });
+    $("create").close(); $("prompt").value = $("name").value = ""; newFiles.files = []; newFiles.show(); select(id);
   } catch (err) { $("createError").textContent = err.message; }
   $("start").disabled = false;
 };

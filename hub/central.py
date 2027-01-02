@@ -70,12 +70,30 @@ class Central:
         self._events: dict[str, tuple[float, str]] = {}
         self._last_prs: dict[str, list[str]] = {}
         home.mkdir(parents=True, exist_ok=True)
+        self._home = home
         found = [s for s in manager.sessions.values() if s.role == "central"]
-        self.session = found[0] if found else Session(
-            id=str(uuid.uuid4()), name="Central Claude", cwd=str(home), created_at=time.time(), role="central")
+        self.session = found[0] if found else self._new_session()
         manager.sessions[self.session.id] = self.session
         manager.central_options = self._options
         manager.on_turn_end = self._turn_ended
+
+    def _new_session(self) -> Session:
+        return Session(id=str(uuid.uuid4()), name="Central Claude", cwd=str(self._home), created_at=time.time(),
+                       role="central")
+
+    async def clear(self) -> Session:
+        """Start over with an empty conversation. The user's settings and the saved conversation are kept."""
+        old, new = self.session, self._new_session()
+        new.auto_updates, new.default_mode = old.auto_updates, old.default_mode
+        self._queue.clear()
+        self._events.clear()
+        self._user_turn = False
+        self.session = new
+        del self._manager.sessions[old.id]
+        self._manager.sessions[new.id] = new
+        self._manager.save()
+        await self._manager.end(old)
+        return new
 
     # -- messages in ------------------------------------------------------
 
@@ -95,7 +113,7 @@ class Central:
         """Note sessions that finished, failed or started waiting for the user."""
         for row in rows:
             sid, status = row["id"], row["status"]
-            if sid == self.session.id:
+            if sid == self.session.id or row.get("scripted"):
                 continue
             self._note_pull_requests(row)
             before = self._last_status.get(sid)
@@ -154,11 +172,14 @@ class Central:
             if not item:
                 continue
             text, self._user_turn = item
+            session = self.session
             try:
-                await self._manager.send(self.session.id, text)
+                await self._manager.send(session.id, text)
             except HubError as e:
+                if session is not self.session:
+                    continue        # cleared meanwhile
                 self._user_turn = False
-                self.session.status, self.session.error = "error", str(e)
+                session.status, session.error = "error", str(e)
                 self._manager.on_change()
 
     # -- tools ------------------------------------------------------------
@@ -197,7 +218,7 @@ class Central:
                 "waiting_for": describe(r), "error": r.get("error", ""), "latest_reply": r.get("last_text", ""),
                 "check": (r.get("check") or {}).get("status", "not checked"),
                 "pull_requests": [{k: p[k] for k in ("url", "title", "state", "attention")} for p in r.get("prs") or []],
-            } for r in await self._rows() if r["id"] != self.session.id])
+            } for r in await self._rows() if r["id"] != self.session.id and not r.get("scripted")])
 
         @tool("read_session", "Read the recent conversation of one session.", {"session_id": str})
         async def read_session(args):
